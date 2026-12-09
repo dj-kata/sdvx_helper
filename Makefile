@@ -13,6 +13,7 @@ target_zip=$(project_name).zip
 srcs=$(wildcard *.py) $(wildcard *.pyw) $(wildcard src/*.py) $(wildcard misc/*.py)
 html_files=$(wildcard template/*.html)
 version=$(shell head -n1 version.txt)
+UV_RUN_FLAGS ?=
 ZIP ?= 7z a -tzip -mx=1 -mmt=on
 
 # all: $(target_zip)
@@ -27,7 +28,7 @@ $(target_zip): $(target)
 
 $(target): $(srcs) $(html_files) version.txt $(wildcard .env)
 	@rm -rf $(project_name)
-	@$(WUV) run setup.py build
+	@$(WUV) run $(UV_RUN_FLAGS) setup.py build
 	@echo "不要なファイルを削除中..."
 
 # 	# Tcl/Tk関連
@@ -57,7 +58,7 @@ clean:
 	@rm -rf __pycache__
 
 test:
-	@$(WUV) run python $(main_file_name).pyw
+	@$(WUV) run $(UV_RUN_FLAGS) python $(main_file_name).pyw
 
 edit:
 	@$(WUV) run -m misc.manage_db --gui

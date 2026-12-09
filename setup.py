@@ -5,6 +5,7 @@ SDVX Helper - cx_Freeze build settings.
 import sys
 import shutil
 import os
+from importlib.util import find_spec
 from pathlib import Path
 
 from cx_Freeze import Executable, setup
@@ -121,6 +122,9 @@ build_exe_options = {
         "src.define",
         "src.direct_window_capture",
         "src.funcs",
+        "src.game_overlay",
+        "src.html_catalog",
+        "src.official_csv_import",
         "src.logger",
         "src.main_window",
         "src.obs_control",
@@ -137,6 +141,8 @@ build_exe_options = {
         "src.screen_reader",
         "src.songinfo",
         "src.storage",
+        "src.spout_capture",
+        *(["SpoutGL"] if find_spec("SpoutGL") else []),
         "src.summary_generator",
         "src.ui_en",
         "src.ui_jp",

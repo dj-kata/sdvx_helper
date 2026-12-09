@@ -19,3 +19,8 @@ dependencies = [
     "pyside6>=6.9,<6.10",
     "websockets>=16.0",
 ]
+
+[project.optional-dependencies]
+spout = [
+    "spoutgl==0.1.1; sys_platform == 'win32' and platform_machine == 'AMD64' and python_version >= '3.12' and python_version < '3.14'",
+]

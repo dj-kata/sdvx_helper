@@ -151,6 +151,16 @@ class MainWindowUI(QMainWindow):
         score_viewer_action.triggered.connect(self.open_score_viewer)
         tool_menu.addAction(score_viewer_action)
 
+        catalog_action = tool_menu.addAction(self.ui.menu.html_catalog)
+        catalog_action.triggered.connect(self.open_html_catalog)
+        csv_action = tool_menu.addAction(self.ui.menu.import_score_csv)
+        csv_action.triggered.connect(self.import_score_csv)
+        overlay_action = tool_menu.addAction(self.ui.menu.game_overlay)
+        overlay_action.setCheckable(True)
+        overlay_action.setChecked(self.config.game_overlay_enabled)
+        overlay_action.setEnabled(self.game_overlay.user32 is not None)
+        overlay_action.toggled.connect(self.set_game_overlay_enabled)
+
         # 言語メニュー
         language_menu = menubar.addMenu(self.ui.menu.language)
 

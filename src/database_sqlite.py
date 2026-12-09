@@ -74,6 +74,9 @@ class SQLiteDatabase:
     def commit(self):
         self._conn.commit()
 
+    def rollback(self):
+        self._conn.rollback()
+
     def close(self):
         if self._conn:
             self._conn.close()

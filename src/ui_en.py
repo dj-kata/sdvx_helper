@@ -25,6 +25,9 @@ class UIText:
 
         # Tool menu
         score_viewer = 'Score &Viewer'
+        html_catalog = 'OBS template catalog…'
+        import_score_csv = 'Import score CSV…'
+        game_overlay = 'Show logs over the game'
 
         # Language menu
         japanese = '日本語'
@@ -95,6 +98,7 @@ class UIText:
         method_group = 'Capture Method'
         method_label = 'Method:'
         method_obs_websocket = 'OBS WebSocket'
+        spout_sender = 'Spout sender name'
         method_direct_window = 'Direct capture'
         direct_capture_all_monitors = 'Always capture all monitors without auto-detection'
         direct_capture_all_monitors_tip = 'When off, all monitors are used automatically only if the target window needs them.'

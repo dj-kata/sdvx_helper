@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from PySide6.QtCore import QTimer, Qt, Signal, Slot
 
 try:
@@ -44,6 +44,9 @@ from src.discord_webhook import (
 )
 from src.unknown_jacket_webhook import post_unknown_result_jacket
 from src.main_window import MainWindowUI
+from src.game_overlay import GameOverlay
+from src.html_catalog import HtmlCatalog
+from src.official_csv_import import read_score_csv
 from src.rival_data import RivalManager
 from src.portal_manager import PortalManager
 from src.summary_generator import (
@@ -177,7 +180,10 @@ class MainWindow(MainWindowUI):
         QTimer.singleShot(100, self._load_recent_result_images_for_summary)
 
         # UI初期化
+        self.game_overlay = GameOverlay(self)
+        self.html_catalog = None
         self.init_ui()
+        self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
 
         # OBS接続
@@ -688,6 +694,59 @@ class MainWindow(MainWindowUI):
             app_version=f"v.{SWVER}",
         )
         self.score_viewer.show()
+
+    def open_html_catalog(self):
+        if self.html_catalog is None:
+            self.html_catalog = HtmlCatalog(self, japanese=self.config.language == 'ja')
+        self.html_catalog.show()
+        self.html_catalog.raise_()
+        self.html_catalog.activateWindow()
+
+    def set_game_overlay_enabled(self, enabled):
+        self.config.game_overlay_enabled = enabled
+        self.config.save_config()
+        self.game_overlay.set_enabled(enabled)
+
+    def import_score_csv(self):
+        jp = self.config.language == 'ja'
+        title = self.ui.menu.import_score_csv
+        filename, _ = QFileDialog.getOpenFileName(self, title, '', 'CSV (*.csv)')
+        if not filename:
+            return
+        try:
+            results, invalid, arcade = read_score_csv(filename)
+            if not results:
+                raise ValueError('取り込める行がありません。' if jp else 'No importable rows.')
+            if arcade:
+                message = (
+                    'AC版のスコアを現在の自己ベストに統合します。続けますか？' if jp else
+                    'Merge the arcade scores into the current personal bests?'
+                )
+                if QMessageBox.question(self, title, message) != QMessageBox.Yes:
+                    return
+            for result in results:
+                title_in_db = self.song_database.convert_v1_title(result.title)
+                if not arcade and '，' in title_in_db and not self.song_database.get_song_info(title_in_db):
+                    # 既存のスコア出力はASCIIのカンマを全角に置き換える。
+                    candidate = self.song_database.convert_v1_title(title_in_db.replace('，', ','))
+                    if self.song_database.get_song_info(candidate):
+                        title_in_db = candidate
+                result.title = title_in_db
+            added = self.result_database.import_score_bests(results)
+        except Exception as exc:
+            logger.exception('スコアCSVをインポートできませんでした')
+            QMessageBox.warning(self, title, str(exc))
+            return
+
+        self._on_any_data_imported()
+        self._on_rival_data_changed()
+        self.result_database.broadcast_vf_data()
+        self.result_database.broadcast_stats_data()
+        QMessageBox.information(
+            self, title,
+            f'{added} 件追加、更新なし {len(results) - added} 件、対象外 {invalid} 行' if jp else
+            f'Added {added}, unchanged {len(results) - added}, skipped {invalid} rows.',
+        )
 
     def _on_result_images_imported(self):
         """画像インポート完了時の処理"""
@@ -1440,6 +1499,8 @@ class MainWindow(MainWindowUI):
         self._execute_obs_triggers('app_end')
         QApplication.processEvents()
         self.remove_global_hotkeys()
+        self.game_overlay.set_enabled(False)
+        self.obs_manager.spout_capture.stop()
         self.obs_manager.disconnect()
         self.rival_manager.shutdown()
         self.result_database.shutdown()

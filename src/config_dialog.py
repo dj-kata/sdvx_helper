@@ -535,16 +535,21 @@ class ConfigDialog(QDialog):
         self.capture_method_obs_radio = QRadioButton(self.ui.capture.method_obs_websocket)
         self.capture_method_group.addButton(self.capture_method_direct_radio, 0)
         self.capture_method_group.addButton(self.capture_method_obs_radio, 1)
+        self.capture_method_spout_radio = QRadioButton("Spout2")
+        self.capture_method_group.addButton(self.capture_method_spout_radio, 2)
 
         method_radio_row = QHBoxLayout()
         method_radio_row.addWidget(self.capture_method_direct_radio)
         method_radio_row.addWidget(self.capture_method_obs_radio)
+        method_radio_row.addWidget(self.capture_method_spout_radio)
         method_radio_row.addStretch()
         method_layout.addRow(self.ui.capture.method_label, method_radio_row)
 
         self.direct_capture_all_monitors_check = QCheckBox(self.ui.capture.direct_capture_all_monitors)
         self.direct_capture_all_monitors_check.setToolTip(self.ui.capture.direct_capture_all_monitors_tip)
         method_layout.addRow(self.direct_capture_all_monitors_check)
+        self.spout_sender_edit = QLineEdit()
+        method_layout.addRow(self.ui.capture.spout_sender, self.spout_sender_edit)
         self.capture_method_group.idClicked.connect(self._update_direct_capture_option_enabled)
 
         layout.addWidget(method_group)
@@ -576,6 +581,7 @@ class ConfigDialog(QDialog):
         """直接取得向けの詳細設定を、直接取得選択時だけ操作可能にする。"""
         is_direct_capture = self.capture_method_group.checkedId() == 0
         self.direct_capture_all_monitors_check.setEnabled(is_direct_capture)
+        self.spout_sender_edit.setEnabled(self.capture_method_group.checkedId() == 2)
 
     def create_rival_tab(self):
         """ライバル登録タブ"""
@@ -1340,10 +1346,9 @@ class ConfigDialog(QDialog):
         self.csv_export_path_edit.setText(self.config.csv_export_path)
 
         capture_method = getattr(self.config, 'capture_method', 'direct_window')
-        if capture_method == 'direct_window':
-            self.capture_method_direct_radio.setChecked(True)
-        else:
-            self.capture_method_obs_radio.setChecked(True)
+        method_id = {'direct_window': 0, 'obs_websocket': 1, 'spout': 2}
+        self.capture_method_group.button(method_id.get(capture_method, 0)).setChecked(True)
+        self.spout_sender_edit.setText(self.config.spout_sender_name)
 
         self.direct_capture_all_monitors_check.setChecked(
             bool(getattr(self.config, 'direct_capture_all_monitors', False))
@@ -1411,11 +1416,10 @@ class ConfigDialog(QDialog):
             else 'png'
         )
         self.config.csv_export_path = self.csv_export_path_edit.text()
-        self.config.capture_method = (
-            'direct_window'
-            if self.capture_method_group.checkedId() == 0
-            else 'obs_websocket'
-        )
+        self.config.capture_method = {
+            0: 'direct_window', 1: 'obs_websocket', 2: 'spout',
+        }.get(self.capture_method_group.checkedId(), 'direct_window')
+        self.config.spout_sender_name = self.spout_sender_edit.text().strip() or 'Spout_OBS_Filter'
 
         self.config.direct_capture_all_monitors = self.direct_capture_all_monitors_check.isChecked()
 

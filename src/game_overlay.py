@@ -1,0 +1,139 @@
+"""選曲・リザルト時にSDVXのウィンドウへログを重ねる。"""
+
+import ctypes
+import sys
+from ctypes import wintypes
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
+
+from src.classes import detect_mode
+from src.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+class GameOverlay(QWidget):
+    def __init__(self, window):
+        flags = (
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+            | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+        )
+        super().__init__(window, flags)
+        self.window = window
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.label = QLabel()
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.label.setWordWrap(True)
+        self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.label.setStyleSheet(
+            "QLabel { color: white; background: rgba(12, 19, 34, 225);"
+            "border: 1px solid #6ba5dc; border-radius: 8px; padding: 8px; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.label)
+        self.timer = QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self.refresh)
+        self.capture_excluded = None
+        self.user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+        if self.user32:
+            self.user32.GetForegroundWindow.restype = wintypes.HWND
+            self.user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            self.user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+
+    def set_enabled(self, enabled):
+        if enabled and self.user32:
+            self.timer.start()
+        else:
+            self.timer.stop()
+            self.hide()
+
+    def refresh(self):
+        window = self.window
+        manager = window.obs_manager
+        if (window.current_mode not in (detect_mode.select, detect_mode.result, detect_mode.result_exscore)
+                or manager.screen is None):
+            self.hide()
+            return
+        capture = manager.direct_capture
+        foreground = self.user32.GetForegroundWindow()
+        if not foreground or not capture or capture.target_window() != foreground:
+            self.hide()
+            return
+        try:
+            bbox = capture.client_screen_bbox(foreground)
+        except OSError:
+            bbox = None
+        text = self.overlay_text()
+        if not bbox or not text:
+            self.hide()
+            return
+
+        hwnd = int(self.winId())
+        if self.capture_excluded is None:
+            # WDA_EXCLUDEFROMCAPTURE avoids feeding the overlay back into recognition.
+            self.capture_excluded = bool(self.user32.SetWindowDisplayAffinity(hwnd, 0x11))
+            if not self.capture_excluded:
+                logger.warning("キャプチャから除外できないためゲームオーバーレイを表示しません")
+        if not self.capture_excluded:
+            return
+
+        left, top, right, bottom = bbox
+        width = right - left
+        height = bottom - top
+        if width <= 0 or height <= 0:
+            self.hide()
+            return
+        self.label.setText(text)
+        panel_width = min(int(width * 0.92), 580)
+        panel_height = min(int(height * 0.46), 255)
+        self.show()
+        # Native coordinates keep the panel aligned on mixed-DPI Windows displays.
+        self.user32.SetWindowPos(
+            hwnd, -1, left + (width - panel_width) // 2,
+            bottom - panel_height - int(height * 0.05),
+            panel_width, panel_height, 0x0010,  # SWP_NOACTIVATE
+        )
+
+    def overlay_text(self):
+        server = self.window.result_database.ws_server
+        if not server:
+            return ""
+        song = server.cursong_data or {}
+        today = (server.today_results_data or {}).get("items", [])
+        jp = self.window.config.language == "ja"
+
+        def score(value):
+            return f"{value:,}" if value is not None else "—"
+
+        lines = []
+        if song.get("title"):
+            title = "単曲ログ" if jp else "Song history"
+            lines.append(f"{title} · {song['title']} [{song['display_difficulty']}]")
+            lines.append(f"BEST {score(song['best_score'])}  /  EX {score(song['best_ex'])}")
+            lines.extend(
+                f"{item['date']}  {score(item.get('score'))}  EX {score(item.get('exscore'))}"
+                for item in song["items"][:2]
+            )
+            rivals = [item for item in song.get("rival_items", []) if not item.get("is_me")]
+            if rivals:
+                lines.append("ライバル" if jp else "Rivals")
+                lines.extend(
+                    f"{item['player']}  {score(item.get('score'))}"
+                    for item in rivals[:2]
+                )
+        if today:
+            title = "当日のプレーログ" if jp else "Today's results"
+            lines.append(f"{title} · {len(today)}")
+            lines.extend(
+                f"{item['title']} [{item['difficulty']}]  {score(item.get('score'))}"
+                for item in today[:3]
+            )
+        return "\n".join(lines)

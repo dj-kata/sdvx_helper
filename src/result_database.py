@@ -262,7 +262,7 @@ class ResultDatabase:
         if result.title is None:
             logger.warning(f"result rejected (title unknown)")
             return False
-        if result in self.results:
+        if result.detect_mode != detect_mode.csv_best and result in self.results:
             return False
 
         # DB から自己ベストを補完（リザルト画面読み取りが失敗していた場合のフォールバック）
@@ -270,17 +270,26 @@ class ResultDatabase:
         # chart_id だけで引くと、MXM/INF/GRV/HVN/VVD/XCD/ULT を統合した
         # difficulty.maximum 内の別レベル譜面まで候補になる。title/diff を渡して
         # マスタ/レベル判定を必ず通す。
-        db_score, db_exscore, db_lamp = self.get_best(
-            title=result.title,
-            diff=result.difficulty,
-        )
+        if result.detect_mode == detect_mode.csv_best and not self._is_master_chart_result(result):
+            same_level = [
+                old for old in self.search(title=result.title, diff=result.difficulty)
+                if old.level == result.level
+            ]
+            db_score = max((old.score for old in same_level if old.score is not None), default=None)
+            db_exscore = max((old.exscore for old in same_level if old.exscore is not None), default=None)
+            db_lamp = max((old.lamp for old in same_level), default=clear_lamp.noplay)
+        else:
+            db_score, db_exscore, db_lamp = self.get_best(
+                title=result.title,
+                diff=result.difficulty,
+            )
         if result.bestscore is None:
             result.bestscore = db_score
         if result.bestexscore is None:
             result.bestexscore = db_exscore
 
-        # select からのリザルトは更新があるときのみ登録
-        if result.detect_mode == detect_mode.select and db_score is not None:
+        # 自己ベストのスナップショットは更新があるときのみ登録
+        if result.detect_mode in (detect_mode.select, detect_mode.csv_best) and db_score is not None:
             is_score_updated = result.score > db_score
             is_exscore_updated = result.exscore is not None and (
                 db_exscore is None or result.exscore > db_exscore
@@ -333,6 +342,19 @@ class ResultDatabase:
 
         logger.debug(f"result added! len:{len(self.results)} {result}")
         return True
+
+    def import_score_bests(self, results: list[OneResult]) -> int:
+        """CSVのベストを選曲画面で取得したベストと同じルールで取り込む。"""
+        with self._mobile_api_lock:
+            try:
+                added = sum(self.add(result, commit=False) for result in results)
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                self._invalidate_best_caches()
+                self.load()
+                raise
+        return added
 
     def delete(self, result: OneResult) -> bool:
         """リザルトを DB とメモリキャッシュから削除する。"""

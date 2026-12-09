@@ -48,7 +48,7 @@ class DirectWindowCapture:
             self.last_error = "直接取得はWindows専用です"
             return None
 
-        hwnd = self._ensure_window()
+        hwnd = self.target_window()
         if not hwnd:
             return None
 
@@ -72,7 +72,7 @@ class DirectWindowCapture:
             self._log_error("直接キャプチャエラー: %s", e)
             return None
 
-    def _ensure_window(self) -> int | None:
+    def target_window(self) -> int | None:
         if self.hwnd and self._is_window_usable(self.hwnd):
             return self.hwnd
 
@@ -175,7 +175,7 @@ class DirectWindowCapture:
         height = client_rect.bottom - client_rect.top
         return x, y, width, height
 
-    def _client_screen_bbox(self, hwnd: int) -> tuple[int, int, int, int] | None:
+    def client_screen_bbox(self, hwnd: int) -> tuple[int, int, int, int] | None:
         user32 = ctypes.windll.user32
         client_rect = wintypes.RECT()
         if not user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
@@ -190,7 +190,7 @@ class DirectWindowCapture:
         return top_left.x, top_left.y, bottom_right.x, bottom_right.y
 
     def _grab_client_area(self, hwnd: int, x: int, y: int, width: int, height: int) -> Image.Image | None:
-        bbox = self._client_screen_bbox(hwnd)
+        bbox = self.client_screen_bbox(hwnd)
         if bbox is not None:
             try:
                 all_screens = self._should_grab_all_screens(bbox)

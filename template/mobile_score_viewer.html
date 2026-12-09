@@ -344,6 +344,8 @@
       margin-left: 8px;
     }
     .selection-action {
+      display: flex;
+      gap: 8px;
       position: fixed;
       left: 0;
       right: 0;
@@ -355,7 +357,7 @@
       backdrop-filter: blur(14px);
     }
     .selection-action[hidden] { display: none; }
-    .selection-action button {
+    .selection-action button, .post-best {
       width: 100%;
       min-height: 46px;
       border: 1px solid color-mix(in srgb, var(--teal), var(--line) 35%);
@@ -365,6 +367,7 @@
       font-size: 14px;
       font-weight: 900;
     }
+    .post-best { margin: 8px 0; }
     body.selection-mode main {
       padding-bottom: max(92px, calc(76px + env(safe-area-inset-bottom)));
     }
@@ -716,10 +719,12 @@
         <div id="songList" class="song-list"></div>
         <div id="selectionAction" class="selection-action" hidden>
           <button id="combineImagesBtn" type="button">CREATE IMAGE</button>
+          <button id="postSelectedBtn" type="button">POST TO X</button>
         </div>
       `;
       $("search").addEventListener("input", applySavedImagesFilter);
       $("combineImagesBtn").addEventListener("click", openCombinedResultImage);
+      $("postSelectedBtn").addEventListener("click", postSelectedScores);
       drawSavedImagesList(state.allItems);
     }
 
@@ -864,6 +869,22 @@
       const ids = [...state.selectedImageIds];
       if (!ids.length) return;
       window.open(`/api/combined-result-image?ids=${ids.map(encodeURIComponent).join(",")}`, "_blank", "noopener");
+    }
+
+    function openPost(text) {
+      const intent = new URL("https://twitter.com/intent/tweet");
+      intent.searchParams.set("text", `${Array.from(text).slice(0, 120).join("")}\n#SDVX`);
+      window.open(intent.toString(), "_blank", "noopener,noreferrer");
+    }
+
+    function postSelectedScores() {
+      const items = state.allItems.filter((item) => state.selectedImageIds.has(String(item.image_id)));
+      if (!items.length) return;
+      const lines = items.map((item) => (
+        `${item.title} [${item.display_difficulty || item.difficulty || "-"}] ${fmtScore(item.score)}`
+      ));
+      // Keep the prefilled draft short; X applies its own weighted length limit.
+      openPost(lines.join("\n"));
     }
 
     function bindImageButtons(root = document) {
@@ -1052,6 +1073,7 @@
           <div class="metric"><span>VOLFORCE</span><strong>${fmtChartVf(best.vf)}</strong></div>
           <div class="metric"><span>PLAYS</span><strong>${logs.length || data.play_count || 0}</strong></div>
         </section>
+        <button id="postBestBtn" class="post-best" type="button">POST BEST TO X</button>
         <section class="detail-section rivals">
           <div class="section-title">Rivals <span>${rivals.length} players</span></div>
           <div class="detail-section-body">
@@ -1065,6 +1087,11 @@
           </div>
         </section>
       `;
+      $("postBestBtn").addEventListener("click", () => {
+        const chart = data.display_difficulty || data.difficulty || "-";
+        const score = fmtScore(best.score ?? best.best_score);
+        openPost(`${data.title} [${chart}] ${score}`);
+      });
       bindImageButtons($("content"));
     }
 

@@ -156,9 +156,10 @@ class OneBestData:
             self.difficulty = result.difficulty
             self.level      = result.level or 0
 
-        self.play_count += 1
-        if result.timestamp > self.last_timestamp:
-            self.last_timestamp = result.timestamp
+        if result.detect_mode != detect_mode.csv_best:
+            self.play_count += 1
+            if result.timestamp > self.last_timestamp:
+                self.last_timestamp = result.timestamp
 
         if result.score is not None and result.score > self.best_score:
             self.best_score = result.score

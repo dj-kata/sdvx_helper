@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Signal
 import logging
 from src.config import Config
 from src.direct_window_capture import DirectWindowCapture
+from src.spout_capture import SpoutCapture
 from src.logger import get_logger
 from src.funcs import load_ui_text
 logger = get_logger(__name__)
@@ -77,6 +78,7 @@ class OBSWebSocketManager(QObject):
         self.pich = 1080
         self.screen = None
         self.direct_capture: Optional[DirectWindowCapture] = None
+        self.spout_capture = SpoutCapture()
 
         # 起動時シーンコレクション切り替えフラグ（disconnect後にリセット）
         self._scene_collection_applied = False
@@ -89,17 +91,26 @@ class OBSWebSocketManager(QObject):
             self.direct_capture = DirectWindowCapture(config)
         else:
             self.direct_capture.set_config(config)
+        if self.is_spout_capture():
+            self.spout_capture.start(config.spout_sender_name)
+        else:
+            self.spout_capture.stop()
         logger.info(f"OBS WebSocket config set: {config.websocket_host}:{config.websocket_port}")
 
     def is_direct_capture(self) -> bool:
         return bool(self.config and getattr(self.config, 'capture_method', 'direct_window') == 'direct_window')
+
+    def is_spout_capture(self) -> bool:
+        return bool(self.config and self.config.capture_method == 'spout')
 
     def is_obs_control_enabled(self) -> bool:
         return bool(self.config and getattr(self.config, 'obs_control_enabled', False))
 
     def uses_obs_websocket(self) -> bool:
         """OBS WebSocket接続が必要な設定か。"""
-        return bool(self.config and (not self.is_direct_capture() or self.is_obs_control_enabled()))
+        if not self.config:
+            return False
+        return self.is_obs_control_enabled() or not (self.is_direct_capture() or self.is_spout_capture())
     
     def connect(self):
         """OBSに接続"""
@@ -112,7 +123,8 @@ class OBSWebSocketManager(QObject):
                     pass
                 self.client = None
             self.is_connected = False
-            self._emit_status("直接取得モード", False)
+            mode = "Spout2" if self.is_spout_capture() else "直接取得モード"
+            self._emit_status(mode, False)
             return True
 
         if not OBSWS_AVAILABLE:
@@ -312,7 +324,7 @@ class OBSWebSocketManager(QObject):
         """監視対象ソースが設定されているかチェック"""
         if not self.config:
             return False
-        if self.is_direct_capture():
+        if self.is_direct_capture() or self.is_spout_capture():
             return True
         return bool(self.config.monitor_source_name and self.config.monitor_source_name.strip())
 
@@ -322,7 +334,7 @@ class OBSWebSocketManager(QObject):
             return False
         if self.is_direct_capture():
             return True
-        return self.is_connected and self.is_monitor_source_configured()
+        return self.is_spout_capture() or (self.is_connected and self.is_monitor_source_configured())
     
     def get_status(self) -> tuple[str, bool]:
         """
@@ -334,6 +346,13 @@ class OBSWebSocketManager(QObject):
         """
         if not self.config:
             return self.ui.obs.not_configured, False
+        elif self.is_spout_capture():
+            status = self.spout_capture.current_status()
+            ready = self.spout_capture.is_connected
+            message = status[1] if status else "Spout: " + self.config.spout_sender_name
+            if self.is_obs_control_enabled() and not self.is_connected:
+                return f"{message} / OBS: {self.ui.obs.not_connected}", False
+            return message, ready
         elif self.is_direct_capture() and not self.is_obs_control_enabled():
             error = self.direct_capture.last_error if self.direct_capture else ""
             if error:
@@ -452,6 +471,12 @@ class OBSWebSocketManager(QObject):
     
     def screenshot(self):
         """設定された方式のキャプチャをself.screenに格納 (PIL Image)"""
+        if self.is_spout_capture():
+            from PIL import Image
+
+            frame = self.spout_capture.get_latest_frame()
+            self.screen = Image.fromarray(frame) if frame is not None else None
+            return
         if self.is_direct_capture():
             if self.direct_capture is None:
                 self.direct_capture = DirectWindowCapture(self.config)

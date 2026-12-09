@@ -25,6 +25,9 @@ class UIText:
 
         # ツールメニュー
         score_viewer = 'スコアビューワ(&V)'
+        html_catalog = 'OBSテンプレートカタログ…'
+        import_score_csv = 'スコアCSVをインポート…'
+        game_overlay = 'ゲーム画面にログを表示'
 
         # 言語メニュー
         japanese = '日本語'
@@ -95,6 +98,7 @@ class UIText:
         method_group = 'キャプチャ方式'
         method_label = '方式:'
         method_obs_websocket = 'OBS WebSocket'
+        spout_sender = 'Spout送信名'
         method_direct_window = '直接取得'
         direct_capture_all_monitors = '自動判定せずに常に全モニターを対象にする'
         direct_capture_all_monitors_tip = 'OFFの場合は、対象ウィンドウの位置から必要なときだけ自動で全モニターを対象にします。'

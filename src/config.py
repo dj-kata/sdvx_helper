@@ -21,6 +21,8 @@ class Config:
         self.monitor_source_name: str = ''
         """スクリーンショットを取得する OBS ソース名"""
         self.capture_method: str = 'direct_window'
+        self.spout_sender_name: str = 'Spout_OBS_Filter'
+        self.game_overlay_enabled: bool = False
         """'obs_websocket' = OBS WebSocket / 'direct_window' = ゲームウィンドウを直接取得"""
         self.direct_capture_exe: str = 'sv6c.exe'
         """直接取得対象のプロセス名"""
