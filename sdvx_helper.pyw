@@ -157,12 +157,7 @@ class MainWindow(MainWindowUI):
         self.current_title: str | None = None  # detect/selectで確定した曲タイトル
         self.current_diff = None               # detect/selectで確定した難易度
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
-        self.result_timestamp: int = 0         # リザルト画面に入った時刻
-        self.result_pre = None                 # 前回のリザルト読み取り結果
-        self.result_data_pre = None            # 前回のリザルト読み取りキー(summary用)
-        self._result_summary_captured_key = None
-        self._unknown_result_image_saved_key = None
-        self._unknown_result_discord_sent_key = None
+        self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
         self._portal_pending_results = []      # 今回の起動中に自己ベスト更新したPortal送信対象
@@ -856,14 +851,20 @@ class MainWindow(MainWindowUI):
             self.current_diff = None
             logger.info(f"detect切り出し短期待機開始: delay={DETECT_CAPTURE_DELAY:.3f}s")
 
-        # result状態に入った時刻を記録
-        if new.is_result_screen() and not old.is_result_screen():
-            self.result_timestamp = int(datetime.datetime.now().timestamp())
-            self.result_pre = None
+        if new == detect_mode.play:
+            self._reset_result_capture()
+        elif old.is_result_screen() and not new.is_result_screen():
+            # 一時的な認識外れでは同じプレーとして扱い、読み取りだけ確認し直す。
             self.result_data_pre = None
-            self._result_summary_captured_key = None
-            self._unknown_result_image_saved_key = None
-            self._unknown_result_discord_sent_key = None
+
+    def _reset_result_capture(self):
+        """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
+        self.result_timestamp: int | None = None
+        self.result_data_pre: tuple | None = None
+        self._result_registered = False
+        self._result_image_path: Path | None = None
+        self._result_summary_captured = False
+        self._unknown_result_discord_sent = False
 
     # ── 各モードの処理 ────────────────────────────────────────────────────────
 
@@ -1016,8 +1017,13 @@ class MainWindow(MainWindowUI):
 
     def _process_result(self):
         """リザルト画面の処理: スコアを DB に登録して画像保存"""
+        if self._result_registered:
+            return
+        if self.result_timestamp is None:
+            self.result_timestamp = int(datetime.datetime.now().timestamp())
         data = self.screen_reader.read_from_result()
         if not data:
+            self.result_data_pre = None
             return
 
         recognized_title = data.get('title')
@@ -1036,6 +1042,7 @@ class MainWindow(MainWindowUI):
         bestex     = data.get('bestexscore')
 
         if score is None or lamp is None:
+            self.result_data_pre = None
             logger.warning(
                 "リザルト登録スキップ: スコア/ランプ認識不足 "
                 f"title={recognized_title!r}, difficulty={data.get('difficulty')}, "
@@ -1044,30 +1051,23 @@ class MainWindow(MainWindowUI):
             return
 
         result_data_key = self._result_data_key(data)
-        is_result_data_confirmed = result_data_key == self.result_data_pre
-        self.result_data_pre = result_data_key
+        # 同一内容を2回連続で読み取ったら確定。
+        if result_data_key != self.result_data_pre:
+            self.result_data_pre = result_data_key
+            return
 
         title = recognized_title or self.current_title
-        diff  = data.get('difficulty') or self.current_diff
+        diff = data.get('difficulty') or self.current_diff
         if not title or diff is None:
-            if is_result_data_confirmed:
-                self._capture_result_summary_from_current_screen(
-                    result_data_key,
-                    self.result_timestamp,
-                )
-                self._save_unknown_result_image_once(
-                    result_data_key,
-                    score=score,
-                    exscore=exscore,
-                    lamp=lamp,
-                )
-                self._send_unknown_discord_result_once(
-                    result_data_key,
-                    score=score,
-                    exscore=exscore,
-                    lamp=lamp,
-                    screen=self._current_result_screen(),
-                )
+            screen = self._current_result_screen()
+            self._capture_result_summary_from_current_screen(self.result_timestamp, screen=screen)
+            if self.config.autosave_image and screen is not None and self._result_image_path is None:
+                self._result_image_path = self.save_image(
+                    score=score, exscore=exscore, lamp=lamp, screen=screen,
+                ) or None
+            self._send_unknown_discord_result_once(
+                score=score, exscore=exscore, lamp=lamp, screen=screen,
+            )
             return
 
         self.current_title = title
@@ -1089,11 +1089,6 @@ class MainWindow(MainWindowUI):
             bestexscore=bestex,
         )
 
-        # 同一内容を2回連続で読み取ったら確定
-        if result != self.result_pre:
-            self.result_pre = result
-            return
-
         result_jacket_saved = self.result_database.save_jacket_image(
             result.chart_id,
             data.get('jacket_img'),
@@ -1112,7 +1107,9 @@ class MainWindow(MainWindowUI):
         )
         should_include_summary = self._should_include_summary_result(is_result_updated)
 
-        if self.result_database.add(result):
+        added = self.result_database.add(result)
+        self._result_registered = True
+        if added:
             self.result_database.save()
             self.play_count += 1
             if is_result_updated:
@@ -1144,41 +1141,30 @@ class MainWindow(MainWindowUI):
                 )
 
             screen = self._current_result_screen()
-            self._send_discord_result(
-                result=result,
-                info=info,
-                pre_score=pre_score,
-                pre_exscore=pre_exscore,
-                is_result_updated=is_result_updated,
-                screen=screen,
-            )
+            if not self._unknown_result_discord_sent:
+                self._send_discord_result(
+                    result=result,
+                    info=info,
+                    pre_score=pre_score,
+                    pre_exscore=pre_exscore,
+                    is_result_updated=is_result_updated,
+                    screen=screen,
+                )
 
-            # 画像保存 + スクリーンショット版サマリー生成
             if self.config.autosave_image:
                 if should_include_summary:
-                    self._capture_result_summary_from_current_screen(
-                        result_data_key,
-                        result.timestamp,
-                        screen=screen,
-                    )
+                    self._capture_result_summary_from_current_screen(result.timestamp, screen=screen)
 
-                if (
-                    not recognized_title
-                    or self._should_save_result_image(is_result_updated)
-                ):
-                    saved_image_path = self.save_image(
-                        score=score,
-                        exscore=exscore,
-                        lamp=lamp,
-                        screen=screen,
-                    )
-                    if saved_image_path:
-                        self.result_database.update_result_image_path(
-                            result,
-                            str(saved_image_path),
-                        )
-                else:
-                    logger.info(f"画像保存スキップ(更新なし): {result}")
+                if self._result_image_path is None:
+                    if not recognized_title or self._should_save_result_image(is_result_updated):
+                        self._result_image_path = self.save_image(
+                            score=score, exscore=exscore, lamp=lamp, screen=screen,
+                        ) or None
+                    else:
+                        logger.info(f"画像保存スキップ(更新なし): {result}")
+
+            if self._result_image_path is not None:
+                self.result_database.update_result_image_path(result, str(self._result_image_path))
 
             logger.info(f"リザルト登録: {result}")
             self.statusBar().showMessage(f"リザルト登録: {get_title_with_chart(title, diff)}", 10000)
@@ -1211,11 +1197,10 @@ class MainWindow(MainWindowUI):
 
         threading.Thread(target=_post, daemon=True, name="DiscordWebhookThread").start()
 
-    def _send_unknown_discord_result_once(self, result_data_key: tuple,
-                                          score=None, exscore=None, lamp=None,
+    def _send_unknown_discord_result_once(self, score=None, exscore=None, lamp=None,
                                           screen=None):
         """曲名未確定リザルトを、設定されたDiscordルールへ1回だけ送信する。"""
-        if self._unknown_result_discord_sent_key == result_data_key:
+        if self._unknown_result_discord_sent:
             return
         rules = matching_unrecognized_discord_rules(self.config)
         if not rules:
@@ -1234,7 +1219,7 @@ class MainWindow(MainWindowUI):
                     webhook_url=str(rule.get('webhook_url', '')).strip(),
                 )
 
-        self._unknown_result_discord_sent_key = result_data_key
+        self._unknown_result_discord_sent = True
         threading.Thread(
             target=_post,
             daemon=True,
@@ -1280,32 +1265,9 @@ class MainWindow(MainWindowUI):
             return True
         return is_result_updated
 
-    def _save_unknown_result_image_once(
-        self,
-        result_data_key: tuple,
-        score=None,
-        exscore=None,
-        lamp=None,
-    ) -> bool:
-        """曲名未確定のリザルト画像を、同一読み取りにつき1回だけ保存する。"""
-        if not self.config.autosave_image:
-            return False
-        if self._unknown_result_image_saved_key == result_data_key:
-            return False
-
-        screen = self._current_result_screen()
-        if screen is None:
-            return False
-
-        if self.save_image(score=score, exscore=exscore, lamp=lamp, screen=screen):
-            self._unknown_result_image_saved_key = result_data_key
-            logger.info(f"曲名未確定リザルト画像保存: {result_data_key}")
-            return True
-        return False
-
     @staticmethod
     def _result_data_key(data: dict) -> tuple:
-        """リザルト読み取りの安定判定とsummary重複防止に使うキー。"""
+        """リザルト読み取りの安定判定に使うキー。"""
         return (
             data.get('title'),
             data.get('difficulty'),
@@ -1317,14 +1279,13 @@ class MainWindow(MainWindowUI):
 
     def _capture_result_summary_from_current_screen(
         self,
-        result_data_key: tuple,
         timestamp: int,
         screen=None,
     ) -> bool:
         """現在のリザルト画面を summary_*.png 用に取り込む。"""
         if not self.config.autosave_image:
             return False
-        if self._result_summary_captured_key == result_data_key:
+        if self._result_summary_captured:
             return False
 
         screen = screen or self._current_result_screen()
@@ -1339,7 +1300,7 @@ class MainWindow(MainWindowUI):
             return False
 
         self._result_summary_items.append(summary_item)
-        self._result_summary_captured_key = result_data_key
+        self._result_summary_captured = True
         generate_summary_from_items(
             self._result_summary_items,
             bg_alpha=getattr(self.config, 'summary_bg_alpha', 200),
@@ -1421,12 +1382,9 @@ class MainWindow(MainWindowUI):
             # 回転補正済み画像を優先、なければ生キャプチャ
             screen = screen or self._current_result_screen()
             if screen is not None:
-                save_mode = self.screen_reader.detect_screen()
-                if save_mode != detect_mode.init:
-                    self.current_mode = save_mode
                 crop_info_area = (
                     getattr(self.config, 'autosave_result_info_area_only', False)
-                    and save_mode.is_result_screen()
+                    and self.screen_reader.is_onresult()
                 )
                 if crop_info_area:
                     screen = crop_result_info_area(screen)
