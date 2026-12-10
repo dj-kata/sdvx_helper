@@ -39,7 +39,7 @@ def expand_result_info_area(img: Image.Image) -> Image.Image:
     return full
 
 
-_RIVAL_LAMPS = (
+RIVAL_LAMP_FILES = (
     None, "log_lamp_failed.png", "log_lamp_clear.png", "log_lamp_hard.png",
     "log_lamp_exh.png", "log_lamp_uc.png", "log_lamp_puc.png",
 )
@@ -64,10 +64,10 @@ def _rival_font(size: int, *, bold: bool = False):
 
 @lru_cache
 def _rival_lamp(value: int, height: int) -> Image.Image | None:
-    if not 0 < value < len(_RIVAL_LAMPS):
+    if not 0 < value < len(RIVAL_LAMP_FILES):
         return None
     try:
-        with Image.open(Path("resources") / _RIVAL_LAMPS[value]) as source:
+        with Image.open(Path("resources") / RIVAL_LAMP_FILES[value]) as source:
             icon = source.convert("RGBA")
             icon.thumbnail((70, height), Image.Resampling.LANCZOS)
             return icon

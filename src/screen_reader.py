@@ -127,6 +127,7 @@ class ScreenReader:
         self._orientation = orientation  # None = 自動検出
         self._img: Image.Image | None = None  # 回転補正済み画像
         self._fail_count = 0  # 連続認識失敗カウント
+        self.portrait_content_region = (0.0, 0.0, 1.0, 1.0)
 
     @property
     def corrected_screen(self) -> "Image.Image | None":
@@ -149,8 +150,15 @@ class ScreenReader:
 
         if self._orientation is not None:
             rotated = self._rotate_img(img, self._orientation)
-            self._img = self._normalize_portrait(rotated)
+            box = self._portrait_content_box(rotated)
+            x1, y1, x2, y2 = box
+            self.portrait_content_region = (
+                x1 / rotated.width, y1 / rotated.height,
+                x2 / rotated.width, y2 / rotated.height,
+            )
+            self._img = self._normalize_portrait(rotated, box)
         else:
+            self.portrait_content_region = (0.0, 0.0, 1.0, 1.0)
             self._img = img  # 向き不明でも仮セット
 
     @staticmethod
@@ -159,36 +167,29 @@ class ScreenReader:
         return img.rotate(angle, expand=True) if angle else img
 
     @staticmethod
-    def _normalize_portrait(img: Image.Image) -> Image.Image:
-        """黒帯を除去したうえで _EXPECTED_SIZE (1080×1920) にリサイズする。
+    def _portrait_content_box(img: Image.Image) -> tuple[int, int, int, int]:
+        """正立画像のうち、黒帯を除いたゲーム画面の領域を返す。"""
+        width, height = img.size
+        if img.size != _EXPECTED_SIZE:
+            arr = np.array(img.convert("L"))
+            rows = np.where(arr.max(axis=1) > _BLACKBAR_LUM_TH)[0]
+            cols = np.where(arr.max(axis=0) > _BLACKBAR_LUM_TH)[0]
+            if len(rows) and len(cols):
+                x1, x2 = int(cols[0]), int(cols[-1]) + 1
+                y1, y2 = int(rows[0]), int(rows[-1]) + 1
+                if x1 > width * 0.05 or x2 < width * 0.95 or y1 > height * 0.05 or y2 < height * 0.95:
+                    return x1, y1, x2, y2
+        return 0, 0, width, height
 
-        OBSがレターボックス付きでキャプチャした場合や、
-        想定外の解像度で入力された場合に座標系を統一する。
-        """
-        if img.size == _EXPECTED_SIZE:
-            return img
-
-        # グレースケールで輝度を調べ、黒帯行・列を検出
-        arr = np.array(img.convert("L"))
-        row_max = arr.max(axis=1)  # shape (h,)
-        col_max = arr.max(axis=0)  # shape (w,)
-
-        non_black_rows = np.where(row_max > _BLACKBAR_LUM_TH)[0]
-        non_black_cols = np.where(col_max > _BLACKBAR_LUM_TH)[0]
-
-        if len(non_black_rows) > 0 and len(non_black_cols) > 0:
-            y1 = int(non_black_rows[0])
-            y2 = int(non_black_rows[-1]) + 1
-            x1 = int(non_black_cols[0])
-            x2 = int(non_black_cols[-1]) + 1
-            w, h = img.size
-            # 全体の5%以上が黒帯と判断できる場合だけクロップ
-            if x1 > w * 0.05 or x2 < w * 0.95 or y1 > h * 0.05 or y2 < h * 0.95:
-                img = img.crop((x1, y1, x2, y2))
-
+    @classmethod
+    def _normalize_portrait(cls, img: Image.Image, box=None) -> Image.Image:
+        """黒帯を除去し、認識に使う 1080×1920 に揃える。"""
+        if box is None:
+            box = cls._portrait_content_box(img)
+        if box != (0, 0, img.width, img.height):
+            img = img.crop(box)
         if img.size != _EXPECTED_SIZE:
             img = img.resize(_EXPECTED_SIZE, Image.LANCZOS)
-
         return img
 
     def _auto_detect_orientation(self, img: Image.Image) -> screen_orientation | None:

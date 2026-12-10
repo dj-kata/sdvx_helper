@@ -6,9 +6,13 @@ import time
 from ctypes import wintypes
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import QWidget
 
 from src.classes import detect_mode
+from src.funcs import calc_chart_id
+from src.game_overlay_panels import draw_overlay_panels, overlay_panels, overlay_viewport
+from src.result_image import RESULT_FULL_SIZE
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -26,18 +30,9 @@ class GameOverlay(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.label = QLabel()
-        self.label.setTextFormat(Qt.PlainText)
-        self.label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.label.setWordWrap(True)
-        self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.label.setStyleSheet(
-            "QLabel { color: white; background: rgba(12, 19, 34, 225);"
-            "border: 1px solid #6ba5dc; border-radius: 8px; padding: 8px; }"
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.label)
+        self._scene = None
+        self._window_rect = None
+        self._next_topmost_refresh = 0.0
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.refresh)
@@ -85,8 +80,14 @@ class GameOverlay(QWidget):
         if not bbox:
             self._hide_for("ゲームウィンドウの領域を取得できません")
             return
-        text = self.overlay_text()
-        if not text:
+        server = window.result_database.ws_server
+        song = (server.cursong_data or {}) if server else {}
+        chart_id = calc_chart_id(window.current_title, window.current_diff)
+        if song.get("chart_id") != chart_id:
+            song = {}
+        today = (server.today_results_data or {}).get("items", ()) if server else ()
+        panels = overlay_panels(window.current_mode, window.config, song, today)
+        if not panels:
             self._hide_for("有効な表示項目のデータがありません")
             return
 
@@ -102,13 +103,19 @@ class GameOverlay(QWidget):
         if self._excluded_hwnd != hwnd and now < self._next_affinity_check:
             return
 
-        self.label.setText(text)
-        panel_width = min(int(width * 0.92), 580)
-        panel_height = min(int(height * 0.46), 255)
-        # Qtのレイアウトにも論理ピクセルでサイズを通知する。
-        dpr = self.devicePixelRatioF()
-        self.resize(max(1, round(panel_width / dpr)), max(1, round(panel_height / dpr)))
-        self.show()
+        reader = window.screen_reader
+        scene = (panels, manager.screen.size, reader.get_orientation(), reader.portrait_content_region)
+        if scene != self._scene:
+            self._scene = scene
+            self.update()
+        rect = (left, top, width, height)
+        geometry_changed = rect != self._window_rect
+        needs_show = not self.isVisible()
+        if geometry_changed or needs_show:
+            dpr = self.devicePixelRatioF()
+            self.resize(max(1, round(width / dpr)), max(1, round(height / dpr)))
+        if needs_show:
+            self.show()
         hwnd = int(self.winId())
         if self._excluded_hwnd != hwnd:
             # 表示初期化後のHWNDに適用し、一時的に失敗した場合は再試行する。
@@ -119,49 +126,31 @@ class GameOverlay(QWidget):
             self._excluded_hwnd = hwnd
 
         # Win32座標で配置し、DPIが異なるモニター間でも位置を合わせる。
-        if not self.user32.SetWindowPos(
-            hwnd, wintypes.HWND(-1), left + (width - panel_width) // 2,
-            bottom - panel_height - int(height * 0.05),
-            panel_width, panel_height, 0x0010,  # SWP_NOACTIVATE
-        ):
-            self._hide_for(f"ウィンドウを配置できません (Win32 {ctypes.get_last_error()})")
-            return
+        if geometry_changed or needs_show or now >= self._next_topmost_refresh:
+            if not self.user32.SetWindowPos(hwnd, wintypes.HWND(-1), *rect, 0x0010):
+                self._hide_for(f"ウィンドウを配置できません (Win32 {ctypes.get_last_error()})")
+                return
+            self._window_rect = rect
+            self._next_topmost_refresh = now + 1.0
         self._last_hidden_reason = None
 
-    def overlay_text(self):
-        server = self.window.result_database.ws_server
-        if not server:
-            return ""
-        song = server.cursong_data or {}
-        today = (server.today_results_data or {}).get("items", [])
-        config = self.window.config
-        jp = config.language == "ja"
-
-        def score(value):
-            return f"{value:,}" if value is not None else "—"
-
-        lines = []
-        if config.game_overlay_song_history and song.get("title"):
-            title = "単曲ログ" if jp else "Song history"
-            lines.append(f"{title} · {song['title']} [{song['display_difficulty']}]")
-            lines.append(f"BEST {score(song['best_score'])}  /  EX {score(song['best_ex'])}")
-            lines.extend(
-                f"{item['date']}  {score(item.get('score'))}  EX {score(item.get('exscore'))}"
-                for item in song["items"][:2]
-            )
-        if config.game_overlay_rivals:
-            rivals = [item for item in song.get("rival_items", []) if not item.get("is_me")]
-            if rivals:
-                lines.append("ライバル" if jp else "Rivals")
-                lines.extend(
-                    f"{item['player']}  {score(item.get('score'))}"
-                    for item in rivals[:2]
-                )
-        if config.game_overlay_today_results and today:
-            title = "当日のプレーログ" if jp else "Today's results"
-            lines.append(f"{title} · {len(today)}")
-            lines.extend(
-                f"{item['title']} [{item['difficulty']}]  {score(item.get('score'))}"
-                for item in today[:3]
-            )
-        return "\n".join(lines)
+    def paintEvent(self, event):
+        if self._scene is None:
+            return
+        panels, source_size, orientation, content = self._scene
+        angle, (x, y, width, height) = overlay_viewport(
+            self.width(), self.height(), source_size, orientation, content,
+        )
+        with QPainter(self) as painter:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), Qt.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            if angle == 90:
+                painter.translate(self.width(), 0)
+            elif angle == -90:
+                painter.translate(0, self.height())
+            painter.rotate(angle)
+            painter.translate(x, y)
+            painter.scale(width / RESULT_FULL_SIZE[0], height / RESULT_FULL_SIZE[1])
+            draw_overlay_panels(painter, panels)
