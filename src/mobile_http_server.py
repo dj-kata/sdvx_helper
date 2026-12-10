@@ -130,6 +130,9 @@ class MobileScoreHTTPServer:
                 if path == "/api/folders/saved-images":
                     self._send_json(result_database.get_mobile_saved_images_data())
                     return
+                if path == "/api/folders/receipt":
+                    self._send_json(result_database.get_mobile_receipt_data())
+                    return
                 if path == "/api/history":
                     limit = int((query.get("limit") or ["200"])[0])
                     offset = int((query.get("offset") or ["0"])[0])
@@ -158,6 +161,17 @@ class MobileScoreHTTPServer:
                             "image/jpeg",
                             cache_control="no-store",
                         )
+                    return
+                if path == "/api/receipt-images/v2":
+                    self._send_body(
+                        HTTPStatus.OK,
+                        result_database.generate_mobile_v2_receipt_image(),
+                        "image/png",
+                        cache_control="no-store",
+                    )
+                    return
+                if path == "/api/receipt-images/v1":
+                    self._send_file(Path("out") / "summary_full.png", cache_control="no-store")
                     return
                 if path.startswith("/api/charts/"):
                     chart_id = path.rsplit("/", 1)[-1]

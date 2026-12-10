@@ -137,6 +137,33 @@
       color: var(--muted);
       font-size: 12px;
     }
+    .receipt-layouts {
+      display: grid;
+      gap: 10px;
+    }
+    .receipt-layout {
+      width: 100%;
+      min-height: 94px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 12px;
+      align-items: center;
+      border: 1px solid color-mix(in srgb, var(--coral), var(--line) 48%);
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--panel), #22172a);
+      color: var(--text);
+      padding: 14px;
+      text-align: left;
+    }
+    .receipt-layout:disabled {
+      opacity: 0.45;
+    }
+    .receipt-layout b, .receipt-layout span {
+      display: block;
+    }
+    .receipt-layout b { font-size: 17px; }
+    .receipt-layout span { margin-top: 7px; color: var(--muted); font-size: 12px; }
+    .receipt-layout strong { color: var(--blue); font-size: 13px; }
     .toolbar {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
@@ -657,9 +684,9 @@
         ["VF", fmtTotalVf(data.total_vf)],
       ]);
       const special = data.special.map((f) => {
-        const cls = f.id === "current" ? "current" : (["history", "saved-images"].includes(f.id) ? "history" : "primary");
+        const cls = f.id === "current" ? "current" : (["history", "saved-images", "receipt"].includes(f.id) ? "history" : "primary");
         return `<button class="folder ${cls}" data-folder="${f.id}">
-          <b>${escapeText(f.label)}</b><span>${f.count} items</span>
+          <b>${escapeText(f.label)}</b><span>${escapeText(f.count_label || `${f.count} items`)}</span>
         </button>`;
       }).join("");
       const levels = data.levels.map((f) => `<button class="folder" data-folder="${f.id}">
@@ -726,6 +753,23 @@
       $("combineImagesBtn").addEventListener("click", openCombinedResultImage);
       $("postSelectedBtn").addEventListener("click", postSelectedScores);
       drawSavedImagesList(state.allItems);
+    }
+
+    function renderReceipt(data) {
+      clearSelectionMode();
+      state.view = "receipt";
+      const items = data.items || [];
+      setTitle(data.folder.label);
+      setStats([["LAYOUTS", items.length], ["V2", "TODAY"], ["V1", "CLASSIC"]]);
+      $("content").innerHTML = `<div class="receipt-layouts">${items.map((item) => `
+        <button class="receipt-layout" type="button" data-receipt-url="${escapeText(item.image_url)}" ${item.available ? "" : "disabled"}>
+          <span><b>${escapeText(item.label)}</b><span>${escapeText(item.description)}</span></span>
+          <strong>${item.available ? "OPEN IMAGE" : "NO IMAGE"}</strong>
+        </button>
+      `).join("")}</div>`;
+      document.querySelectorAll("[data-receipt-url]").forEach((button) => {
+        button.addEventListener("click", () => window.open(button.dataset.receiptUrl, "_blank", "noopener"));
+      });
     }
 
     function buildSummary(items) {
@@ -990,6 +1034,12 @@
         if (id === "saved-images") {
           state.view = id;
           renderSavedImagesList(await api(`/api/folders/${id}`));
+          if (shouldPush) pushHistoryState();
+          return;
+        }
+        if (id === "receipt") {
+          state.view = id;
+          renderReceipt(await api("/api/folders/receipt"));
           if (shouldPush) pushHistoryState();
           return;
         }

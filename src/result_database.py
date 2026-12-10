@@ -96,6 +96,7 @@ class ResultDatabase:
         self._mobile_api_lock = threading.RLock()
         self._session_image_dir: TemporaryDirectory | None = None
         self._session_images: dict[str, OneResult] = {}
+        self.mobile_receipt_start_time: int | None = None
 
         self.portal_manager = None  # メインウィンドウからセットされる
         self._bests_cache_portal_signature = None
@@ -1222,6 +1223,47 @@ class ResultDatabase:
             "items": items,
         }
 
+    def _mobile_receipt_start_timestamp(self) -> int:
+        if self.mobile_receipt_start_time is not None:
+            return int(self.mobile_receipt_start_time)
+        offset = int(getattr(self.config, "autoload_offset", 4) or 0)
+        return int(datetime.datetime.now().timestamp()) - offset * 3600
+
+    def get_mobile_receipt_data(self) -> dict:
+        """スマホビューで選択できるレシート画像レイアウトを返す。"""
+        v1_path = Path("out") / "summary_full.png"
+        return {
+            "folder": {"id": "receipt", "label": "RECEIPT"},
+            "items": [
+                {
+                    "id": "v2",
+                    "label": "V2 LAYOUT",
+                    "description": "Today's results style",
+                    "image_url": "/api/receipt-images/v2",
+                    "available": True,
+                },
+                {
+                    "id": "v1",
+                    "label": "V1 LAYOUT",
+                    "description": "summary_full.png",
+                    "image_url": "/api/receipt-images/v1",
+                    "available": v1_path.is_file(),
+                },
+            ],
+        }
+
+    def generate_mobile_v2_receipt_image(self) -> bytes:
+        from src.receipt_image import generate_v2_receipt_image
+
+        data = self.get_today_results_data(self._mobile_receipt_start_timestamp())
+        items = []
+        for item in data["items"]:
+            row = dict(item)
+            jacket_path = self._jacket_path(row.get("chart_id"))
+            row["jacket_path"] = str(jacket_path) if jacket_path.is_file() else "resources/no_jacket.png"
+            items.append(row)
+        return generate_v2_receipt_image(items)
+
     def generate_mobile_combined_result_image(self, image_ids: list[str]) -> bytes | None:
         images = []
         for image_id in dict.fromkeys(image_ids):
@@ -1385,6 +1427,12 @@ class ResultDatabase:
                     "id": "saved-images",
                     "label": "SAVED IMAGES",
                     "count": saved_image_count,
+                },
+                {
+                    "id": "receipt",
+                    "label": "RECEIPT",
+                    "count": 2,
+                    "count_label": "2 layouts",
                 },
                 {
                     "id": "current",

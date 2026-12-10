@@ -43,6 +43,7 @@ class SessionResultImageTests(unittest.TestCase):
                                    timestamp=101, detect_mode=detect_mode.result)
                 db.update_session_result_image(first_id, result)
                 db.results.append(result)
+                db.mobile_receipt_start_time = 0
                 second_id = db.cache_session_result_image(first, screen)
                 self.assertNotEqual(first_id, second_id)
                 self.assertIsNone(result.image_path)
@@ -56,6 +57,29 @@ class SessionResultImageTests(unittest.TestCase):
                     folders = {folder['id']: folder for folder in json.load(response)['special']}
                 self.assertNotIn('session-images', folders)
                 self.assertEqual(folders['saved-images']['count'], 3)
+                self.assertEqual(folders['receipt']['count'], 2)
+                with urlopen(base + '/api/folders/receipt', timeout=5) as response:
+                    receipt = json.load(response)
+                self.assertEqual([item['id'] for item in receipt['items']], ['v2', 'v1'])
+                with urlopen(base + '/api/receipt-images/v2', timeout=5) as response:
+                    self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                    self.assertEqual(response.headers['Content-Type'], 'image/png')
+                    with Image.open(io.BytesIO(response.read())) as receipt_image:
+                        self.assertEqual(receipt_image.width, 1200)
+                        self.assertGreater(receipt_image.height, 100)
+                receipt_dir = Path(tmp) / 'out'
+                receipt_dir.mkdir()
+                v1_body = b'unchanged-summary-full-png'
+                (receipt_dir / 'summary_full.png').write_bytes(v1_body)
+                real_path = Path
+                with patch(
+                    'src.mobile_http_server.Path',
+                    side_effect=lambda value: receipt_dir if str(value) == 'out' else real_path(value),
+                ):
+                    with urlopen(base + '/api/receipt-images/v1', timeout=5) as response:
+                        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                        self.assertEqual(response.headers['Content-Type'], 'image/png')
+                        self.assertEqual(response.read(), v1_body)
                 with urlopen(base + '/api/folders/saved-images', timeout=5) as response:
                     items = json.load(response)['items']
                 self.assertEqual([item['title'] for item in items], ['Unknown result', 'Recognized', 'Saved'])

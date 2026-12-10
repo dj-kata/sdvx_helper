@@ -143,6 +143,7 @@ class MainWindow(MainWindowUI):
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
         self._start_time: int = int(datetime.datetime.now().timestamp())
+        self.result_database.mobile_receipt_start_time = self.start_time_with_offset
         self.play_count: int = 0
         self.play_time_seconds: float = 0.0
         self._last_playtime_tick: float = datetime.datetime.now().timestamp()
@@ -261,6 +262,7 @@ class MainWindow(MainWindowUI):
     def _refresh_autoload_offset_dependent_state(self):
         """自動読み込みオフセット変更後に派生表示を再計算・再配信する。"""
         self._count_today_plays()
+        self.result_database.mobile_receipt_start_time = self.start_time_with_offset
         self.result_database.broadcast_today_results_data(self.start_time_with_offset)
         self.broadcast_session_stats_data()
         logger.info(
