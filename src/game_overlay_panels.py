@@ -127,18 +127,25 @@ def _history(painter, width, height, song):
     items = song.get("items", ())[: min(8, (height - 106) // row_height)]
     _background(painter, width, 106 + len(items) * row_height, "#000077", "#ee070910")
     _band(painter, width, 3, 43, "#070840", "#23559b")
-    _text(painter, 12, 3, width - 120, 43, song["title"], size=26, bold=True)
     chart = f'{song.get("display_difficulty") or song.get("difficulty", "")} {song.get("lv") or ""}'
-    _text(painter, width - 109, 3, 96, 43, chart, size=20, align=Qt.AlignRight)
+    tier_s = song.get("gradeS_tier") or "—"
+    tier_puc = song.get("PUC_tier") or "—"
+    _text(painter, 12, 3, 96, 43, chart.strip(), size=20, bold=True, fit=True)
+    _text(painter, 114, 3, width * .40 - 12, 43, f"S-Tier  {tier_s}",
+          size=20, color=_SCORE, bold=True, fit=True)
+    _text(painter, width * .62, 3, width * .38 - 12, 43, f"PUC  {tier_puc}",
+          size=20, color=_EX, bold=True, fit=True)
 
     painter.fillRect(QRectF(3, 47, width - 6, 54), QColor("#883a4058"))
     best = song.get("best_score") or None
-    _text(painter, 13, 47, 60, 54, "BEST", size=17, bold=True)
-    _lamp(painter, song.get("best_lamp"), 77, 50, 48, 46)
-    _text(painter, 132, 47, 162, 54, _number(best), size=30, color=_SCORE, align=Qt.AlignRight, bold=True)
-    _text(painter, 310, 47, 90, 54, f'EX {_number(song.get("best_ex") or None)}', size=20, color=_EX)
-    _text(painter, 402, 47, width - 414, 54, f'VF {song.get("vf", 0) / 1000:.3f}',
-          size=18, align=Qt.AlignRight)
+    _text(painter, 13, 47, 54, 54, "BEST", size=16, bold=True)
+    _lamp(painter, song.get("best_lamp"), 67, 50, 42, 46)
+    _text(painter, 115, 47, width * .55 - 115, 54, _number(best),
+          size=24, color=_SCORE, align=Qt.AlignRight, bold=True, fit=True)
+    _text(painter, width * .57, 47, width * .17, 54, _number(song.get("best_ex") or None),
+          size=20, color=_EX, align=Qt.AlignRight, fit=True)
+    _text(painter, width * .76, 47, width * .24 - 12, 54, f'VF {song.get("vf", 0) / 1000:.3f}',
+          size=17, align=Qt.AlignRight, fit=True)
 
     for idx, item in enumerate(items):
         y = 103 + idx * row_height
@@ -154,14 +161,27 @@ def _history(painter, width, height, song):
               color=_EX, align=Qt.AlignRight)
 
 
+def _score_in_thousands(value, *, signed=False):
+    if value is None:
+        return "—"
+    if abs(value) < 1000:
+        return f"{value:+d}" if signed and value else str(value)
+    sign = "-" if value < 0 else "+" if signed else ""
+    return f"{sign}{abs(value) // 1000}k"
+
+
 def _rivals(painter, width, height, rivals):
     row_height = 22
     shown = rivals[: (height - 25) // row_height]
     _background(painter, width, 25 + len(shown) * row_height, "#000077", "#ee05060c")
     narrow = width < 350
-    # ランプ・スコア・差分・EXの並びはrival.htmlと同じ。
-    edges = (7, 34, width * .38, width * .49, width * .72, width * .85, width - 7)
-    for col, label in enumerate(("#", "PLAYER", "LAMP", "SCORE", "DIFF", "EX")):
+    if narrow:
+        edges = (7, 29, width * .48, width * .60, width * .80, width - 7)
+        labels = ("#", "PLAYER", "LAMP", "SCORE", "EX")
+    else:
+        edges = (7, 34, width * .38, width * .49, width * .72, width * .85, width - 7)
+        labels = ("#", "PLAYER", "LAMP", "SCORE", "DIFF", "EX")
+    for col, label in enumerate(labels):
         _text(painter, edges[col], 3, edges[col + 1] - edges[col] - 2, 19, label,
               size=10 if narrow else 13, align=Qt.AlignLeft if col == 1 else Qt.AlignHCenter, bold=True)
     for idx, row in enumerate(shown):
@@ -170,15 +190,17 @@ def _rivals(painter, width, height, rivals):
             painter.fillRect(QRectF(3, y, width - 6, row_height), QColor("#993c50b4"))
         rank = row.get("rank", "")
         _text(painter, edges[0], y, edges[1] - edges[0], row_height, rank,
-              size=17, color="#ffdd44" if rank == 1 else "#aaaaff", bold=True)
-        _text(painter, edges[1], y, edges[2] - edges[1] - 3, row_height, row["player"], size=16)
+              size=15 if narrow else 17, color="#ffdd44" if rank == 1 else "#aaaaff", bold=True)
+        _text(painter, edges[1], y, edges[2] - edges[1] - 3, row_height, row["player"], size=15 if narrow else 16)
         _lamp(painter, row.get("lamp"), edges[2], y + 1, edges[3] - edges[2], row_height - 2)
-        diff = row.get("diff")
-        values = (_number(row.get("score")), f"{diff:+,}" if diff is not None else "—",
-                  _number(row.get("exscore")))
-        for col, (value, color) in enumerate(zip(values, (_SCORE, "#ccffcc", _EX)), 3):
+        score = row.get("score")
+        values = [(_score_in_thousands(score) if narrow else _number(score), _SCORE)]
+        if not narrow:
+            values.append((_score_in_thousands(row.get("diff"), signed=True), "#ccffcc"))
+        values.append((_number(row.get("exscore")), _EX))
+        for col, (value, color) in enumerate(values, 3):
             _text(painter, edges[col], y, edges[col + 1] - edges[col] - 3, row_height,
-                  value, size=13 if narrow else 17, color=color, align=Qt.AlignRight, fit=True)
+                  value, size=13 if narrow else 16, color=color, align=Qt.AlignRight, fit=True)
 
 
 def _today(painter, width, height, items):
