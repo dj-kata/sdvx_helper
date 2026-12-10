@@ -26,7 +26,7 @@ $(target_zip): $(target)
 	@rm -rf $(project_name)/*.json
 	@$(ZIP) $(target_zip) $(project_name)
 
-$(target): $(srcs) $(html_files) version.txt $(wildcard .env)
+$(target): $(srcs) $(html_files) version.txt pyproject.toml uv.lock .python-version $(wildcard .env)
 	@rm -rf $(project_name)
 	@$(WUV) run $(UV_RUN_FLAGS) setup.py build
 	@echo "不要なファイルを削除中..."

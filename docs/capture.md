@@ -16,7 +16,7 @@
 2. キャプチャ方式で **Spout2** を選び、**Spout送信名** に同じ名前を入力します。初期値は `Spout_OBS_Filter` です。
 3. メイン画面で送信待ちから接続表示に変わることを確認します。
 
-Spout2 入力には受信ライブラリを含む環境が必要です。ソースから起動する場合は Windows x64 の Python 3.12 または 3.13 を使用し、Windows 版 uv で `uv sync --locked --extra spout` を実行します。
+Spout2 入力には受信ライブラリを含む環境が必要です。ソースから起動する場合は Windows x64 の Python 3.12 を使用し、Windows 版 uv で `uv sync --locked --python 3.12 --extra spout` を実行します。
 
 ## OBS WebSocket
 
