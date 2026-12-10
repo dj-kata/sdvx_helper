@@ -343,9 +343,10 @@ class MainWindowUI(QMainWindow):
                 zipfile_basename='sdvx_helper',
                 current_version=current_version,
                 main_exe_name='sdvx_helper.exe',
-                updator_exe_name='sdvx_helper.exe',
+                include_prerelease_updates=self.config.include_prerelease_updates,
             )
-            updater.check_and_update(show_no_update_message=True)
+            if updater.check_and_update(show_no_update_message=True):
+                self.close()
         except SystemExit:
             raise
         except Exception as e:

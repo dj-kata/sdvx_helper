@@ -80,6 +80,7 @@ class UIText:
         mobile_score_server_port = 'Mobile HTTP port:'
         obs_text_source = 'OBS Text Source Name:'
         keep_on_top = 'Always on Top'
+        include_prerelease_updates = 'Include pre-releases in update checks'
         csv_group = 'CSV Export'
         csv_export_path = 'CSV export path (empty=out/):'
 

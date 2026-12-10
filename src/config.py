@@ -42,6 +42,7 @@ class Config:
 
         # ─── 表示 ─────────────────────────────────────────────────────────
         self.keep_on_top: bool = False
+        self.include_prerelease_updates: bool = False
         self.language:    str  = 'ja'
         self.main_window_geometry: str | None = None
 

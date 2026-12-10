@@ -396,6 +396,8 @@ class ConfigDialog(QDialog):
 
         self.keep_on_top_check = QCheckBox(self.ui.feature.keep_on_top)
         other_layout.addRow(self.keep_on_top_check)
+        self.include_prerelease_updates_check = QCheckBox(self.ui.feature.include_prerelease_updates)
+        other_layout.addRow(self.include_prerelease_updates_check)
 
         layout.addWidget(other_group)
 
@@ -1324,6 +1326,7 @@ class ConfigDialog(QDialog):
     def load_config_values(self):
         """設定値をUIに反映"""
         self.keep_on_top_check.setChecked(self.config.keep_on_top)
+        self.include_prerelease_updates_check.setChecked(self.config.include_prerelease_updates)
         self.autoload_offset_spin.setValue(self.config.autoload_offset)
         self.websocket_data_port_edit.setText(str(self.config.websocket_data_port))
         self.mobile_score_server_enabled_check.setChecked(
@@ -1397,6 +1400,7 @@ class ConfigDialog(QDialog):
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
+        self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()
 
         try:

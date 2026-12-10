@@ -77,13 +77,12 @@ def check_auto_update():
             zipfile_basename='sdvx_helper',
             current_version=SWVER,
             main_exe_name='sdvx_helper.exe',
-            updator_exe_name='sdvx_helper.exe',
+            include_prerelease_updates=Config().include_prerelease_updates,
         )
-        updater.check_and_update()
-    except SystemExit:
-        raise
+        return updater.check_and_update()
     except Exception:
         logger.error(f"自動アップデート確認エラー:\n{traceback.format_exc()}")
+        return False
 
 
 class MainWindow(MainWindowUI):
@@ -1516,5 +1515,5 @@ def main():
 
 
 if __name__ == "__main__":
-    check_auto_update()
-    main()
+    if not check_auto_update():
+        main()

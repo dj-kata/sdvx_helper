@@ -80,6 +80,7 @@ class UIText:
         mobile_score_server_port = 'スマホ用HTTP port:'
         obs_text_source = 'OBSテキストソース名:'
         keep_on_top = '常に最前面表示する'
+        include_prerelease_updates = 'プレリリース版も更新対象にする'
         csv_group = 'CSV出力'
         csv_export_path = 'CSV出力先(空=out/):'
 
