@@ -116,6 +116,7 @@ build_exe_options = {
     "packages": [
         "PySide6.QtCore",
         "PySide6.QtGui",
+        "PySide6.QtNetwork",
         "PySide6.QtWidgets",
         "PIL",
         "bs4",

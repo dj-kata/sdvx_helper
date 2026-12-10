@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QProgressBar, QListWidget, QListWidgetItem)
 from PySide6.QtGui import QIntValidator, QDesktopServices
 
+from src.network_info import get_local_ipv4_interfaces
+
 from src.config import Config
 from src.logger import get_logger
 from src.funcs import load_ui_text, convert_difficulty, convert_lamp
@@ -394,6 +396,12 @@ class ConfigDialog(QDialog):
         other_layout.addRow(
             self.ui.feature.mobile_score_server_port,
             self.mobile_score_server_port_edit,
+        )
+
+        self.mobile_score_server_interface_combo = QComboBox()
+        other_layout.addRow(
+            self.ui.feature.mobile_score_server_interface,
+            self.mobile_score_server_interface_combo,
         )
 
         self.keep_on_top_check = QCheckBox(self.ui.feature.keep_on_top)
@@ -1341,6 +1349,8 @@ class ConfigDialog(QDialog):
             str(getattr(self.config, 'mobile_score_server_port', 8787))
         )
 
+        self._load_mobile_score_server_interfaces()
+
         self.image_save_path_edit.setText(self.config.image_save_path)
         self.autosave_image_check.setChecked(self.config.autosave_image)
         self.autosave_result_info_area_only_check.setChecked(
@@ -1403,6 +1413,23 @@ class ConfigDialog(QDialog):
         self._portal_token_edit.setText(self.config.portal_token)
         self._portal_player_name_edit.setText(self.config.player_name)
 
+    def _load_mobile_score_server_interfaces(self):
+        selected = self.config.mobile_score_server_interface
+        combo = self.mobile_score_server_interface_combo
+        combo.clear()
+        combo.addItem(self.ui.feature.mobile_score_server_interface_auto, "")
+        for nic in get_local_ipv4_interfaces():
+            combo.addItem(f"{nic.label} ({nic.address})", nic.name)
+
+        index = combo.findData(selected)
+        if index < 0:
+            combo.addItem(
+                f"{selected} ({self.ui.feature.mobile_score_server_interface_missing})",
+                selected,
+            )
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
+
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
@@ -1416,6 +1443,7 @@ class ConfigDialog(QDialog):
         except ValueError:
             pass
 
+        self.config.mobile_score_server_interface = self.mobile_score_server_interface_combo.currentData() or ""
         self.config.result_image_cache_enabled = self.result_image_cache_enabled_check.isChecked()
         self.config.mobile_score_server_enabled = (
             self.mobile_score_server_enabled_check.isChecked()

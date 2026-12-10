@@ -765,6 +765,7 @@ class MainWindow(MainWindowUI):
         if not self.config.result_image_cache_enabled:
             self.result_database.clear_session_result_images()
         self.result_database.restart_mobile_http_server()
+        self.update_mobile_score_url()
         self.overlay_action.setChecked(self.config.game_overlay_enabled)
         self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         if not self.obs_manager.uses_obs_websocket():
@@ -892,7 +893,7 @@ class MainWindow(MainWindowUI):
                 jacket_img=data.get('jacket_img'),
             )
 
-        if not title or diff is None or lamp is None or score is None:
+        if not title or diff is None:
             return
 
         # OBSテキストに曲情報を書く

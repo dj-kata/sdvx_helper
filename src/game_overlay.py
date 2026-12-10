@@ -2,6 +2,7 @@
 
 import ctypes
 import sys
+import time
 from ctypes import wintypes
 
 from PySide6.QtCore import Qt, QTimer
@@ -22,6 +23,8 @@ class GameOverlay(QWidget):
         super().__init__(window, flags)
         self.window = window
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.label = QLabel()
         self.label.setTextFormat(Qt.PlainText)
@@ -38,11 +41,15 @@ class GameOverlay(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.refresh)
-        self.capture_excluded = None
-        self.user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+        self._excluded_hwnd = None
+        self._last_hidden_reason = None
+        self._next_affinity_check = 0.0
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True) if sys.platform == "win32" else None
         if self.user32:
             self.user32.GetForegroundWindow.restype = wintypes.HWND
             self.user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            self.user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            self.user32.SetWindowPos.restype = wintypes.BOOL
             self.user32.SetWindowPos.argtypes = [
                 wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                 ctypes.c_int, ctypes.c_int, wintypes.UINT,
@@ -50,57 +57,76 @@ class GameOverlay(QWidget):
 
     def set_enabled(self, enabled):
         if enabled and self.user32:
+            self._next_affinity_check = 0.0
             self.timer.start()
         else:
             self.timer.stop()
             self.hide()
+
+    def _hide_for(self, reason):
+        self.hide()
+        if reason != self._last_hidden_reason:
+            logger.debug("ゲームオーバーレイ非表示: %s", reason)
+            self._last_hidden_reason = reason
 
     def refresh(self):
         window = self.window
         manager = window.obs_manager
         if (window.current_mode not in (detect_mode.select, detect_mode.result, detect_mode.result_exscore)
                 or manager.screen is None):
-            self.hide()
+            self._hide_for("選曲・リザルト画面の取得待ち")
             return
         capture = manager.direct_capture
         foreground = self.user32.GetForegroundWindow()
-        if not foreground or not capture or capture.target_window() != foreground:
-            self.hide()
+        if not foreground or not capture or not capture.matches_target_window(foreground):
+            self._hide_for("対象ゲームウィンドウが前面にありません")
             return
-        try:
-            bbox = capture.client_screen_bbox(foreground)
-        except OSError:
-            bbox = None
+        bbox = capture.client_screen_bbox(foreground)
+        if not bbox:
+            self._hide_for("ゲームウィンドウの領域を取得できません")
+            return
         text = self.overlay_text()
-        if not bbox or not text:
-            self.hide()
-            return
-
-        hwnd = int(self.winId())
-        if self.capture_excluded is None:
-            # WDA_EXCLUDEFROMCAPTURE avoids feeding the overlay back into recognition.
-            self.capture_excluded = bool(self.user32.SetWindowDisplayAffinity(hwnd, 0x11))
-            if not self.capture_excluded:
-                logger.warning("キャプチャから除外できないためゲームオーバーレイを表示しません")
-        if not self.capture_excluded:
+        if not text:
+            self._hide_for("有効な表示項目のデータがありません")
             return
 
         left, top, right, bottom = bbox
         width = right - left
         height = bottom - top
         if width <= 0 or height <= 0:
-            self.hide()
+            self._hide_for("ゲームウィンドウの領域が空です")
             return
+
+        hwnd = int(self.winId())
+        now = time.monotonic()
+        if self._excluded_hwnd != hwnd and now < self._next_affinity_check:
+            return
+
         self.label.setText(text)
         panel_width = min(int(width * 0.92), 580)
         panel_height = min(int(height * 0.46), 255)
+        # Qtのレイアウトにも論理ピクセルでサイズを通知する。
+        dpr = self.devicePixelRatioF()
+        self.resize(max(1, round(panel_width / dpr)), max(1, round(panel_height / dpr)))
         self.show()
-        # Native coordinates keep the panel aligned on mixed-DPI Windows displays.
-        self.user32.SetWindowPos(
-            hwnd, -1, left + (width - panel_width) // 2,
+        hwnd = int(self.winId())
+        if self._excluded_hwnd != hwnd:
+            # 表示初期化後のHWNDに適用し、一時的に失敗した場合は再試行する。
+            if not self.user32.SetWindowDisplayAffinity(hwnd, 0x11):
+                self._next_affinity_check = now + 2.0
+                self._hide_for(f"キャプチャから除外できません (Win32 {ctypes.get_last_error()})")
+                return
+            self._excluded_hwnd = hwnd
+
+        # Win32座標で配置し、DPIが異なるモニター間でも位置を合わせる。
+        if not self.user32.SetWindowPos(
+            hwnd, wintypes.HWND(-1), left + (width - panel_width) // 2,
             bottom - panel_height - int(height * 0.05),
             panel_width, panel_height, 0x0010,  # SWP_NOACTIVATE
-        )
+        ):
+            self._hide_for(f"ウィンドウを配置できません (Win32 {ctypes.get_last_error()})")
+            return
+        self._last_hidden_reason = None
 
     def overlay_text(self):
         server = self.window.result_database.ws_server

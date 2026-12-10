@@ -78,6 +78,9 @@ class UIText:
         websocket_port = 'データ表示用port:'
         mobile_score_server_enabled = 'スマホ用スコア閲覧サーバを起動する'
         mobile_score_server_port = 'スマホ用HTTP port:'
+        mobile_score_server_interface = 'スマホ用表示NIC'
+        mobile_score_server_interface_auto = '自動選択'
+        mobile_score_server_interface_missing = '現在未検出'
         result_image_cache_enabled = '起動中のリザルト画像をすべて一時保存する'
         obs_text_source = 'OBSテキストソース名:'
         keep_on_top = '常に最前面表示する'
@@ -250,6 +253,10 @@ class UIText:
         autosave_source = "キャプチャを自動保存"
 
     class main:
+        mobile_score_url = 'スマホ閲覧URL'
+        mobile_score_url_disabled = '無効'
+        mobile_score_url_stopped = 'HTTPサーバーを起動できません'
+        mobile_score_url_unavailable = '選択したNICのIPv4アドレスを取得できません'
         '''main window'''
         other_info = 'その他の情報'
         current_mode = '現在のモード:'

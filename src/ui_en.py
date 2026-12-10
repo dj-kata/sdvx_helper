@@ -78,6 +78,9 @@ class UIText:
         websocket_port = 'Data display port:'
         mobile_score_server_enabled = 'Start mobile score viewer server'
         mobile_score_server_port = 'Mobile HTTP port:'
+        mobile_score_server_interface = 'Network interface for mobile URL'
+        mobile_score_server_interface_auto = 'Automatic'
+        mobile_score_server_interface_missing = 'Not detected'
         result_image_cache_enabled = 'Keep all result images during this session'
         obs_text_source = 'OBS Text Source Name:'
         keep_on_top = 'Always on Top'
@@ -249,6 +252,10 @@ class UIText:
         autosave_source = "Auto-save capture"
 
     class main:
+        mobile_score_url = 'Mobile viewer URL'
+        mobile_score_url_disabled = 'Disabled'
+        mobile_score_url_stopped = 'HTTP server could not start'
+        mobile_score_url_unavailable = 'No IPv4 address on the selected interface'
         '''Main window'''
         other_info = 'Other Info'
         current_mode = 'Current mode:'
