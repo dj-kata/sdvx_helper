@@ -5,6 +5,7 @@ SDVX Helper - cx_Freeze build settings.
 import sys
 import shutil
 import os
+import platform
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -99,6 +100,18 @@ add_if_exists(include_files, "en_README.md", "en_README.md")
 add_if_exists(include_files, str(ICON_FILE), str(ICON_FILE))
 add_portal_secret_if_available(include_files)
 
+# The wheel loads Spout.dll from beside its native extension on Windows.
+spout_package = []
+if sys.platform == "win32" and platform.machine() == "AMD64" and sys.version_info < (3, 14):
+    spout_spec = find_spec("SpoutGL")
+    if spout_spec is None or not spout_spec.origin:
+        raise RuntimeError("SpoutGL が見つかりません。Windows 版 uv の uv sync --locked を実行してください。")
+    spout_dll = Path(spout_spec.origin).with_name("Spout.dll")
+    if not spout_dll.is_file():
+        raise RuntimeError("SpoutGL の Spout.dll が見つかりません。")
+    include_files.append((str(spout_dll), "lib/SpoutGL/Spout.dll"))
+    spout_package.append("SpoutGL")
+
 build_exe_options = {
     "packages": [
         "PySide6.QtCore",
@@ -114,6 +127,7 @@ build_exe_options = {
         "requests",
         "websocket",
         "websockets",
+        *spout_package,
     ],
     "includes": [
         "src.classes",
@@ -144,7 +158,6 @@ build_exe_options = {
         "src.songinfo",
         "src.storage",
         "src.spout_capture",
-        *(["SpoutGL"] if find_spec("SpoutGL") else []),
         "src.summary_generator",
         "src.ui_en",
         "src.ui_jp",
@@ -190,6 +203,10 @@ class build_exe(cx_build_exe):
     def run(self) -> None:
         super().run()
         src = Path(FREEZE_BUILD_DIR)
+        if spout_package:
+            package = src / "lib" / "SpoutGL"
+            if not (package / "Spout.dll").is_file() or not any(package.glob("_spoutgl*.pyd")):
+                raise RuntimeError("ビルド出力に SpoutGL の DLL または拡張モジュールがありません。")
         dst = Path(BUILD_DIR)
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src, dst, dirs_exist_ok=True)

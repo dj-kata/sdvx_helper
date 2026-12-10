@@ -3665,12 +3665,8 @@ dependencies = [
     { name = "opencv-python" },
     { name = "pillow" },
     { name = "pyside6" },
-    { name = "websockets" },
-]
-
-[package.optional-dependencies]
-spout = [
     { name = "spoutgl", marker = "python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -3685,7 +3681,7 @@ requires-dist = [
     { name = "opencv-python", specifier = ">=4.13.0.90" },
     { name = "pillow", specifier = ">=12.1.0" },
     { name = "pyside6", specifier = ">=6.9,<6.10" },
-    { name = "spoutgl", marker = "python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'spout'", specifier = "==0.1.1" },
+    { name = "spoutgl", marker = "python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = "==0.1.1" },
     { name = "websockets", specifier = ">=16.0" },
 ]
 provides-extras = ["spout"]
