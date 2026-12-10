@@ -94,9 +94,20 @@ Chromeなどの通常のブラウザからも確認できます。
 
 開発・配布ビルドの既定は Python 3.12 です。Windows 版 uv はリポジトリの `.python-version` を読み取ります。既存の仮想環境を 3.12 に切り替える場合は、Windows 版 uv で `uv sync --locked --python 3.12` を実行してください。
 
+WSL から開発する場合は、`.env.sample` を参考に `.env` に Windows 版 uv のパス（`WUV`）を設定します。
+
+| コマンド | 動作 |
+| --- | --- |
+| `make` | リリース用の `sdvx_helper.zip` を作成 |
+| `make build-sync` | ZIP を作成し、ビルド済みファイルを `SYNC_DEST/sdvx_helper/` に rsync |
+| `make test` | `misc/` 内の unittest を実行 |
+| `make run` | WSL から Windows 版 uv でアプリを起動 |
+
+`make build-sync` を使う場合は、同期先の親ディレクトリを `.env` の `SYNC_DEST` に設定してください。同期先にだけ存在するファイルは保持します。
+
 ## Spout2入力・ゲーム内ログ・テンプレート
 
-- Windows x64 の Python 3.12 で、Spout2 を使う場合は Windows 版 uv で `uv sync --locked --python 3.12 --extra spout` を実行してください。設定のキャプチャ方式で **Spout2** を選び、OBS の Spout2 フィルターなどで指定した送信名を入力します。既定の送信名は `Spout_OBS_Filter` です。配布ビルドに含める場合は `make UV_RUN_FLAGS=--extra spout` を使います。
+- Windows x64 の Python 3.12 で、Spout2 を使う場合は Windows 版 uv で `uv sync --locked --python 3.12 --extra spout` を実行してください。設定のキャプチャ方式で **Spout2** を選び、OBS の Spout2 フィルターなどで指定した送信名を入力します。既定の送信名は `Spout_OBS_Filter` です。配布ビルドに含める場合は `make UV_RUN_FLAGS="--extra spout"` を使います。
 - **基本設定 → オーバーレイ** で有効にすると、ゲームが前面にある選曲・リザルト画面にログを表示します。全体はデフォルトで無効、単曲ログ・ライバル欄・当日のプレーログはデフォルトで有効です。各項目は個別に切り替えられます。Windows のキャプチャ除外機能を利用します。
 - **ツール → OBSテンプレートカタログ** で、同梱テンプレートのファイルと推奨サイズを確認できます。OBS にドラッグするか、コピーしたパスをブラウザソースのローカルファイルに指定します。
 
