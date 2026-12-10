@@ -14,6 +14,7 @@ main_file_name := sdvx_helper
 project_name := sdvx_helper
 target := $(project_name)/.built
 target_zip := $(project_name).zip
+webhook_settings := build/jacket_webhooks.env
 srcs := $(wildcard *.py *.pyw src/*.py misc/*.py)
 assets := $(wildcard template/* resources/*)
 
@@ -26,19 +27,21 @@ $(target_zip): $(target)
 	$(ZIP) "$@" "$(project_name)"
 
 # 成功したビルドだけをキャッシュし、ZIPと同期で共用する。
-$(target): $(srcs) $(assets) version.txt pyproject.toml uv.lock .python-version $(wildcard .env)
+$(target): Makefile $(srcs) $(assets) version.txt pyproject.toml uv.lock .python-version $(wildcard .env)
 	@rm -rf "$(project_name)"
 	$(windows_uv) run $(UV_RUN_FLAGS) setup.py build
 	@rm -f $(project_name)/lib/PySide6/Qt6WebEngine*.dll
 	@rm -rf "$(project_name)/log"
 	@rm -f $(project_name)/*.json
-	@touch "$@"
+	@touch "$(target)"
 
 build-sync:
 	@test -n "$(strip $(SYNC_DEST))" || { echo "SYNC_DEST に同期先の親ディレクトリを指定してください (.env)。" >&2; exit 1; }
 	+$(MAKE) all
+	@$(windows_uv) run $(UV_RUN_FLAGS) python -m src.jacket_webhook_config
 	@mkdir -p -- "$(SYNC_DEST)"
 	$(RSYNC) -av --exclude='/.built' -- "$(project_name)/" "$(SYNC_DEST)/$(project_name)/"
+	$(RSYNC) -a -- "$(webhook_settings)" "$(SYNC_DEST)/$(project_name)/"
 
 test:
 	$(windows_uv) run $(UV_RUN_FLAGS) python -B -m unittest discover -s misc

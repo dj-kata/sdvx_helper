@@ -844,36 +844,43 @@ class ScreenReader:
         """
         if self._img is None:
             return None
+        img = self._img
         try:
-            img = self._img
             score_display_mode = self._detect_result_score_display_mode(img)
             diff = self._read_difficulty_from_result(img)
             jacket_img = img.crop(RECT_RESULT_JACKET)
+        except Exception:
+            logger.error(f"リザルトのジャケット情報を取得できませんでした:\n{traceback.format_exc()}")
+            return None
+
+        try:
             title = self._song_db.identify_jacket(jacket_img, diff)
+        except Exception:
+            logger.error(f"リザルトの曲名認識失敗:\n{traceback.format_exc()}")
+            title = None
+
+        is_exscore_mode = score_display_mode == result_score_display_mode.exscore
+        try:
             lamp = self._read_lamp_from_result(img)
-            if score_display_mode == result_score_display_mode.exscore:
+            if is_exscore_mode:
                 score, exscore = self._read_scores_from_result_exscore_mode(img, lamp)
             else:
                 score, exscore = self._read_scores_from_result_score_mode(img, lamp)
-            return {
-                "title": title,
-                "difficulty": diff,
-                "score": score,
-                "exscore": exscore,
-                "lamp": lamp,
-                "jacket_img": jacket_img,
-                "score_display_mode": score_display_mode,
-                "is_exscore_mode": score_display_mode
-                == result_score_display_mode.exscore,
-                "detect_mode": (
-                    detect_mode.result_exscore
-                    if score_display_mode == result_score_display_mode.exscore
-                    else detect_mode.result
-                ),
-            }
         except Exception:
-            logger.error(f"read_from_result 失敗:\n{traceback.format_exc()}")
-            return None
+            logger.error(f"リザルトのスコア読み取り失敗:\n{traceback.format_exc()}")
+            score = exscore = lamp = None
+
+        return {
+            "title": title,
+            "difficulty": diff,
+            "score": score,
+            "exscore": exscore,
+            "lamp": lamp,
+            "jacket_img": jacket_img,
+            "score_display_mode": score_display_mode,
+            "is_exscore_mode": is_exscore_mode,
+            "detect_mode": detect_mode.result_exscore if is_exscore_mode else detect_mode.result,
+        }
 
     # ─── ユーティリティ ──────────────────────────────────────────────────────
 

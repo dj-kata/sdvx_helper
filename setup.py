@@ -11,6 +11,8 @@ from pathlib import Path
 from cx_Freeze import Executable, setup
 from cx_Freeze.command.build_exe import build_exe as cx_build_exe
 
+from src.jacket_webhook_config import stage_webhook_settings
+
 
 PROJECT_NAME = "sdvx_helper"
 ENTRY_POINT = "sdvx_helper.pyw"
@@ -191,6 +193,7 @@ class build_exe(cx_build_exe):
         dst = Path(BUILD_DIR)
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src, dst, dirs_exist_ok=True)
+        stage_webhook_settings(Path(".env"), Path("build"))
 
 
 executables = [

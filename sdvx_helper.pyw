@@ -1032,7 +1032,7 @@ class MainWindow(MainWindowUI):
             post_unknown_result_jacket(
                 data.get('difficulty'),
                 data.get('jacket_img'),
-                self._current_result_screen(),
+                self.screen_reader.current_image,
                 version=f"v.{SWVER}",
             )
 
