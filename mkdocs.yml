@@ -1,0 +1,52 @@
+site_name: sdvx_helper 説明書
+site_description: コナステ版 SOUND VOLTEX 向け配信補助ツールの導入と使い方
+site_url: https://dj-kata.github.io/sdvx_helper/
+repo_url: https://github.com/dj-kata/sdvx_helper
+repo_name: dj-kata/sdvx_helper
+edit_uri: edit/main/docs/
+docs_dir: docs
+site_dir: site
+exclude_docs: |
+  README.md
+
+theme:
+  name: material
+  language: ja
+  palette:
+    primary: indigo
+    accent: indigo
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+
+plugins:
+  - search:
+      lang: ja
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    unrecognized_links: warn
+
+nav:
+  - はじめに: index.md
+  - 導入と設定:
+      - インストール: install.md
+      - ゲーム画面の取得: capture.md
+      - リザルト画像とプレーログ: results.md
+  - 配信とスコア管理:
+      - OBSテンプレートとオーバーレイ: obs.md
+      - スマホからのスコア閲覧: mobile.md
+      - スコアビューワ・CSV・ライバル: scores.md
+  - 更新情報: releases.md

@@ -108,13 +108,14 @@ class GameOverlay(QWidget):
             return ""
         song = server.cursong_data or {}
         today = (server.today_results_data or {}).get("items", [])
-        jp = self.window.config.language == "ja"
+        config = self.window.config
+        jp = config.language == "ja"
 
         def score(value):
             return f"{value:,}" if value is not None else "—"
 
         lines = []
-        if song.get("title"):
+        if config.game_overlay_song_history and song.get("title"):
             title = "単曲ログ" if jp else "Song history"
             lines.append(f"{title} · {song['title']} [{song['display_difficulty']}]")
             lines.append(f"BEST {score(song['best_score'])}  /  EX {score(song['best_ex'])}")
@@ -122,6 +123,7 @@ class GameOverlay(QWidget):
                 f"{item['date']}  {score(item.get('score'))}  EX {score(item.get('exscore'))}"
                 for item in song["items"][:2]
             )
+        if config.game_overlay_rivals:
             rivals = [item for item in song.get("rival_items", []) if not item.get("is_me")]
             if rivals:
                 lines.append("ライバル" if jp else "Rivals")
@@ -129,7 +131,7 @@ class GameOverlay(QWidget):
                     f"{item['player']}  {score(item.get('score'))}"
                     for item in rivals[:2]
                 )
-        if today:
+        if config.game_overlay_today_results and today:
             title = "当日のプレーログ" if jp else "Today's results"
             lines.append(f"{title} · {len(today)}")
             lines.extend(

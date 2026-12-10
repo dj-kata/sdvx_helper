@@ -351,6 +351,7 @@ class ConfigDialog(QDialog):
         tab_widget.addTab(self.create_feature_tab(), self.ui.tab.feature)
         tab_widget.addTab(self.create_image_save_tab(), self.ui.tab.image_save)
         tab_widget.addTab(self.create_capture_tab(), self.ui.tab.capture)
+        tab_widget.addTab(self.create_overlay_tab(), self.ui.tab.overlay)
         tab_widget.addTab(self.create_rival_tab(), self.ui.tab.rival)
         tab_widget.addTab(self.create_portal_tab(), self.ui.tab.portal)
         tab_widget.addTab(self.create_import_tab(), self.ui.tab.import_data)
@@ -582,6 +583,27 @@ class ConfigDialog(QDialog):
         is_direct_capture = self.capture_method_group.checkedId() == 0
         self.direct_capture_all_monitors_check.setEnabled(is_direct_capture)
         self.spout_sender_edit.setEnabled(self.capture_method_group.checkedId() == 2)
+
+    def create_overlay_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        self.overlay_enabled_check = QCheckBox(self.ui.overlay.enabled)
+        self.overlay_song_history_check = QCheckBox(self.ui.overlay.song_history)
+        self.overlay_rivals_check = QCheckBox(self.ui.overlay.rivals)
+        self.overlay_today_results_check = QCheckBox(self.ui.overlay.today_results)
+
+        layout.addWidget(self.overlay_enabled_check)
+        for checkbox in (
+            self.overlay_song_history_check,
+            self.overlay_rivals_check,
+            self.overlay_today_results_check,
+        ):
+            checkbox.setEnabled(False)
+            self.overlay_enabled_check.toggled.connect(checkbox.setEnabled)
+            layout.addWidget(checkbox)
+
+        layout.addStretch()
+        return widget
 
     def create_rival_tab(self):
         """ライバル登録タブ"""
@@ -1364,6 +1386,11 @@ class ConfigDialog(QDialog):
         self._rival_load_del_combo()
         self._update_rival_status()
 
+        self.overlay_enabled_check.setChecked(self.config.game_overlay_enabled)
+        self.overlay_song_history_check.setChecked(self.config.game_overlay_song_history)
+        self.overlay_rivals_check.setChecked(self.config.game_overlay_rivals)
+        self.overlay_today_results_check.setChecked(self.config.game_overlay_today_results)
+
         self._portal_token_edit.setText(self.config.portal_token)
         self._portal_player_name_edit.setText(self.config.player_name)
 
@@ -1427,6 +1454,11 @@ class ConfigDialog(QDialog):
         self.config.screen_orientation_override = orient_map.get(
             self.orientation_group.checkedId(), None
         )
+
+        self.config.game_overlay_enabled = self.overlay_enabled_check.isChecked()
+        self.config.game_overlay_song_history = self.overlay_song_history_check.isChecked()
+        self.config.game_overlay_rivals = self.overlay_rivals_check.isChecked()
+        self.config.game_overlay_today_results = self.overlay_today_results_check.isChecked()
 
         self.config.portal_token = self._portal_token_edit.text().strip()
         self.config.player_name  = self._portal_player_name_edit.text().strip()

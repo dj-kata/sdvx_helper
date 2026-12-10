@@ -764,6 +764,8 @@ class MainWindow(MainWindowUI):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
         self.show()
         self.result_database.restart_mobile_http_server()
+        self.overlay_action.setChecked(self.config.game_overlay_enabled)
+        self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         if not self.obs_manager.uses_obs_websocket():
             self.obs_manager.disconnect()
         elif not self.obs_manager.is_connected:

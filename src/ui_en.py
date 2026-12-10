@@ -63,6 +63,14 @@ class UIText:
         import_data = 'Import Data'
         portal = 'Portal'
 
+        overlay = 'Overlay'
+
+    class overlay:
+        enabled = 'Enable the game overlay'
+        song_history = 'Song history'
+        rivals = 'Rival ranking'
+        today_results = "Today's results"
+
     class feature:
         """Feature settings tab"""
         other_group = 'Other'

@@ -63,6 +63,14 @@ class UIText:
         import_data = 'データ取り込み'
         portal = 'Portal連携'
 
+        overlay = 'オーバーレイ'
+
+    class overlay:
+        enabled = 'ゲーム画面のオーバーレイを有効にする'
+        song_history = '単曲ログ'
+        rivals = 'ライバル欄'
+        today_results = '当日のプレーログ'
+
     class feature:
         """機能設定タブ"""
         other_group = 'その他'

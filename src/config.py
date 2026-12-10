@@ -23,6 +23,9 @@ class Config:
         self.capture_method: str = 'direct_window'
         self.spout_sender_name: str = 'Spout_OBS_Filter'
         self.game_overlay_enabled: bool = False
+        self.game_overlay_song_history: bool = True
+        self.game_overlay_rivals: bool = True
+        self.game_overlay_today_results: bool = True
         """'obs_websocket' = OBS WebSocket / 'direct_window' = ゲームウィンドウを直接取得"""
         self.direct_capture_exe: str = 'sv6c.exe'
         """直接取得対象のプロセス名"""
