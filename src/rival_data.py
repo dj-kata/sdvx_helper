@@ -577,7 +577,7 @@ class RivalManager(QObject):
         """指定ライバルの指定譜面スコアを返す（未登録なら None）"""
         for rd in self.rivals:
             if rd.name == name:
-                return rd.scores.get((title, diff_str))
+                return rd.scores.get((_normalize_title(title), diff_str))
         return None
 
     def get_all_scores(self, title: str, diff_str: str
@@ -587,7 +587,7 @@ class RivalManager(QObject):
         for rd in self.rivals:
             if rd.error:
                 continue
-            entry = rd.scores.get((title, diff_str))
+            entry = rd.scores.get((_normalize_title(title), diff_str))
             if entry:
                 result.append((rd.name, entry))
         return result

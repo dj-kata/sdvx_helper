@@ -21,6 +21,11 @@ class Config:
         self.monitor_source_name: str = ''
         """スクリーンショットを取得する OBS ソース名"""
         self.capture_method: str = 'direct_window'
+        self.spout_sender_name: str = 'Spout_OBS_Filter'
+        self.game_overlay_enabled: bool = False
+        self.game_overlay_song_history: bool = True
+        self.game_overlay_rivals: bool = True
+        self.game_overlay_today_results: bool = True
         """'obs_websocket' = OBS WebSocket / 'direct_window' = ゲームウィンドウを直接取得"""
         self.direct_capture_exe: str = 'sv6c.exe'
         """直接取得対象のプロセス名"""
@@ -37,6 +42,7 @@ class Config:
 
         # ─── 表示 ─────────────────────────────────────────────────────────
         self.keep_on_top: bool = False
+        self.include_prerelease_updates: bool = False
         self.language:    str  = 'ja'
         self.main_window_geometry: str | None = None
 
@@ -51,6 +57,7 @@ class Config:
         self.autosave_image:  bool = True
         """リザルト画面を自動保存するか"""
         self.autosave_result_info_area_only: bool = False
+        self.save_result_rivals: bool = False
         """True の場合、リザルト画像は情報部のみ切り出して保存する"""
         self.autosave_updated_score_only: bool = False
         """True の場合、自己ベスト更新があったリザルト画像のみ保存する"""
@@ -88,6 +95,8 @@ class Config:
         self.mobile_score_server_enabled: bool = False
         self.mobile_score_server_host: str = '0.0.0.0'
         self.mobile_score_server_port: int = 8787
+        self.mobile_score_server_interface: str = ""
+        self.result_image_cache_enabled: bool = True
 
         # ─── OBS テキストソース ───────────────────────────────────────────
         self.obs_text_source_name: str = ''

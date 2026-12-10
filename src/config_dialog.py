@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QProgressBar, QListWidget, QListWidgetItem)
 from PySide6.QtGui import QIntValidator, QDesktopServices
 
+from src.network_info import get_local_ipv4_interfaces
+
 from src.config import Config
 from src.logger import get_logger
 from src.funcs import load_ui_text, convert_difficulty, convert_lamp
@@ -351,6 +353,7 @@ class ConfigDialog(QDialog):
         tab_widget.addTab(self.create_feature_tab(), self.ui.tab.feature)
         tab_widget.addTab(self.create_image_save_tab(), self.ui.tab.image_save)
         tab_widget.addTab(self.create_capture_tab(), self.ui.tab.capture)
+        tab_widget.addTab(self.create_overlay_tab(), self.ui.tab.overlay)
         tab_widget.addTab(self.create_rival_tab(), self.ui.tab.rival)
         tab_widget.addTab(self.create_portal_tab(), self.ui.tab.portal)
         tab_widget.addTab(self.create_import_tab(), self.ui.tab.import_data)
@@ -385,6 +388,8 @@ class ConfigDialog(QDialog):
             self.ui.feature.mobile_score_server_enabled
         )
         other_layout.addRow(self.mobile_score_server_enabled_check)
+        self.result_image_cache_enabled_check = QCheckBox(self.ui.feature.result_image_cache_enabled)
+        other_layout.addRow(self.result_image_cache_enabled_check)
 
         self.mobile_score_server_port_edit = QLineEdit()
         self.mobile_score_server_port_edit.setValidator(validator)
@@ -393,8 +398,16 @@ class ConfigDialog(QDialog):
             self.mobile_score_server_port_edit,
         )
 
+        self.mobile_score_server_interface_combo = QComboBox()
+        other_layout.addRow(
+            self.ui.feature.mobile_score_server_interface,
+            self.mobile_score_server_interface_combo,
+        )
+
         self.keep_on_top_check = QCheckBox(self.ui.feature.keep_on_top)
         other_layout.addRow(self.keep_on_top_check)
+        self.include_prerelease_updates_check = QCheckBox(self.ui.feature.include_prerelease_updates)
+        other_layout.addRow(self.include_prerelease_updates_check)
 
         layout.addWidget(other_group)
 
@@ -453,6 +466,8 @@ class ConfigDialog(QDialog):
             self.ui.image_save.autosave_result_info_area_only
         )
         path_layout.addRow(self.autosave_result_info_area_only_check)
+        self.save_result_rivals_check = QCheckBox(self.ui.image_save.save_result_rivals)
+        path_layout.addRow(self.save_result_rivals_check)
 
         self.autosave_updated_score_only_check = QCheckBox(
             self.ui.image_save.autosave_updated_score_only
@@ -535,16 +550,21 @@ class ConfigDialog(QDialog):
         self.capture_method_obs_radio = QRadioButton(self.ui.capture.method_obs_websocket)
         self.capture_method_group.addButton(self.capture_method_direct_radio, 0)
         self.capture_method_group.addButton(self.capture_method_obs_radio, 1)
+        self.capture_method_spout_radio = QRadioButton("Spout2")
+        self.capture_method_group.addButton(self.capture_method_spout_radio, 2)
 
         method_radio_row = QHBoxLayout()
         method_radio_row.addWidget(self.capture_method_direct_radio)
         method_radio_row.addWidget(self.capture_method_obs_radio)
+        method_radio_row.addWidget(self.capture_method_spout_radio)
         method_radio_row.addStretch()
         method_layout.addRow(self.ui.capture.method_label, method_radio_row)
 
         self.direct_capture_all_monitors_check = QCheckBox(self.ui.capture.direct_capture_all_monitors)
         self.direct_capture_all_monitors_check.setToolTip(self.ui.capture.direct_capture_all_monitors_tip)
         method_layout.addRow(self.direct_capture_all_monitors_check)
+        self.spout_sender_edit = QLineEdit()
+        method_layout.addRow(self.ui.capture.spout_sender, self.spout_sender_edit)
         self.capture_method_group.idClicked.connect(self._update_direct_capture_option_enabled)
 
         layout.addWidget(method_group)
@@ -576,6 +596,28 @@ class ConfigDialog(QDialog):
         """直接取得向けの詳細設定を、直接取得選択時だけ操作可能にする。"""
         is_direct_capture = self.capture_method_group.checkedId() == 0
         self.direct_capture_all_monitors_check.setEnabled(is_direct_capture)
+        self.spout_sender_edit.setEnabled(self.capture_method_group.checkedId() == 2)
+
+    def create_overlay_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        self.overlay_enabled_check = QCheckBox(self.ui.overlay.enabled)
+        self.overlay_song_history_check = QCheckBox(self.ui.overlay.song_history)
+        self.overlay_rivals_check = QCheckBox(self.ui.overlay.rivals)
+        self.overlay_today_results_check = QCheckBox(self.ui.overlay.today_results)
+
+        layout.addWidget(self.overlay_enabled_check)
+        for checkbox in (
+            self.overlay_song_history_check,
+            self.overlay_rivals_check,
+            self.overlay_today_results_check,
+        ):
+            checkbox.setEnabled(False)
+            self.overlay_enabled_check.toggled.connect(checkbox.setEnabled)
+            layout.addWidget(checkbox)
+
+        layout.addStretch()
+        return widget
 
     def create_rival_tab(self):
         """ライバル登録タブ"""
@@ -1296,20 +1338,25 @@ class ConfigDialog(QDialog):
     def load_config_values(self):
         """設定値をUIに反映"""
         self.keep_on_top_check.setChecked(self.config.keep_on_top)
+        self.include_prerelease_updates_check.setChecked(self.config.include_prerelease_updates)
         self.autoload_offset_spin.setValue(self.config.autoload_offset)
         self.websocket_data_port_edit.setText(str(self.config.websocket_data_port))
         self.mobile_score_server_enabled_check.setChecked(
             bool(getattr(self.config, 'mobile_score_server_enabled', False))
         )
+        self.result_image_cache_enabled_check.setChecked(self.config.result_image_cache_enabled)
         self.mobile_score_server_port_edit.setText(
             str(getattr(self.config, 'mobile_score_server_port', 8787))
         )
+
+        self._load_mobile_score_server_interfaces()
 
         self.image_save_path_edit.setText(self.config.image_save_path)
         self.autosave_image_check.setChecked(self.config.autosave_image)
         self.autosave_result_info_area_only_check.setChecked(
             getattr(self.config, 'autosave_result_info_area_only', False)
         )
+        self.save_result_rivals_check.setChecked(self.config.save_result_rivals)
         self.autosave_updated_score_only_check.setChecked(
             getattr(self.config, 'autosave_updated_score_only', False)
         )
@@ -1340,10 +1387,9 @@ class ConfigDialog(QDialog):
         self.csv_export_path_edit.setText(self.config.csv_export_path)
 
         capture_method = getattr(self.config, 'capture_method', 'direct_window')
-        if capture_method == 'direct_window':
-            self.capture_method_direct_radio.setChecked(True)
-        else:
-            self.capture_method_obs_radio.setChecked(True)
+        method_id = {'direct_window': 0, 'obs_websocket': 1, 'spout': 2}
+        self.capture_method_group.button(method_id.get(capture_method, 0)).setChecked(True)
+        self.spout_sender_edit.setText(self.config.spout_sender_name)
 
         self.direct_capture_all_monitors_check.setChecked(
             bool(getattr(self.config, 'direct_capture_all_monitors', False))
@@ -1359,12 +1405,35 @@ class ConfigDialog(QDialog):
         self._rival_load_del_combo()
         self._update_rival_status()
 
+        self.overlay_enabled_check.setChecked(self.config.game_overlay_enabled)
+        self.overlay_song_history_check.setChecked(self.config.game_overlay_song_history)
+        self.overlay_rivals_check.setChecked(self.config.game_overlay_rivals)
+        self.overlay_today_results_check.setChecked(self.config.game_overlay_today_results)
+
         self._portal_token_edit.setText(self.config.portal_token)
         self._portal_player_name_edit.setText(self.config.player_name)
+
+    def _load_mobile_score_server_interfaces(self):
+        selected = self.config.mobile_score_server_interface
+        combo = self.mobile_score_server_interface_combo
+        combo.clear()
+        combo.addItem(self.ui.feature.mobile_score_server_interface_auto, "")
+        for nic in get_local_ipv4_interfaces():
+            combo.addItem(f"{nic.label} ({nic.address})", nic.name)
+
+        index = combo.findData(selected)
+        if index < 0:
+            combo.addItem(
+                f"{selected} ({self.ui.feature.mobile_score_server_interface_missing})",
+                selected,
+            )
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
 
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
+        self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()
 
         try:
@@ -1374,6 +1443,8 @@ class ConfigDialog(QDialog):
         except ValueError:
             pass
 
+        self.config.mobile_score_server_interface = self.mobile_score_server_interface_combo.currentData() or ""
+        self.config.result_image_cache_enabled = self.result_image_cache_enabled_check.isChecked()
         self.config.mobile_score_server_enabled = (
             self.mobile_score_server_enabled_check.isChecked()
         )
@@ -1389,6 +1460,7 @@ class ConfigDialog(QDialog):
         self.config.autosave_result_info_area_only = (
             self.autosave_result_info_area_only_check.isChecked()
         )
+        self.config.save_result_rivals = self.save_result_rivals_check.isChecked()
         self.config.autosave_updated_score_only = (
             self.autosave_updated_score_only_check.isChecked()
         )
@@ -1411,11 +1483,10 @@ class ConfigDialog(QDialog):
             else 'png'
         )
         self.config.csv_export_path = self.csv_export_path_edit.text()
-        self.config.capture_method = (
-            'direct_window'
-            if self.capture_method_group.checkedId() == 0
-            else 'obs_websocket'
-        )
+        self.config.capture_method = {
+            0: 'direct_window', 1: 'obs_websocket', 2: 'spout',
+        }.get(self.capture_method_group.checkedId(), 'direct_window')
+        self.config.spout_sender_name = self.spout_sender_edit.text().strip() or 'Spout_OBS_Filter'
 
         self.config.direct_capture_all_monitors = self.direct_capture_all_monitors_check.isChecked()
 
@@ -1423,6 +1494,11 @@ class ConfigDialog(QDialog):
         self.config.screen_orientation_override = orient_map.get(
             self.orientation_group.checkedId(), None
         )
+
+        self.config.game_overlay_enabled = self.overlay_enabled_check.isChecked()
+        self.config.game_overlay_song_history = self.overlay_song_history_check.isChecked()
+        self.config.game_overlay_rivals = self.overlay_rivals_check.isChecked()
+        self.config.game_overlay_today_results = self.overlay_today_results_check.isChecked()
 
         self.config.portal_token = self._portal_token_edit.text().strip()
         self.config.player_name  = self._portal_player_name_edit.text().strip()

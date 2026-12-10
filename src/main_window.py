@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QGroupBox, QGridLayout, QPushButton,
                                QMessageBox)
 from PySide6.QtGui import QAction, QActionGroup
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 import time
 
 try:
@@ -17,6 +17,7 @@ except ImportError:
 
 from src.classes import detect_mode
 from src.logger import get_logger
+from src.network_info import get_mobile_score_url
 from src.funcs import load_ui_text
 logger = get_logger(__name__)
 
@@ -44,11 +45,11 @@ class MainWindowUI(QMainWindow):
         self.vf_label = None
         self.last_song_label = None
         self.save_image_button = None
+        self._next_mobile_url_update = 0.0
 
     def init_ui(self):
         """UI初期化"""
         self.setWindowTitle(self.ui.window.main_title)
-        self.restore_window_geometry()
         self.create_menu_bar()
 
         # 中央ウィジェット
@@ -91,6 +92,15 @@ class MainWindowUI(QMainWindow):
         self.last_song_label.setWordWrap(True)
         status_layout.addWidget(self.last_song_label, 4, 1)
 
+        status_layout.addWidget(QLabel(self.ui.main.mobile_score_url), 5, 0)
+        self.mobile_score_url_label = QLabel()
+        self.mobile_score_url_label.setWordWrap(True)
+        self.mobile_score_url_label.setTextFormat(Qt.RichText)
+        self.mobile_score_url_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.mobile_score_url_label.setOpenExternalLinks(True)
+        status_layout.addWidget(self.mobile_score_url_label, 5, 1)
+        self.update_mobile_score_url()
+
         status_group.setLayout(status_layout)
         main_layout.addWidget(status_group)
 
@@ -105,6 +115,7 @@ class MainWindowUI(QMainWindow):
 
         # ステータスバー
         self.statusBar().showMessage(self.ui.main.status_ready)
+        self.restore_window_geometry()
 
     def create_menu_bar(self):
         """メニューバー作成"""
@@ -151,6 +162,16 @@ class MainWindowUI(QMainWindow):
         score_viewer_action.triggered.connect(self.open_score_viewer)
         tool_menu.addAction(score_viewer_action)
 
+        catalog_action = tool_menu.addAction(self.ui.menu.html_catalog)
+        catalog_action.triggered.connect(self.open_html_catalog)
+        csv_action = tool_menu.addAction(self.ui.menu.import_score_csv)
+        csv_action.triggered.connect(self.import_score_csv)
+        self.overlay_action = tool_menu.addAction(self.ui.menu.game_overlay)
+        self.overlay_action.setCheckable(True)
+        self.overlay_action.setChecked(self.config.game_overlay_enabled)
+        self.overlay_action.setEnabled(self.game_overlay.user32 is not None)
+        self.overlay_action.triggered.connect(self.set_game_overlay_enabled)
+
         # 言語メニュー
         language_menu = menubar.addMenu(self.ui.menu.language)
 
@@ -180,7 +201,8 @@ class MainWindowUI(QMainWindow):
 
     def restore_window_geometry(self):
         """ウィンドウ位置とサイズを復元"""
-        self.setMinimumSize(400, 280)
+        minimum = self.minimumSizeHint().expandedTo(QSize(400, 320))
+        self.setMinimumSize(minimum)
         if self.config.main_window_geometry:
             import base64
             from PySide6.QtCore import QByteArray
@@ -188,7 +210,7 @@ class MainWindowUI(QMainWindow):
             geometry = QByteArray(geometry_bytes)
             self.restoreGeometry(geometry)
         else:
-            self.setGeometry(100, 100, 400, 280)
+            self.setGeometry(100, 100, minimum.width(), minimum.height())
 
     def save_window_geometry(self):
         """ジオメトリを保存"""
@@ -215,6 +237,24 @@ class MainWindowUI(QMainWindow):
             except Exception as e:
                 logger.error(f"グローバルホットキー解除エラー: {e}")
 
+    def update_mobile_score_url(self):
+        self._next_mobile_url_update = time.monotonic() + 5
+        label = self.mobile_score_url_label
+        if not self.config.mobile_score_server_enabled:
+            label.setText(self.ui.main.mobile_score_url_disabled)
+            return
+        server = self.result_database.mobile_http_server
+        if server is None or server.httpd is None:
+            label.setText(self.ui.main.mobile_score_url_stopped)
+            return
+
+        host, port = server.httpd.server_address
+        url = get_mobile_score_url(port, self.config.mobile_score_server_interface, host)
+        if url:
+            label.setText(f'<a href="{url}">{url}</a>')
+        else:
+            label.setText(self.ui.main.mobile_score_url_unavailable)
+
     def update_display(self):
         """表示更新（サブクラスから呼ばれる）"""
         try:
@@ -231,6 +271,9 @@ class MainWindowUI(QMainWindow):
                 self.obs_status_label.setStyleSheet("color: green; font-weight: bold;")
             else:
                 self.obs_status_label.setStyleSheet("color: red; font-weight: bold;")
+
+            if time.monotonic() >= self._next_mobile_url_update:
+                self.update_mobile_score_url()
 
             # モード表示
             mode_names = {
@@ -333,9 +376,10 @@ class MainWindowUI(QMainWindow):
                 zipfile_basename='sdvx_helper',
                 current_version=current_version,
                 main_exe_name='sdvx_helper.exe',
-                updator_exe_name='sdvx_helper.exe',
+                include_prerelease_updates=self.config.include_prerelease_updates,
             )
-            updater.check_and_update(show_no_update_message=True)
+            if updater.check_and_update(show_no_update_message=True):
+                self.close()
         except SystemExit:
             raise
         except Exception as e:

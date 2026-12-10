@@ -48,6 +48,7 @@ class OneResult:
         """リザルト画面で読んだ自己べEXスコア。"""
         self.image_path  = image_path
         """保存済みリザルト画像のパス。画像本体ではなくパス文字列だけを保持する。"""
+        self.session_image_id: str | None = None
 
     # ─── 計算プロパティ ────────────────────────────────────────────────────
 
@@ -156,9 +157,10 @@ class OneBestData:
             self.difficulty = result.difficulty
             self.level      = result.level or 0
 
-        self.play_count += 1
-        if result.timestamp > self.last_timestamp:
-            self.last_timestamp = result.timestamp
+        if result.detect_mode != detect_mode.csv_best:
+            self.play_count += 1
+            if result.timestamp > self.last_timestamp:
+                self.last_timestamp = result.timestamp
 
         if result.score is not None and result.score > self.best_score:
             self.best_score = result.score

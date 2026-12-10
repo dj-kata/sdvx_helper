@@ -25,6 +25,9 @@ class UIText:
 
         # Tool menu
         score_viewer = 'Score &Viewer'
+        html_catalog = 'OBS template catalog…'
+        import_score_csv = 'Import score CSV…'
+        game_overlay = 'Show logs over the game'
 
         # Language menu
         japanese = '日本語'
@@ -60,6 +63,14 @@ class UIText:
         import_data = 'Import Data'
         portal = 'Portal'
 
+        overlay = 'Overlay'
+
+    class overlay:
+        enabled = 'Enable the game overlay'
+        song_history = 'Song history'
+        rivals = 'Rival ranking'
+        today_results = "Today's results"
+
     class feature:
         """Feature settings tab"""
         other_group = 'Other'
@@ -67,8 +78,13 @@ class UIText:
         websocket_port = 'Data display port:'
         mobile_score_server_enabled = 'Start mobile score viewer server'
         mobile_score_server_port = 'Mobile HTTP port:'
+        mobile_score_server_interface = 'Network interface for mobile URL'
+        mobile_score_server_interface_auto = 'Automatic'
+        mobile_score_server_interface_missing = 'Not detected'
+        result_image_cache_enabled = 'Keep all result images during this session'
         obs_text_source = 'OBS Text Source Name:'
         keep_on_top = 'Always on Top'
+        include_prerelease_updates = 'Include pre-releases in update checks'
         csv_group = 'CSV Export'
         csv_export_path = 'CSV export path (empty=out/):'
 
@@ -81,6 +97,7 @@ class UIText:
         image_format_jpg = 'JPG'
         autosave_image = 'Auto-save result screen'
         autosave_result_info_area_only = 'Save only the result information area'
+        save_result_rivals = 'Draw rival ranking on result images'
         autosave_updated_score_only = 'Save only results with score updates'
         summary_updated_results_only = 'Receipt includes only updated results'
         summary_min_rows = 'Minimum receipt rows:'
@@ -95,6 +112,7 @@ class UIText:
         method_group = 'Capture Method'
         method_label = 'Method:'
         method_obs_websocket = 'OBS WebSocket'
+        spout_sender = 'Spout sender name'
         method_direct_window = 'Direct capture'
         direct_capture_all_monitors = 'Always capture all monitors without auto-detection'
         direct_capture_all_monitors_tip = 'When off, all monitors are used automatically only if the target window needs them.'
@@ -234,6 +252,10 @@ class UIText:
         autosave_source = "Auto-save capture"
 
     class main:
+        mobile_score_url = 'Mobile viewer URL'
+        mobile_score_url_disabled = 'Disabled'
+        mobile_score_url_stopped = 'HTTP server could not start'
+        mobile_score_url_unavailable = 'No IPv4 address on the selected interface'
         '''Main window'''
         other_info = 'Other Info'
         current_mode = 'Current mode:'

@@ -130,18 +130,22 @@ class MobileScoreHTTPServer:
                 if path == "/api/folders/saved-images":
                     self._send_json(result_database.get_mobile_saved_images_data())
                     return
+                if path == "/api/folders/receipt":
+                    self._send_json(result_database.get_mobile_receipt_data())
+                    return
                 if path == "/api/history":
                     limit = int((query.get("limit") or ["200"])[0])
                     offset = int((query.get("offset") or ["0"])[0])
                     self._send_json(result_database.get_mobile_history_data(limit, offset))
                     return
                 if path.startswith("/api/result-images/"):
-                    timestamp = path.rsplit("/", 1)[-1]
-                    image_path = result_database.get_mobile_result_image_path(int(timestamp))
+                    image_id = path.rsplit("/", 1)[-1]
+                    image_path = result_database.get_mobile_result_image_path(image_id)
                     if image_path is None:
                         self._send_error(HTTPStatus.NOT_FOUND, "image not found")
                     else:
-                        self._send_file(image_path)
+                        cache_control = "no-store" if image_id.startswith("session-") else "no-cache"
+                        self._send_file(image_path, cache_control=cache_control)
                     return
                 if path == "/api/combined-result-image":
                     image_ids = []
@@ -157,6 +161,17 @@ class MobileScoreHTTPServer:
                             "image/jpeg",
                             cache_control="no-store",
                         )
+                    return
+                if path == "/api/receipt-images/v2":
+                    self._send_body(
+                        HTTPStatus.OK,
+                        result_database.generate_mobile_v2_receipt_image(),
+                        "image/png",
+                        cache_control="no-store",
+                    )
+                    return
+                if path == "/api/receipt-images/v1":
+                    self._send_file(Path("out") / "summary_full.png", cache_control="no-store")
                     return
                 if path.startswith("/api/charts/"):
                     chart_id = path.rsplit("/", 1)[-1]
@@ -177,7 +192,7 @@ class MobileScoreHTTPServer:
                     cache_control="no-store",
                 )
 
-            def _send_file(self, path: Path):
+            def _send_file(self, path: Path, *, cache_control: str = "no-cache"):
                 if not path.exists() or not path.is_file():
                     self._send_error(HTTPStatus.NOT_FOUND, "file not found")
                     return
@@ -189,7 +204,7 @@ class MobileScoreHTTPServer:
                     HTTPStatus.OK,
                     body,
                     content_type,
-                    cache_control="no-cache",
+                    cache_control=cache_control,
                 )
 
             def _send_error(self, status: HTTPStatus, message: str):

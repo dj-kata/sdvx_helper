@@ -45,6 +45,7 @@ class detect_mode(Enum):
     play           = 3  # プレー画面
     result         = 4  # リザルト画面（通常スコアメイン）
     result_exscore = 5  # リザルト画面（EXスコアメイン）
+    csv_best       = 6  # CSVで取り込んだ自己ベスト
 
     @classmethod
     def is_result(cls, mode) -> bool:

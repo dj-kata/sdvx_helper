@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import threading
 import traceback
 from pathlib import Path
@@ -14,15 +15,18 @@ import requests
 from PIL import Image
 
 from src.classes import difficulty
+from src.jacket_webhook_config import (
+    EDIT_MISSING_HASH_URL_ENV,
+    RESULT_UNKNOWN_ADV_URL_ENV,
+    RESULT_UNKNOWN_APPEND_URL_ENV,
+    RESULT_UNKNOWN_EXH_URL_ENV,
+    RESULT_UNKNOWN_NOV_URL_ENV,
+    SIDECAR_NAME,
+    read_webhook_settings,
+)
 from src.logger import get_logger
 
 logger = get_logger(__name__)
-
-RESULT_UNKNOWN_NOV_URL_ENV = 'SDVX_HELPER_UNKNOWN_JACKET_RESULT_NOV_WEBHOOK_URL'
-RESULT_UNKNOWN_ADV_URL_ENV = 'SDVX_HELPER_UNKNOWN_JACKET_RESULT_ADV_WEBHOOK_URL'
-RESULT_UNKNOWN_EXH_URL_ENV = 'SDVX_HELPER_UNKNOWN_JACKET_RESULT_EXH_WEBHOOK_URL'
-RESULT_UNKNOWN_APPEND_URL_ENV = 'SDVX_HELPER_UNKNOWN_JACKET_RESULT_APPEND_WEBHOOK_URL'
-EDIT_MISSING_HASH_URL_ENV = 'SDVX_HELPER_MISSING_JACKET_HASH_EDIT_WEBHOOK_URL'
 
 RESULT_UNKNOWN_ROUTE_BY_DIFF = {
     difficulty.novice: RESULT_UNKNOWN_NOV_URL_ENV,
@@ -33,45 +37,22 @@ RESULT_UNKNOWN_ROUTE_BY_DIFF = {
 
 RESULT_UNKNOWN_CROP_RECT = (42, 860, 42 + 757, 860 + 335)
 
-_env_loaded = False
 _sent_keys: set[tuple[str, str, str]] = set()
 _sent_lock = threading.Lock()
 
 
-def _load_dotenv_once(path: str | Path = '.env') -> None:
-    """python-dotenvを増やさず、単純な KEY=VALUE だけ読み込む。"""
-    global _env_loaded
-    if _env_loaded:
-        return
-    _env_loaded = True
-
-    env_path = Path(path)
-    if not env_path.exists():
-        return
-
-    try:
-        for raw_line in env_path.read_text(encoding='utf-8').splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            key, value = line.split('=', 1)
-            key = key.strip()
-            value = value.strip()
-            if not key or key in os.environ:
-                continue
-            if (
-                len(value) >= 2
-                and value[0] == value[-1]
-                and value[0] in ('"', "'")
-            ):
-                value = value[1:-1]
-            os.environ[key] = value
-    except Exception:
-        logger.warning(f".env の読み込みをスキップしました:\n{traceback.format_exc()}")
-
-
 def _webhook_url(env_name: str) -> str:
-    _load_dotenv_once()
+    # Windowsのショートカットなどで作業ディレクトリが異なる場合も、
+    # 配布版は実行ファイルの横から設定を読む。
+    base = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[1]
+    for filename in ('.env', SIDECAR_NAME):
+        try:
+            settings = read_webhook_settings(base / filename)
+        except (OSError, UnicodeError):
+            logger.warning("ジャケット通知設定を読み込めません: %s", filename)
+            continue
+        if env_name in settings:
+            return settings[env_name]
     return os.environ.get(env_name, '').strip()
 
 
@@ -95,15 +76,6 @@ def crop_unknown_result_attachment(screen: Image.Image | None) -> Image.Image | 
         return None
 
 
-def has_registered_jacket_hash(song_database, title: str, diff: difficulty) -> bool:
-    try:
-        info = song_database.get_song_info(title)
-        return bool(info and info.get_jacket_hash(diff))
-    except Exception:
-        logger.warning(f"ジャケットhash登録確認失敗:\n{traceback.format_exc()}")
-        return True
-
-
 def has_matching_jacket_hash(
     song_database,
     title: str,
@@ -125,7 +97,7 @@ def has_matching_jacket_hash(
         return abs(imagehash.hex_to_hash(hash_hex) - current_hash) < threshold
     except Exception:
         logger.warning(f"ジャケットhash一致確認失敗:\n{traceback.format_exc()}")
-        return True
+        return False
 
 
 def _difficulty_label(diff: difficulty | None) -> str:
@@ -162,26 +134,29 @@ def _post_unknown_jacket(
         'content': content,
         'allowed_mentions': {'parse': []},
     }
-    data = {'payload_json': json.dumps(payload, ensure_ascii=False)}
-
-    files = None
     image_bytes = _image_to_png_bytes(attachment_img)
-    if image_bytes:
-        files = {'file': (f'unknown_jacket_{hash_hex}.png', image_bytes, 'image/png')}
-
     try:
-        resp = requests.post(url, data=data, files=files, timeout=15)
+        if image_bytes:
+            resp = requests.post(
+                url,
+                data={'payload_json': json.dumps(payload, ensure_ascii=False)},
+                files={'files[0]': (f'unknown_jacket_{hash_hex}.png', image_bytes, 'image/png')},
+                timeout=15,
+            )
+        else:
+            resp = requests.post(url, json=payload, timeout=15)
         ok = 200 <= resp.status_code < 300
         if ok:
             logger.info(f"未登録ジャケットWebhook送信完了: {route_name} {hash_hex}")
         else:
             logger.warning(
                 f"未登録ジャケットWebhook送信失敗: {route_name} "
-                f"HTTP {resp.status_code} {resp.text[:200]}"
+                f"HTTP {resp.status_code}"
             )
         return ok
-    except Exception:
-        logger.warning(f"未登録ジャケットWebhook送信エラー:\n{traceback.format_exc()}")
+    except requests.RequestException as exc:
+        # リクエスト例外の本文にはWebhookトークン付きURLが入ることがある。
+        logger.warning("未登録ジャケットWebhook送信エラー: %s %s", route_name, type(exc).__name__)
         return False
 
 

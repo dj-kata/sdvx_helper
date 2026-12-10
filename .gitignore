@@ -22,6 +22,10 @@ out/*
 debug/*
 config.json
 .env
+jacket_webhooks.env
 sdvx_helper.db
 results/*
 to_bin
+
+/.venv-docs/
+/site/

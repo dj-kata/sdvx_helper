@@ -48,7 +48,7 @@ class DirectWindowCapture:
             self.last_error = "直接取得はWindows専用です"
             return None
 
-        hwnd = self._ensure_window()
+        hwnd = self.target_window()
         if not hwnd:
             return None
 
@@ -72,7 +72,7 @@ class DirectWindowCapture:
             self._log_error("直接キャプチャエラー: %s", e)
             return None
 
-    def _ensure_window(self) -> int | None:
+    def target_window(self) -> int | None:
         if self.hwnd and self._is_window_usable(self.hwnd):
             return self.hwnd
 
@@ -87,6 +87,17 @@ class DirectWindowCapture:
             logger.info("直接キャプチャ対象を検出: hwnd=%s", self.hwnd)
         return self.hwnd
 
+    def matches_target_window(self, hwnd: int) -> bool:
+        """前面ウィンドウを、現在のキャプチャ設定に照合する。"""
+        if not self._is_window_usable(hwnd):
+            return False
+        target_exe = self.config.direct_capture_exe.strip().casefold()
+        exe = self._window_process_name(hwnd).casefold() if target_exe else ""
+        if exe:
+            return exe == target_exe
+        title = self.config.direct_capture_title.strip().casefold()
+        return bool(title and self._window_text(hwnd).strip().casefold() == title)
+
     def _find_target_window(self) -> int | None:
         user32 = ctypes.windll.user32
         enum_windows_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -99,13 +110,14 @@ class DirectWindowCapture:
             if not self._is_window_usable(hwnd):
                 return True
 
-            title = self._window_text(hwnd)
-            exe_name = self._window_process_name(hwnd)
-            if target_exe and exe_name.casefold() != target_exe:
-                return True
+            title = self._window_text(hwnd).strip().casefold()
+            exe_name = self._window_process_name(hwnd).casefold() if target_exe else ""
+            if target_exe and exe_name != target_exe:
+                if exe_name or not target_title or title != target_title:
+                    return True
 
             hwnd_int = int(hwnd)
-            if target_title and target_title in title.casefold():
+            if target_title and target_title in title:
                 title_matches.append(hwnd_int)
                 return False
             exe_matches.append(hwnd_int)
@@ -138,6 +150,13 @@ class DirectWindowCapture:
     def _window_process_name(self, hwnd: int) -> str:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        )
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
         process_id = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
         if not process_id.value:
@@ -175,7 +194,7 @@ class DirectWindowCapture:
         height = client_rect.bottom - client_rect.top
         return x, y, width, height
 
-    def _client_screen_bbox(self, hwnd: int) -> tuple[int, int, int, int] | None:
+    def client_screen_bbox(self, hwnd: int) -> tuple[int, int, int, int] | None:
         user32 = ctypes.windll.user32
         client_rect = wintypes.RECT()
         if not user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
@@ -190,7 +209,7 @@ class DirectWindowCapture:
         return top_left.x, top_left.y, bottom_right.x, bottom_right.y
 
     def _grab_client_area(self, hwnd: int, x: int, y: int, width: int, height: int) -> Image.Image | None:
-        bbox = self._client_screen_bbox(hwnd)
+        bbox = self.client_screen_bbox(hwnd)
         if bbox is not None:
             try:
                 all_screens = self._should_grab_all_screens(bbox)

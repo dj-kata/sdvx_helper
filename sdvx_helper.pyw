@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from PySide6.QtCore import QTimer, Qt, Signal, Slot
 
 try:
@@ -44,6 +44,9 @@ from src.discord_webhook import (
 )
 from src.unknown_jacket_webhook import post_unknown_result_jacket
 from src.main_window import MainWindowUI
+from src.game_overlay import GameOverlay
+from src.html_catalog import HtmlCatalog
+from src.official_csv_import import read_score_csv
 from src.rival_data import RivalManager
 from src.portal_manager import PortalManager
 from src.summary_generator import (
@@ -51,7 +54,7 @@ from src.summary_generator import (
     generate_summary,
     generate_summary_from_items,
 )
-from src.result_image import crop_result_info_area, expand_result_info_area
+from src.result_image import expand_result_info_area, prepare_result_image
 
 logger = get_logger('sdvx_helper')
 
@@ -74,13 +77,12 @@ def check_auto_update():
             zipfile_basename='sdvx_helper',
             current_version=SWVER,
             main_exe_name='sdvx_helper.exe',
-            updator_exe_name='sdvx_helper.exe',
+            include_prerelease_updates=Config().include_prerelease_updates,
         )
-        updater.check_and_update()
-    except SystemExit:
-        raise
+        return updater.check_and_update()
     except Exception:
         logger.error(f"自動アップデート確認エラー:\n{traceback.format_exc()}")
+        return False
 
 
 class MainWindow(MainWindowUI):
@@ -141,6 +143,7 @@ class MainWindow(MainWindowUI):
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
         self._start_time: int = int(datetime.datetime.now().timestamp())
+        self.result_database.mobile_receipt_start_time = self.start_time_with_offset
         self.play_count: int = 0
         self.play_time_seconds: float = 0.0
         self._last_playtime_tick: float = datetime.datetime.now().timestamp()
@@ -154,12 +157,7 @@ class MainWindow(MainWindowUI):
         self.current_title: str | None = None  # detect/selectで確定した曲タイトル
         self.current_diff = None               # detect/selectで確定した難易度
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
-        self.result_timestamp: int = 0         # リザルト画面に入った時刻
-        self.result_pre = None                 # 前回のリザルト読み取り結果
-        self.result_data_pre = None            # 前回のリザルト読み取りキー(summary用)
-        self._result_summary_captured_key = None
-        self._unknown_result_image_saved_key = None
-        self._unknown_result_discord_sent_key = None
+        self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
         self._portal_pending_results = []      # 今回の起動中に自己ベスト更新したPortal送信対象
@@ -177,7 +175,10 @@ class MainWindow(MainWindowUI):
         QTimer.singleShot(100, self._load_recent_result_images_for_summary)
 
         # UI初期化
+        self.game_overlay = GameOverlay(self)
+        self.html_catalog = None
         self.init_ui()
+        self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
 
         # OBS接続
@@ -261,6 +262,7 @@ class MainWindow(MainWindowUI):
     def _refresh_autoload_offset_dependent_state(self):
         """自動読み込みオフセット変更後に派生表示を再計算・再配信する。"""
         self._count_today_plays()
+        self.result_database.mobile_receipt_start_time = self.start_time_with_offset
         self.result_database.broadcast_today_results_data(self.start_time_with_offset)
         self.broadcast_session_stats_data()
         logger.info(
@@ -689,6 +691,59 @@ class MainWindow(MainWindowUI):
         )
         self.score_viewer.show()
 
+    def open_html_catalog(self):
+        if self.html_catalog is None:
+            self.html_catalog = HtmlCatalog(self, japanese=self.config.language == 'ja')
+        self.html_catalog.show()
+        self.html_catalog.raise_()
+        self.html_catalog.activateWindow()
+
+    def set_game_overlay_enabled(self, enabled):
+        self.config.game_overlay_enabled = enabled
+        self.config.save_config()
+        self.game_overlay.set_enabled(enabled)
+
+    def import_score_csv(self):
+        jp = self.config.language == 'ja'
+        title = self.ui.menu.import_score_csv
+        filename, _ = QFileDialog.getOpenFileName(self, title, '', 'CSV (*.csv)')
+        if not filename:
+            return
+        try:
+            results, invalid, arcade = read_score_csv(filename)
+            if not results:
+                raise ValueError('取り込める行がありません。' if jp else 'No importable rows.')
+            if arcade:
+                message = (
+                    'AC版のスコアを現在の自己ベストに統合します。続けますか？' if jp else
+                    'Merge the arcade scores into the current personal bests?'
+                )
+                if QMessageBox.question(self, title, message) != QMessageBox.Yes:
+                    return
+            for result in results:
+                title_in_db = self.song_database.convert_v1_title(result.title)
+                if not arcade and '，' in title_in_db and not self.song_database.get_song_info(title_in_db):
+                    # 既存のスコア出力はASCIIのカンマを全角に置き換える。
+                    candidate = self.song_database.convert_v1_title(title_in_db.replace('，', ','))
+                    if self.song_database.get_song_info(candidate):
+                        title_in_db = candidate
+                result.title = title_in_db
+            added = self.result_database.import_score_bests(results)
+        except Exception as exc:
+            logger.exception('スコアCSVをインポートできませんでした')
+            QMessageBox.warning(self, title, str(exc))
+            return
+
+        self._on_any_data_imported()
+        self._on_rival_data_changed()
+        self.result_database.broadcast_vf_data()
+        self.result_database.broadcast_stats_data()
+        QMessageBox.information(
+            self, title,
+            f'{added} 件追加、更新なし {len(results) - added} 件、対象外 {invalid} 行' if jp else
+            f'Added {added}, unchanged {len(results) - added}, skipped {invalid} rows.',
+        )
+
     def _on_result_images_imported(self):
         """画像インポート完了時の処理"""
         if self.score_viewer is not None and self.score_viewer.isVisible():
@@ -709,7 +764,12 @@ class MainWindow(MainWindowUI):
         )
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
         self.show()
+        if not self.config.result_image_cache_enabled:
+            self.result_database.clear_session_result_images()
         self.result_database.restart_mobile_http_server()
+        self.update_mobile_score_url()
+        self.overlay_action.setChecked(self.config.game_overlay_enabled)
+        self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         if not self.obs_manager.uses_obs_websocket():
             self.obs_manager.disconnect()
         elif not self.obs_manager.is_connected:
@@ -797,14 +857,21 @@ class MainWindow(MainWindowUI):
             self.current_diff = None
             logger.info(f"detect切り出し短期待機開始: delay={DETECT_CAPTURE_DELAY:.3f}s")
 
-        # result状態に入った時刻を記録
-        if new.is_result_screen() and not old.is_result_screen():
-            self.result_timestamp = int(datetime.datetime.now().timestamp())
-            self.result_pre = None
+        if new == detect_mode.play:
+            self._reset_result_capture()
+        elif old.is_result_screen() and not new.is_result_screen():
+            # 一時的な認識外れでは同じプレーとして扱い、読み取りだけ確認し直す。
             self.result_data_pre = None
-            self._result_summary_captured_key = None
-            self._unknown_result_image_saved_key = None
-            self._unknown_result_discord_sent_key = None
+
+    def _reset_result_capture(self):
+        """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
+        self.result_timestamp: int | None = None
+        self.result_data_pre: tuple | None = None
+        self._result_registered = False
+        self._result_image_path: Path | None = None
+        self._session_result_image_id: str | None = None
+        self._result_summary_captured = False
+        self._unknown_result_discord_sent = False
 
     # ── 各モードの処理 ────────────────────────────────────────────────────────
 
@@ -828,7 +895,7 @@ class MainWindow(MainWindowUI):
                 jacket_img=data.get('jacket_img'),
             )
 
-        if not title or diff is None or lamp is None or score is None:
+        if not title or diff is None:
             return
 
         # OBSテキストに曲情報を書く
@@ -957,8 +1024,31 @@ class MainWindow(MainWindowUI):
 
     def _process_result(self):
         """リザルト画面の処理: スコアを DB に登録して画像保存"""
+        if self._result_registered:
+            return
+        if self.result_timestamp is None:
+            self.result_timestamp = int(datetime.datetime.now().timestamp())
         data = self.screen_reader.read_from_result()
+        if self.config.result_image_cache_enabled and self._session_result_image_id is None:
+            screen = self.screen_reader.current_image
+            if screen is not None:
+                detected = data or {}
+                snapshot = OneResult(
+                    title=detected.get('title') or self.current_title or "Unknown result",
+                    difficulty=detected.get('difficulty') or self.current_diff,
+                    lamp=detected.get('lamp'),
+                    score=detected.get('score'),
+                    exscore=detected.get('exscore'),
+                    timestamp=self.result_timestamp,
+                    detect_mode=self.current_mode,
+                )
+                self._session_result_image_id = self.result_database.cache_session_result_image(
+                    snapshot, prepare_result_image(
+                        screen, crop=self.config.autosave_result_info_area_only,
+                    ),
+                )
         if not data:
+            self.result_data_pre = None
             return
 
         recognized_title = data.get('title')
@@ -966,7 +1056,7 @@ class MainWindow(MainWindowUI):
             post_unknown_result_jacket(
                 data.get('difficulty'),
                 data.get('jacket_img'),
-                self._current_result_screen(),
+                self.screen_reader.current_image,
                 version=f"v.{SWVER}",
             )
 
@@ -977,6 +1067,7 @@ class MainWindow(MainWindowUI):
         bestex     = data.get('bestexscore')
 
         if score is None or lamp is None:
+            self.result_data_pre = None
             logger.warning(
                 "リザルト登録スキップ: スコア/ランプ認識不足 "
                 f"title={recognized_title!r}, difficulty={data.get('difficulty')}, "
@@ -985,30 +1076,27 @@ class MainWindow(MainWindowUI):
             return
 
         result_data_key = self._result_data_key(data)
-        is_result_data_confirmed = result_data_key == self.result_data_pre
-        self.result_data_pre = result_data_key
+        # 同一内容を2回連続で読み取ったら確定。
+        if result_data_key != self.result_data_pre:
+            self.result_data_pre = result_data_key
+            return
 
         title = recognized_title or self.current_title
-        diff  = data.get('difficulty') or self.current_diff
+        diff = data.get('difficulty') or self.current_diff
         if not title or diff is None:
-            if is_result_data_confirmed:
-                self._capture_result_summary_from_current_screen(
-                    result_data_key,
-                    self.result_timestamp,
-                )
-                self._save_unknown_result_image_once(
-                    result_data_key,
-                    score=score,
-                    exscore=exscore,
-                    lamp=lamp,
-                )
-                self._send_unknown_discord_result_once(
-                    result_data_key,
-                    score=score,
-                    exscore=exscore,
-                    lamp=lamp,
-                    screen=self._current_result_screen(),
-                )
+            screen = self._current_result_screen()
+            self._capture_result_summary_from_current_screen(self.result_timestamp, screen=screen)
+            if self.config.autosave_image and screen is not None and self._result_image_path is None:
+                self._result_image_path = self.save_image(
+                    score=score, exscore=exscore, lamp=lamp, screen=screen,
+                ) or None
+                if self._result_image_path is not None:
+                    self.result_database.link_session_result_file(
+                        self._session_result_image_id, self._result_image_path,
+                    )
+            self._send_unknown_discord_result_once(
+                score=score, exscore=exscore, lamp=lamp, screen=screen,
+            )
             return
 
         self.current_title = title
@@ -1030,10 +1118,14 @@ class MainWindow(MainWindowUI):
             bestexscore=bestex,
         )
 
-        # 同一内容を2回連続で読み取ったら確定
-        if result != self.result_pre:
-            self.result_pre = result
-            return
+        if self._session_result_image_id is not None:
+            screen = self.screen_reader.current_image
+            rows = self._result_rival_rows(result)
+            prepared = (
+                prepare_result_image(screen, crop=self.config.autosave_result_info_area_only, rival_rows=rows)
+                if rows and screen is not None else None
+            )
+            self.result_database.update_session_result_image(self._session_result_image_id, result, prepared)
 
         result_jacket_saved = self.result_database.save_jacket_image(
             result.chart_id,
@@ -1053,7 +1145,9 @@ class MainWindow(MainWindowUI):
         )
         should_include_summary = self._should_include_summary_result(is_result_updated)
 
-        if self.result_database.add(result):
+        added = self.result_database.add(result)
+        self._result_registered = True
+        if added:
             self.result_database.save()
             self.play_count += 1
             if is_result_updated:
@@ -1085,41 +1179,30 @@ class MainWindow(MainWindowUI):
                 )
 
             screen = self._current_result_screen()
-            self._send_discord_result(
-                result=result,
-                info=info,
-                pre_score=pre_score,
-                pre_exscore=pre_exscore,
-                is_result_updated=is_result_updated,
-                screen=screen,
-            )
+            if not self._unknown_result_discord_sent:
+                self._send_discord_result(
+                    result=result,
+                    info=info,
+                    pre_score=pre_score,
+                    pre_exscore=pre_exscore,
+                    is_result_updated=is_result_updated,
+                    screen=screen,
+                )
 
-            # 画像保存 + スクリーンショット版サマリー生成
             if self.config.autosave_image:
                 if should_include_summary:
-                    self._capture_result_summary_from_current_screen(
-                        result_data_key,
-                        result.timestamp,
-                        screen=screen,
-                    )
+                    self._capture_result_summary_from_current_screen(result.timestamp, screen=screen)
 
-                if (
-                    not recognized_title
-                    or self._should_save_result_image(is_result_updated)
-                ):
-                    saved_image_path = self.save_image(
-                        score=score,
-                        exscore=exscore,
-                        lamp=lamp,
-                        screen=screen,
-                    )
-                    if saved_image_path:
-                        self.result_database.update_result_image_path(
-                            result,
-                            str(saved_image_path),
-                        )
-                else:
-                    logger.info(f"画像保存スキップ(更新なし): {result}")
+                if self._result_image_path is None:
+                    if not recognized_title or self._should_save_result_image(is_result_updated):
+                        self._result_image_path = self.save_image(
+                            score=score, exscore=exscore, lamp=lamp, screen=screen, result=result,
+                        ) or None
+                    else:
+                        logger.info(f"画像保存スキップ(更新なし): {result}")
+
+            if self._result_image_path is not None:
+                self.result_database.update_result_image_path(result, str(self._result_image_path))
 
             logger.info(f"リザルト登録: {result}")
             self.statusBar().showMessage(f"リザルト登録: {get_title_with_chart(title, diff)}", 10000)
@@ -1152,11 +1235,10 @@ class MainWindow(MainWindowUI):
 
         threading.Thread(target=_post, daemon=True, name="DiscordWebhookThread").start()
 
-    def _send_unknown_discord_result_once(self, result_data_key: tuple,
-                                          score=None, exscore=None, lamp=None,
+    def _send_unknown_discord_result_once(self, score=None, exscore=None, lamp=None,
                                           screen=None):
         """曲名未確定リザルトを、設定されたDiscordルールへ1回だけ送信する。"""
-        if self._unknown_result_discord_sent_key == result_data_key:
+        if self._unknown_result_discord_sent:
             return
         rules = matching_unrecognized_discord_rules(self.config)
         if not rules:
@@ -1175,7 +1257,7 @@ class MainWindow(MainWindowUI):
                     webhook_url=str(rule.get('webhook_url', '')).strip(),
                 )
 
-        self._unknown_result_discord_sent_key = result_data_key
+        self._unknown_result_discord_sent = True
         threading.Thread(
             target=_post,
             daemon=True,
@@ -1221,32 +1303,9 @@ class MainWindow(MainWindowUI):
             return True
         return is_result_updated
 
-    def _save_unknown_result_image_once(
-        self,
-        result_data_key: tuple,
-        score=None,
-        exscore=None,
-        lamp=None,
-    ) -> bool:
-        """曲名未確定のリザルト画像を、同一読み取りにつき1回だけ保存する。"""
-        if not self.config.autosave_image:
-            return False
-        if self._unknown_result_image_saved_key == result_data_key:
-            return False
-
-        screen = self._current_result_screen()
-        if screen is None:
-            return False
-
-        if self.save_image(score=score, exscore=exscore, lamp=lamp, screen=screen):
-            self._unknown_result_image_saved_key = result_data_key
-            logger.info(f"曲名未確定リザルト画像保存: {result_data_key}")
-            return True
-        return False
-
     @staticmethod
     def _result_data_key(data: dict) -> tuple:
-        """リザルト読み取りの安定判定とsummary重複防止に使うキー。"""
+        """リザルト読み取りの安定判定に使うキー。"""
         return (
             data.get('title'),
             data.get('difficulty'),
@@ -1258,14 +1317,13 @@ class MainWindow(MainWindowUI):
 
     def _capture_result_summary_from_current_screen(
         self,
-        result_data_key: tuple,
         timestamp: int,
         screen=None,
     ) -> bool:
         """現在のリザルト画面を summary_*.png 用に取り込む。"""
         if not self.config.autosave_image:
             return False
-        if self._result_summary_captured_key == result_data_key:
+        if self._result_summary_captured:
             return False
 
         screen = screen or self._current_result_screen()
@@ -1280,7 +1338,7 @@ class MainWindow(MainWindowUI):
             return False
 
         self._result_summary_items.append(summary_item)
-        self._result_summary_captured_key = result_data_key
+        self._result_summary_captured = True
         generate_summary_from_items(
             self._result_summary_items,
             bg_alpha=getattr(self.config, 'summary_bg_alpha', 200),
@@ -1327,7 +1385,15 @@ class MainWindow(MainWindowUI):
             None,
         )
 
-    def save_image(self, score=None, exscore=None, lamp=None, screen=None):
+    def _result_rival_rows(self, result: OneResult) -> list[dict]:
+        if not self.config.save_result_rivals or not result.title or result.difficulty is None:
+            return []
+        rows = self.result_database.get_cursong_rival_items(
+            result.title, str(result.difficulty), result.score, result.exscore, result.lamp,
+        )
+        return rows if any(not row["is_me"] for row in rows) else []
+
+    def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None):
         """現在の画面キャプチャを保存する"""
         try:
             image_format = getattr(self.config, 'image_save_format', 'png')
@@ -1362,15 +1428,21 @@ class MainWindow(MainWindowUI):
             # 回転補正済み画像を優先、なければ生キャプチャ
             screen = screen or self._current_result_screen()
             if screen is not None:
-                save_mode = self.screen_reader.detect_screen()
-                if save_mode != detect_mode.init:
-                    self.current_mode = save_mode
-                crop_info_area = (
-                    getattr(self.config, 'autosave_result_info_area_only', False)
-                    and save_mode.is_result_screen()
-                )
-                if crop_info_area:
-                    screen = crop_result_info_area(screen)
+                if result is not None or self.screen_reader.is_onresult():
+                    if result is None and self.config.save_result_rivals:
+                        data = self.screen_reader.read_from_result() or {}
+                        title = data.get('title') or self.current_title
+                        diff = data.get('difficulty') or self.current_diff
+                        if title and diff is not None:
+                            result = OneResult(
+                                title, diff, data.get('lamp'), score=data.get('score'),
+                                exscore=data.get('exscore'),
+                            )
+                    screen = prepare_result_image(
+                        screen,
+                        crop=self.config.autosave_result_info_area_only,
+                        rival_rows=self._result_rival_rows(result) if result is not None else [],
+                    )
                 if image_format == 'jpg':
                     if screen.mode not in ('RGB', 'L'):
                         screen = screen.convert('RGB')
@@ -1440,6 +1512,8 @@ class MainWindow(MainWindowUI):
         self._execute_obs_triggers('app_end')
         QApplication.processEvents()
         self.remove_global_hotkeys()
+        self.game_overlay.set_enabled(False)
+        self.obs_manager.spout_capture.stop()
         self.obs_manager.disconnect()
         self.rival_manager.shutdown()
         self.result_database.shutdown()
@@ -1495,5 +1569,5 @@ def main():
 
 
 if __name__ == "__main__":
-    check_auto_update()
-    main()
+    if not check_auto_update():
+        main()

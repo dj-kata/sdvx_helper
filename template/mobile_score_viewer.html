@@ -137,6 +137,33 @@
       color: var(--muted);
       font-size: 12px;
     }
+    .receipt-layouts {
+      display: grid;
+      gap: 10px;
+    }
+    .receipt-layout {
+      width: 100%;
+      min-height: 94px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 12px;
+      align-items: center;
+      border: 1px solid color-mix(in srgb, var(--coral), var(--line) 48%);
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--panel), #22172a);
+      color: var(--text);
+      padding: 14px;
+      text-align: left;
+    }
+    .receipt-layout:disabled {
+      opacity: 0.45;
+    }
+    .receipt-layout b, .receipt-layout span {
+      display: block;
+    }
+    .receipt-layout b { font-size: 17px; }
+    .receipt-layout span { margin-top: 7px; color: var(--muted); font-size: 12px; }
+    .receipt-layout strong { color: var(--blue); font-size: 13px; }
     .toolbar {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
@@ -344,6 +371,8 @@
       margin-left: 8px;
     }
     .selection-action {
+      display: flex;
+      gap: 8px;
       position: fixed;
       left: 0;
       right: 0;
@@ -355,7 +384,7 @@
       backdrop-filter: blur(14px);
     }
     .selection-action[hidden] { display: none; }
-    .selection-action button {
+    .selection-action button, .post-best {
       width: 100%;
       min-height: 46px;
       border: 1px solid color-mix(in srgb, var(--teal), var(--line) 35%);
@@ -365,6 +394,7 @@
       font-size: 14px;
       font-weight: 900;
     }
+    .post-best { margin: 8px 0; }
     body.selection-mode main {
       padding-bottom: max(92px, calc(76px + env(safe-area-inset-bottom)));
     }
@@ -654,9 +684,9 @@
         ["VF", fmtTotalVf(data.total_vf)],
       ]);
       const special = data.special.map((f) => {
-        const cls = f.id === "current" ? "current" : (f.id === "history" || f.id === "saved-images" ? "history" : "primary");
+        const cls = f.id === "current" ? "current" : (["history", "saved-images", "receipt"].includes(f.id) ? "history" : "primary");
         return `<button class="folder ${cls}" data-folder="${f.id}">
-          <b>${escapeText(f.label)}</b><span>${f.count} items</span>
+          <b>${escapeText(f.label)}</b><span>${escapeText(f.count_label || `${f.count} items`)}</span>
         </button>`;
       }).join("");
       const levels = data.levels.map((f) => `<button class="folder" data-folder="${f.id}">
@@ -716,11 +746,30 @@
         <div id="songList" class="song-list"></div>
         <div id="selectionAction" class="selection-action" hidden>
           <button id="combineImagesBtn" type="button">CREATE IMAGE</button>
+          <button id="postSelectedBtn" type="button">POST TO X</button>
         </div>
       `;
       $("search").addEventListener("input", applySavedImagesFilter);
       $("combineImagesBtn").addEventListener("click", openCombinedResultImage);
+      $("postSelectedBtn").addEventListener("click", postSelectedScores);
       drawSavedImagesList(state.allItems);
+    }
+
+    function renderReceipt(data) {
+      clearSelectionMode();
+      state.view = "receipt";
+      const items = data.items || [];
+      setTitle(data.folder.label);
+      setStats([["LAYOUTS", items.length], ["V2", "TODAY"], ["V1", "CLASSIC"]]);
+      $("content").innerHTML = `<div class="receipt-layouts">${items.map((item) => `
+        <button class="receipt-layout" type="button" data-receipt-url="${escapeText(item.image_url)}" ${item.available ? "" : "disabled"}>
+          <span><b>${escapeText(item.label)}</b><span>${escapeText(item.description)}</span></span>
+          <strong>${item.available ? "OPEN IMAGE" : "NO IMAGE"}</strong>
+        </button>
+      `).join("")}</div>`;
+      document.querySelectorAll("[data-receipt-url]").forEach((button) => {
+        button.addEventListener("click", () => window.open(button.dataset.receiptUrl, "_blank", "noopener"));
+      });
     }
 
     function buildSummary(items) {
@@ -866,6 +915,22 @@
       window.open(`/api/combined-result-image?ids=${ids.map(encodeURIComponent).join(",")}`, "_blank", "noopener");
     }
 
+    function openPost(text) {
+      const intent = new URL("https://twitter.com/intent/tweet");
+      intent.searchParams.set("text", `${Array.from(text).slice(0, 120).join("")}\n#SDVX`);
+      window.open(intent.toString(), "_blank", "noopener,noreferrer");
+    }
+
+    function postSelectedScores() {
+      const items = state.allItems.filter((item) => state.selectedImageIds.has(String(item.image_id)));
+      if (!items.length) return;
+      const lines = items.map((item) => (
+        `${item.title} [${item.display_difficulty || item.difficulty || "-"}] ${fmtScore(item.score)}`
+      ));
+      // Keep the prefilled draft short; X applies its own weighted length limit.
+      openPost(lines.join("\n"));
+    }
+
     function bindImageButtons(root = document) {
       root.querySelectorAll("[data-image-url]").forEach((button) => {
         button.addEventListener("click", (event) => {
@@ -967,8 +1032,14 @@
           return;
         }
         if (id === "saved-images") {
-          state.view = "saved-images";
-          renderSavedImagesList(await api("/api/folders/saved-images"));
+          state.view = id;
+          renderSavedImagesList(await api(`/api/folders/${id}`));
+          if (shouldPush) pushHistoryState();
+          return;
+        }
+        if (id === "receipt") {
+          state.view = id;
+          renderReceipt(await api("/api/folders/receipt"));
           if (shouldPush) pushHistoryState();
           return;
         }
@@ -1052,6 +1123,7 @@
           <div class="metric"><span>VOLFORCE</span><strong>${fmtChartVf(best.vf)}</strong></div>
           <div class="metric"><span>PLAYS</span><strong>${logs.length || data.play_count || 0}</strong></div>
         </section>
+        <button id="postBestBtn" class="post-best" type="button">POST BEST TO X</button>
         <section class="detail-section rivals">
           <div class="section-title">Rivals <span>${rivals.length} players</span></div>
           <div class="detail-section-body">
@@ -1065,6 +1137,11 @@
           </div>
         </section>
       `;
+      $("postBestBtn").addEventListener("click", () => {
+        const chart = data.display_difficulty || data.difficulty || "-";
+        const score = fmtScore(best.score ?? best.best_score);
+        openPost(`${data.title} [${chart}] ${score}`);
+      });
       bindImageButtons($("content"));
     }
 

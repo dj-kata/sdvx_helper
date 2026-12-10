@@ -25,6 +25,9 @@ class UIText:
 
         # ツールメニュー
         score_viewer = 'スコアビューワ(&V)'
+        html_catalog = 'OBSテンプレートカタログ…'
+        import_score_csv = 'スコアCSVをインポート…'
+        game_overlay = 'ゲーム画面にログを表示'
 
         # 言語メニュー
         japanese = '日本語'
@@ -60,6 +63,14 @@ class UIText:
         import_data = 'データ取り込み'
         portal = 'Portal連携'
 
+        overlay = 'オーバーレイ'
+
+    class overlay:
+        enabled = 'ゲーム画面のオーバーレイを有効にする'
+        song_history = '単曲ログ'
+        rivals = 'ライバル欄'
+        today_results = '当日のプレーログ'
+
     class feature:
         """機能設定タブ"""
         other_group = 'その他'
@@ -67,8 +78,13 @@ class UIText:
         websocket_port = 'データ表示用port:'
         mobile_score_server_enabled = 'スマホ用スコア閲覧サーバを起動する'
         mobile_score_server_port = 'スマホ用HTTP port:'
+        mobile_score_server_interface = 'スマホ用表示NIC'
+        mobile_score_server_interface_auto = '自動選択'
+        mobile_score_server_interface_missing = '現在未検出'
+        result_image_cache_enabled = '起動中のリザルト画像をすべて一時保存する'
         obs_text_source = 'OBSテキストソース名:'
         keep_on_top = '常に最前面表示する'
+        include_prerelease_updates = 'プレリリース版も更新対象にする'
         csv_group = 'CSV出力'
         csv_export_path = 'CSV出力先(空=out/):'
 
@@ -81,6 +97,7 @@ class UIText:
         image_format_jpg = 'JPG'
         autosave_image = 'リザルト画面を自動保存する'
         autosave_result_info_area_only = 'リザルト画像の情報部のみを切り出して保存'
+        save_result_rivals = 'リザルト画像にライバル欄を書き込む'
         autosave_updated_score_only = '更新があったスコアのみ保存'
         summary_updated_results_only = 'レシートにも更新されたリザルトのみ含む'
         summary_min_rows = 'レシート画像の最低曲数:'
@@ -95,6 +112,7 @@ class UIText:
         method_group = 'キャプチャ方式'
         method_label = '方式:'
         method_obs_websocket = 'OBS WebSocket'
+        spout_sender = 'Spout送信名'
         method_direct_window = '直接取得'
         direct_capture_all_monitors = '自動判定せずに常に全モニターを対象にする'
         direct_capture_all_monitors_tip = 'OFFの場合は、対象ウィンドウの位置から必要なときだけ自動で全モニターを対象にします。'
@@ -235,6 +253,10 @@ class UIText:
         autosave_source = "キャプチャを自動保存"
 
     class main:
+        mobile_score_url = 'スマホ閲覧URL'
+        mobile_score_url_disabled = '無効'
+        mobile_score_url_stopped = 'HTTPサーバーを起動できません'
+        mobile_score_url_unavailable = '選択したNICのIPv4アドレスを取得できません'
         '''main window'''
         other_info = 'その他の情報'
         current_mode = '現在のモード:'

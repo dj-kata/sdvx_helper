@@ -1655,19 +1655,15 @@ class ScoreViewer(QMainWindow):
             level=level,
             detect_mode=detect_mode.select,
         )
+        jacket_img = self._edit_data.get('jacket_img')
+        if self._edit_mode_cb.isChecked() and jacket_img is not None:
+            if not self._edit_data.get('title') or not has_matching_jacket_hash(
+                self.result_database.song_database, title, diff, jacket_img,
+            ):
+                post_missing_hash_from_edit(diff, jacket_img, version=self.app_version)
+
         added = self.result_database.add(result)
         if added:
-            if not has_matching_jacket_hash(
-                self.result_database.song_database,
-                title,
-                diff,
-                self._edit_data.get('jacket_img'),
-            ):
-                post_missing_hash_from_edit(
-                    diff,
-                    self._edit_data.get('jacket_img'),
-                    version=self.app_version,
-                )
             self._refresh_song_row(title, diff)
             prefix = "自動登録" if auto else "登録"
             self.statusBar().showMessage(
