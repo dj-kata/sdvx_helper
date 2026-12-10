@@ -872,6 +872,7 @@ class MainWindow(MainWindowUI):
         self._session_result_image_id: str | None = None
         self._result_summary_captured = False
         self._unknown_result_discord_sent = False
+        self._unknown_result_jacket_checked = False
 
     # ── 各モードの処理 ────────────────────────────────────────────────────────
 
@@ -1052,13 +1053,6 @@ class MainWindow(MainWindowUI):
             return
 
         recognized_title = data.get('title')
-        if not recognized_title:
-            post_unknown_result_jacket(
-                data.get('difficulty'),
-                data.get('jacket_img'),
-                self.screen_reader.current_image,
-                version=f"v.{SWVER}",
-            )
 
         score      = data.get('score')
         lamp       = data.get('lamp')
@@ -1080,6 +1074,18 @@ class MainWindow(MainWindowUI):
         if result_data_key != self.result_data_pre:
             self.result_data_pre = result_data_key
             return
+
+        # 調査用Webhookには、リザルト内容が連続して安定したフレームだけを送る。
+        # 画面判定直後に送ると、遷移中のロード画面をリザルトと誤検知した
+        # 最初のフレームが添付されることがある。
+        if not recognized_title and not self._unknown_result_jacket_checked:
+            self._unknown_result_jacket_checked = True
+            post_unknown_result_jacket(
+                data.get('difficulty'),
+                data.get('jacket_img'),
+                self.screen_reader.current_image,
+                version=f"v.{SWVER}",
+            )
 
         title = recognized_title or self.current_title
         diff = data.get('difficulty') or self.current_diff
