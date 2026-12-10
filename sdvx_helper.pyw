@@ -762,6 +762,8 @@ class MainWindow(MainWindowUI):
         )
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
         self.show()
+        if not self.config.result_image_cache_enabled:
+            self.result_database.clear_session_result_images()
         self.result_database.restart_mobile_http_server()
         self.overlay_action.setChecked(self.config.game_overlay_enabled)
         self.game_overlay.set_enabled(self.config.game_overlay_enabled)
@@ -864,6 +866,7 @@ class MainWindow(MainWindowUI):
         self.result_data_pre: tuple | None = None
         self._result_registered = False
         self._result_image_path: Path | None = None
+        self._session_result_image_id: str | None = None
         self._result_summary_captured = False
         self._unknown_result_discord_sent = False
 
@@ -1023,6 +1026,22 @@ class MainWindow(MainWindowUI):
         if self.result_timestamp is None:
             self.result_timestamp = int(datetime.datetime.now().timestamp())
         data = self.screen_reader.read_from_result()
+        if self.config.result_image_cache_enabled and self._session_result_image_id is None:
+            screen = self.screen_reader.current_image
+            if screen is not None:
+                detected = data or {}
+                snapshot = OneResult(
+                    title=detected.get('title') or self.current_title or "Unknown result",
+                    difficulty=detected.get('difficulty') or self.current_diff,
+                    lamp=detected.get('lamp'),
+                    score=detected.get('score'),
+                    exscore=detected.get('exscore'),
+                    timestamp=self.result_timestamp,
+                    detect_mode=self.current_mode,
+                )
+                self._session_result_image_id = self.result_database.cache_session_result_image(
+                    snapshot, screen,
+                )
         if not data:
             self.result_data_pre = None
             return
@@ -1089,6 +1108,9 @@ class MainWindow(MainWindowUI):
             bestscore=bestscore,
             bestexscore=bestex,
         )
+
+        if self._session_result_image_id is not None:
+            self.result_database.update_session_result_image(self._session_result_image_id, result)
 
         result_jacket_saved = self.result_database.save_jacket_image(
             result.chart_id,

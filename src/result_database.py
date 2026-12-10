@@ -14,6 +14,8 @@ import threading
 import traceback
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 from typing import Dict, List, Optional, Tuple
 
 from src.classes import difficulty, clear_lamp, detect_mode
@@ -92,6 +94,8 @@ class ResultDatabase:
         self.ws_server = None
         self.ws_loop = None
         self._mobile_api_lock = threading.RLock()
+        self._session_image_dir: TemporaryDirectory | None = None
+        self._session_images: dict[str, OneResult] = {}
 
         self.portal_manager = None  # メインウィンドウからセットされる
         self._bests_cache_portal_signature = None
@@ -177,6 +181,7 @@ class ResultDatabase:
             self.mobile_http_server.stop()
         if self.ws_loop:
             self.ws_loop.call_soon_threadsafe(self.ws_loop.stop)
+        self.clear_session_result_images()
         self.db.close()
         logger.info("WebSocketサーバーを停止しました")
 
@@ -1033,21 +1038,71 @@ class ResultDatabase:
     def _mobile_result_image_id(index: int, result: OneResult) -> str:
         return f"{index}-{int(result.timestamp)}"
 
+    def cache_session_result_image(self, result: OneResult, screen: Image.Image) -> str | None:
+        if not getattr(self.config, "result_image_cache_enabled", False):
+            return None
+        with self._mobile_api_lock:
+            try:
+                if self._session_image_dir is None:
+                    self._session_image_dir = TemporaryDirectory(prefix="sdvx-result-images-")
+                image_id = f"session-{uuid4().hex}"
+                path = Path(self._session_image_dir.name) / f"{image_id}.jpg"
+                screen.convert("RGB").save(path, format="JPEG", quality=90)
+            except OSError:
+                logger.exception("リザルト画像の一時保存に失敗しました")
+                return None
+            self._session_images[image_id] = result
+            result.session_image_id = image_id
+            return image_id
+
+    def update_session_result_image(self, image_id: str | None, result: OneResult):
+        with self._mobile_api_lock:
+            if image_id in self._session_images:
+                self._session_images[image_id] = result
+                result.session_image_id = image_id
+
+    def clear_session_result_images(self):
+        with self._mobile_api_lock:
+            self._session_images.clear()
+            if self._session_image_dir is not None:
+                self._session_image_dir.cleanup()
+                self._session_image_dir = None
+
+    def _session_result_image_path(self, image_id: str) -> Path | None:
+        if image_id in self._session_images and self._session_image_dir is not None:
+            path = Path(self._session_image_dir.name) / f"{image_id}.jpg"
+            if path.is_file():
+                return path
+        return None
+
+    def get_mobile_session_images_data(self) -> dict:
+        items = []
+        for image_id, result in reversed(self._session_images.items()):
+            if self._session_result_image_path(image_id) is not None:
+                item = self._serialize_mobile_result(result)
+                item["image_id"] = image_id
+                item["image_url"] = f"/api/result-images/{image_id}"
+                items.append(item)
+        return {
+            "folder": {"id": "session-images", "label": "SESSION IMAGES"},
+            "summary": self._mobile_summary_data(items),
+            "items": items,
+        }
+
     def _mobile_result_image_url(self, result: OneResult) -> str:
         image_path = getattr(result, "image_path", None)
-        if not image_path:
-            return ""
-        try:
-            path = Path(image_path)
-            if not path.exists() or not path.is_file():
-                return ""
-        except Exception:
-            return ""
-        return f"/api/result-images/{int(result.timestamp)}"
+        if image_path and Path(image_path).is_file():
+            return f"/api/result-images/{int(result.timestamp)}"
+        image_id = getattr(result, "session_image_id", None)
+        if image_id and self._session_result_image_path(image_id) is not None:
+            return f"/api/result-images/{image_id}"
+        return ""
 
-    def get_mobile_result_image_path(self, timestamp: int) -> Path | None:
+    def get_mobile_result_image_path(self, image_id: str | int) -> Path | None:
+        if isinstance(image_id, str) and image_id.startswith("session-"):
+            return self._session_result_image_path(image_id)
         try:
-            timestamp = int(timestamp)
+            timestamp = int(image_id)
         except (TypeError, ValueError):
             return None
         for result in self.results:
@@ -1168,28 +1223,19 @@ class ResultDatabase:
         }
 
     def generate_mobile_combined_result_image(self, image_ids: list[str]) -> bytes | None:
-        results = []
-        seen = set()
-        for image_id in image_ids:
-            if image_id in seen:
-                continue
-            seen.add(image_id)
-            result = self._mobile_result_by_image_id(image_id)
-            if result is not None:
-                results.append(result)
-        if not results:
-            return None
-
         images = []
-        for result in results:
-            try:
-                with Image.open(getattr(result, "image_path")) as image:
-                    images.append(image.convert("RGB"))
-            except Exception:
-                logger.error(
-                    f"投稿用画像の読み込み失敗: {getattr(result, 'image_path', '')}\n"
-                    f"{traceback.format_exc()}"
-                )
+        for image_id in dict.fromkeys(image_ids):
+            if image_id.startswith("session-"):
+                path = self._session_result_image_path(image_id)
+            else:
+                result = self._mobile_result_by_image_id(image_id)
+                path = Path(result.image_path) if result is not None else None
+            if path is not None:
+                try:
+                    with Image.open(path) as image:
+                        images.append((path, image.width, image.height))
+                except Exception:
+                    logger.exception("投稿用画像の読み込み失敗: %s", path)
         if not images:
             return None
 
@@ -1199,8 +1245,8 @@ class ResultDatabase:
         if count == 2:
             cols, rows = 2, 1
 
-        cell_width = max(image.width for image in images)
-        cell_height = max(image.height for image in images)
+        cell_width = max(width for _, width, _ in images)
+        cell_height = max(height for _, _, height in images)
         canvas_width = cell_width * cols
         canvas_height = cell_height * rows
         max_side = 4096
@@ -1215,15 +1261,22 @@ class ResultDatabase:
         resampling_filter = (
             Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
         )
-        for i, image in enumerate(images):
-            ratio = min(cell_width / image.width, cell_height / image.height)
-            resized = image.resize(
-                (max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
-                resampling_filter,
-            )
+        pasted = False
+        for i, (path, width, height) in enumerate(images):
+            ratio = min(cell_width / width, cell_height / height)
+            size = max(1, int(width * ratio)), max(1, int(height * ratio))
+            try:
+                with Image.open(path) as image:
+                    resized = image.convert("RGB").resize(size, resampling_filter)
+            except OSError:
+                logger.exception("投稿用画像の読み込み失敗: %s", path)
+                continue
             x = (i % cols) * cell_width + (cell_width - resized.width) // 2
             y = (i // cols) * cell_height + (cell_height - resized.height) // 2
             canvas.paste(resized, (x, y))
+            pasted = True
+        if not pasted:
+            return None
 
         target_size = 4_800_000
         for quality in (90, 86, 82, 78, 74, 70):
@@ -1309,6 +1362,13 @@ class ResultDatabase:
         vf_items = self.get_mobile_vf_folder_data()["items"]
         current = self.get_mobile_current_folder_data()
         saved_image_count = len(self._mobile_saved_image_results())
+        session_folders = []
+        if getattr(self.config, "result_image_cache_enabled", False):
+            session_folders.append({
+                "id": "session-images",
+                "label": "SESSION IMAGES",
+                "count": len(self._session_images),
+            })
         return {
             "total_best_charts": len(bests),
             "total_results": sum(
@@ -1333,6 +1393,7 @@ class ResultDatabase:
                     "label": "SAVED IMAGES",
                     "count": saved_image_count,
                 },
+                *session_folders,
                 {
                     "id": "current",
                     "label": "CURRENT SONG",

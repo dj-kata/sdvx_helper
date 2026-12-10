@@ -78,6 +78,7 @@ class UIText:
         websocket_port = 'Data display port:'
         mobile_score_server_enabled = 'Start mobile score viewer server'
         mobile_score_server_port = 'Mobile HTTP port:'
+        result_image_cache_enabled = 'Keep all result images during this session'
         obs_text_source = 'OBS Text Source Name:'
         keep_on_top = 'Always on Top'
         include_prerelease_updates = 'Include pre-releases in update checks'

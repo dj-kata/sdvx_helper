@@ -657,7 +657,7 @@
         ["VF", fmtTotalVf(data.total_vf)],
       ]);
       const special = data.special.map((f) => {
-        const cls = f.id === "current" ? "current" : (f.id === "history" || f.id === "saved-images" ? "history" : "primary");
+        const cls = f.id === "current" ? "current" : (["history", "saved-images", "session-images"].includes(f.id) ? "history" : "primary");
         return `<button class="folder ${cls}" data-folder="${f.id}">
           <b>${escapeText(f.label)}</b><span>${f.count} items</span>
         </button>`;
@@ -987,9 +987,9 @@
           if (shouldPush) pushHistoryState();
           return;
         }
-        if (id === "saved-images") {
-          state.view = "saved-images";
-          renderSavedImagesList(await api("/api/folders/saved-images"));
+        if (id === "saved-images" || id === "session-images") {
+          state.view = id;
+          renderSavedImagesList(await api(`/api/folders/${id}`));
           if (shouldPush) pushHistoryState();
           return;
         }

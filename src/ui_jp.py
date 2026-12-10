@@ -78,6 +78,7 @@ class UIText:
         websocket_port = 'データ表示用port:'
         mobile_score_server_enabled = 'スマホ用スコア閲覧サーバを起動する'
         mobile_score_server_port = 'スマホ用HTTP port:'
+        result_image_cache_enabled = '起動中のリザルト画像をすべて一時保存する'
         obs_text_source = 'OBSテキストソース名:'
         keep_on_top = '常に最前面表示する'
         include_prerelease_updates = 'プレリリース版も更新対象にする'

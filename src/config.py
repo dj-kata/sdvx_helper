@@ -94,6 +94,7 @@ class Config:
         self.mobile_score_server_enabled: bool = False
         self.mobile_score_server_host: str = '0.0.0.0'
         self.mobile_score_server_port: int = 8787
+        self.result_image_cache_enabled: bool = True
 
         # ─── OBS テキストソース ───────────────────────────────────────────
         self.obs_text_source_name: str = ''

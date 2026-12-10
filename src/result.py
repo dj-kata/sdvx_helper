@@ -48,6 +48,7 @@ class OneResult:
         """リザルト画面で読んだ自己べEXスコア。"""
         self.image_path  = image_path
         """保存済みリザルト画像のパス。画像本体ではなくパス文字列だけを保持する。"""
+        self.session_image_id: str | None = None
 
     # ─── 計算プロパティ ────────────────────────────────────────────────────
 

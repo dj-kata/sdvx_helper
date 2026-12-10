@@ -386,6 +386,8 @@ class ConfigDialog(QDialog):
             self.ui.feature.mobile_score_server_enabled
         )
         other_layout.addRow(self.mobile_score_server_enabled_check)
+        self.result_image_cache_enabled_check = QCheckBox(self.ui.feature.result_image_cache_enabled)
+        other_layout.addRow(self.result_image_cache_enabled_check)
 
         self.mobile_score_server_port_edit = QLineEdit()
         self.mobile_score_server_port_edit.setValidator(validator)
@@ -1332,6 +1334,7 @@ class ConfigDialog(QDialog):
         self.mobile_score_server_enabled_check.setChecked(
             bool(getattr(self.config, 'mobile_score_server_enabled', False))
         )
+        self.result_image_cache_enabled_check.setChecked(self.config.result_image_cache_enabled)
         self.mobile_score_server_port_edit.setText(
             str(getattr(self.config, 'mobile_score_server_port', 8787))
         )
@@ -1410,6 +1413,7 @@ class ConfigDialog(QDialog):
         except ValueError:
             pass
 
+        self.config.result_image_cache_enabled = self.result_image_cache_enabled_check.isChecked()
         self.config.mobile_score_server_enabled = (
             self.mobile_score_server_enabled_check.isChecked()
         )
