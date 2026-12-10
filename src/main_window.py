@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QGroupBox, QGridLayout, QPushButton,
                                QMessageBox)
 from PySide6.QtGui import QAction, QActionGroup
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 import time
 
 try:
@@ -50,7 +50,6 @@ class MainWindowUI(QMainWindow):
     def init_ui(self):
         """UI初期化"""
         self.setWindowTitle(self.ui.window.main_title)
-        self.restore_window_geometry()
         self.create_menu_bar()
 
         # 中央ウィジェット
@@ -116,6 +115,7 @@ class MainWindowUI(QMainWindow):
 
         # ステータスバー
         self.statusBar().showMessage(self.ui.main.status_ready)
+        self.restore_window_geometry()
 
     def create_menu_bar(self):
         """メニューバー作成"""
@@ -201,7 +201,8 @@ class MainWindowUI(QMainWindow):
 
     def restore_window_geometry(self):
         """ウィンドウ位置とサイズを復元"""
-        self.setMinimumSize(400, 280)
+        minimum = self.minimumSizeHint().expandedTo(QSize(400, 320))
+        self.setMinimumSize(minimum)
         if self.config.main_window_geometry:
             import base64
             from PySide6.QtCore import QByteArray
@@ -209,7 +210,7 @@ class MainWindowUI(QMainWindow):
             geometry = QByteArray(geometry_bytes)
             self.restoreGeometry(geometry)
         else:
-            self.setGeometry(100, 100, 400, 280)
+            self.setGeometry(100, 100, minimum.width(), minimum.height())
 
     def save_window_geometry(self):
         """ジオメトリを保存"""
