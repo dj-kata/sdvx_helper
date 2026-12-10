@@ -10,12 +10,13 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from src.classes import clear_lamp, detect_mode, difficulty
 from src.mobile_http_server import MobileScoreHTTPServer
 from src.result import OneResult
 from src.result_database import ResultDatabase
+from src.result_image import prepare_result_image, RESULT_INFO_CROP_RECT
 
 
 class SessionResultImageTests(unittest.TestCase):
@@ -41,6 +42,7 @@ class SessionResultImageTests(unittest.TestCase):
                 result = OneResult('Recognized', difficulty.exhaust, clear_lamp.clear, score=123,
                                    timestamp=101, detect_mode=detect_mode.result)
                 db.update_session_result_image(first_id, result)
+                db.results.append(result)
                 second_id = db.cache_session_result_image(first, screen)
                 self.assertNotEqual(first_id, second_id)
                 self.assertIsNone(result.image_path)
@@ -50,12 +52,23 @@ class SessionResultImageTests(unittest.TestCase):
 
                 server.start()
                 base = f'http://127.0.0.1:{server.httpd.server_port}'
-                with urlopen(base + '/api/folders/session-images', timeout=5) as response:
+                with urlopen(base + '/api/folders', timeout=5) as response:
+                    folders = {folder['id']: folder for folder in json.load(response)['special']}
+                self.assertNotIn('session-images', folders)
+                self.assertEqual(folders['saved-images']['count'], 3)
+                with urlopen(base + '/api/folders/saved-images', timeout=5) as response:
                     items = json.load(response)['items']
-                self.assertEqual([item['title'] for item in items], ['Unknown result', 'Recognized'])
+                self.assertEqual([item['title'] for item in items], ['Unknown result', 'Recognized', 'Saved'])
                 with urlopen(base + items[0]['image_url'], timeout=5) as response:
                     self.assertEqual(response.headers['Cache-Control'], 'no-store')
                     self.assertEqual(response.headers['Content-Type'], 'image/jpeg')
+                preferred = Path(tmp) / 'preferred.jpg'
+                Image.new('RGB', (32, 16), 'blue').save(preferred)
+                result.image_path = str(preferred)
+                with urlopen(base + items[1]['image_url'], timeout=5) as response:
+                    self.assertEqual(response.read(), preferred.read_bytes())
+                preferred.unlink()
+                self.assertEqual(db.get_mobile_result_image_path(first_id), paths[0])
                 with urlopen(base + f'/api/combined-result-image?ids={first_id},0-100', timeout=5) as response:
                     with Image.open(io.BytesIO(response.read())) as combined:
                         self.assertEqual(combined.size, (128, 32))
@@ -76,3 +89,22 @@ class SessionResultImageTests(unittest.TestCase):
                 db.shutdown()
             self.assertFalse(last_path.exists())
             self.assertTrue(saved.exists())
+
+
+    def test_rival_panel_respects_the_result_crop(self):
+        source = Image.new('RGB', (1080, 1920), 'black')
+        rows = [
+            dict(rank=i, player='Long rival name ' * 12, score=9781598, exscore=8319, lamp=2)
+            for i in range(1, 12)
+        ]
+        original_crop = source.crop(RESULT_INFO_CROP_RECT)
+        compact = prepare_result_image(source, crop=True, rival_rows=rows)
+        full = prepare_result_image(source, crop=False, rival_rows=rows)
+        self.assertEqual(compact.size, (1080, 864))
+        compact_bounds = ImageChops.difference(compact, original_crop).getbbox()
+        full_bounds = ImageChops.difference(full, source).getbbox()
+        self.assertEqual(compact_bounds[:2], (598, 742))
+        self.assertLessEqual(compact_bounds[3], 864)
+        self.assertGreater(full_bounds[3], RESULT_INFO_CROP_RECT[3])
+        self.assertEqual(source.getbbox(), None)
+        self.assertEqual(prepare_result_image(source, crop=True).tobytes(), original_crop.tobytes())

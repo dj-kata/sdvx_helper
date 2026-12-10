@@ -57,6 +57,7 @@ class Config:
         self.autosave_image:  bool = True
         """リザルト画面を自動保存するか"""
         self.autosave_result_info_area_only: bool = False
+        self.save_result_rivals: bool = False
         """True の場合、リザルト画像は情報部のみ切り出して保存する"""
         self.autosave_updated_score_only: bool = False
         """True の場合、自己ベスト更新があったリザルト画像のみ保存する"""

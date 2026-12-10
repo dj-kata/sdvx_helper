@@ -458,6 +458,8 @@ class ConfigDialog(QDialog):
             self.ui.image_save.autosave_result_info_area_only
         )
         path_layout.addRow(self.autosave_result_info_area_only_check)
+        self.save_result_rivals_check = QCheckBox(self.ui.image_save.save_result_rivals)
+        path_layout.addRow(self.save_result_rivals_check)
 
         self.autosave_updated_score_only_check = QCheckBox(
             self.ui.image_save.autosave_updated_score_only
@@ -1344,6 +1346,7 @@ class ConfigDialog(QDialog):
         self.autosave_result_info_area_only_check.setChecked(
             getattr(self.config, 'autosave_result_info_area_only', False)
         )
+        self.save_result_rivals_check.setChecked(self.config.save_result_rivals)
         self.autosave_updated_score_only_check.setChecked(
             getattr(self.config, 'autosave_updated_score_only', False)
         )
@@ -1429,6 +1432,7 @@ class ConfigDialog(QDialog):
         self.config.autosave_result_info_area_only = (
             self.autosave_result_info_area_only_check.isChecked()
         )
+        self.config.save_result_rivals = self.save_result_rivals_check.isChecked()
         self.config.autosave_updated_score_only = (
             self.autosave_updated_score_only_check.isChecked()
         )

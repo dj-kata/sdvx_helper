@@ -127,9 +127,6 @@ class MobileScoreHTTPServer:
                 if path == "/api/folders/current":
                     self._send_json(result_database.get_mobile_current_folder_data())
                     return
-                if path == "/api/folders/session-images":
-                    self._send_json(result_database.get_mobile_session_images_data())
-                    return
                 if path == "/api/folders/saved-images":
                     self._send_json(result_database.get_mobile_saved_images_data())
                     return

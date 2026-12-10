@@ -54,7 +54,7 @@ from src.summary_generator import (
     generate_summary,
     generate_summary_from_items,
 )
-from src.result_image import crop_result_info_area, expand_result_info_area
+from src.result_image import expand_result_info_area, prepare_result_image
 
 logger = get_logger('sdvx_helper')
 
@@ -1040,7 +1040,9 @@ class MainWindow(MainWindowUI):
                     detect_mode=self.current_mode,
                 )
                 self._session_result_image_id = self.result_database.cache_session_result_image(
-                    snapshot, screen,
+                    snapshot, prepare_result_image(
+                        screen, crop=self.config.autosave_result_info_area_only,
+                    ),
                 )
         if not data:
             self.result_data_pre = None
@@ -1085,6 +1087,10 @@ class MainWindow(MainWindowUI):
                 self._result_image_path = self.save_image(
                     score=score, exscore=exscore, lamp=lamp, screen=screen,
                 ) or None
+                if self._result_image_path is not None:
+                    self.result_database.link_session_result_file(
+                        self._session_result_image_id, self._result_image_path,
+                    )
             self._send_unknown_discord_result_once(
                 score=score, exscore=exscore, lamp=lamp, screen=screen,
             )
@@ -1110,7 +1116,13 @@ class MainWindow(MainWindowUI):
         )
 
         if self._session_result_image_id is not None:
-            self.result_database.update_session_result_image(self._session_result_image_id, result)
+            screen = self.screen_reader.current_image
+            rows = self._result_rival_rows(result)
+            prepared = (
+                prepare_result_image(screen, crop=self.config.autosave_result_info_area_only, rival_rows=rows)
+                if rows and screen is not None else None
+            )
+            self.result_database.update_session_result_image(self._session_result_image_id, result, prepared)
 
         result_jacket_saved = self.result_database.save_jacket_image(
             result.chart_id,
@@ -1181,7 +1193,7 @@ class MainWindow(MainWindowUI):
                 if self._result_image_path is None:
                     if not recognized_title or self._should_save_result_image(is_result_updated):
                         self._result_image_path = self.save_image(
-                            score=score, exscore=exscore, lamp=lamp, screen=screen,
+                            score=score, exscore=exscore, lamp=lamp, screen=screen, result=result,
                         ) or None
                     else:
                         logger.info(f"画像保存スキップ(更新なし): {result}")
@@ -1370,7 +1382,15 @@ class MainWindow(MainWindowUI):
             None,
         )
 
-    def save_image(self, score=None, exscore=None, lamp=None, screen=None):
+    def _result_rival_rows(self, result: OneResult) -> list[dict]:
+        if not self.config.save_result_rivals or not result.title or result.difficulty is None:
+            return []
+        rows = self.result_database.get_cursong_rival_items(
+            result.title, str(result.difficulty), result.score, result.exscore, result.lamp,
+        )
+        return rows if any(not row["is_me"] for row in rows) else []
+
+    def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None):
         """現在の画面キャプチャを保存する"""
         try:
             image_format = getattr(self.config, 'image_save_format', 'png')
@@ -1405,12 +1425,21 @@ class MainWindow(MainWindowUI):
             # 回転補正済み画像を優先、なければ生キャプチャ
             screen = screen or self._current_result_screen()
             if screen is not None:
-                crop_info_area = (
-                    getattr(self.config, 'autosave_result_info_area_only', False)
-                    and self.screen_reader.is_onresult()
-                )
-                if crop_info_area:
-                    screen = crop_result_info_area(screen)
+                if result is not None or self.screen_reader.is_onresult():
+                    if result is None and self.config.save_result_rivals:
+                        data = self.screen_reader.read_from_result() or {}
+                        title = data.get('title') or self.current_title
+                        diff = data.get('difficulty') or self.current_diff
+                        if title and diff is not None:
+                            result = OneResult(
+                                title, diff, data.get('lamp'), score=data.get('score'),
+                                exscore=data.get('exscore'),
+                            )
+                    screen = prepare_result_image(
+                        screen,
+                        crop=self.config.autosave_result_info_area_only,
+                        rival_rows=self._result_rival_rows(result) if result is not None else [],
+                    )
                 if image_format == 'jpg':
                     if screen.mode not in ('RGB', 'L'):
                         screen = screen.convert('RGB')

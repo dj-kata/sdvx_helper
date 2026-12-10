@@ -1055,11 +1055,26 @@ class ResultDatabase:
             result.session_image_id = image_id
             return image_id
 
-    def update_session_result_image(self, image_id: str | None, result: OneResult):
+    def update_session_result_image(self, image_id: str, result: OneResult, screen: Image.Image | None = None):
         with self._mobile_api_lock:
-            if image_id in self._session_images:
-                self._session_images[image_id] = result
-                result.session_image_id = image_id
+            if image_id not in self._session_images:
+                return
+            self._session_images[image_id] = result
+            result.session_image_id = image_id
+            path = self._session_result_image_path(image_id)
+            if path is not None and screen is not None:
+                pending = path.with_suffix(".tmp")
+                try:
+                    screen.convert("RGB").save(pending, format="JPEG", quality=90)
+                    pending.replace(path)
+                except OSError:
+                    logger.exception("リザルト一時画像の更新に失敗しました")
+
+    def link_session_result_file(self, image_id: str | None, path: Path):
+        with self._mobile_api_lock:
+            result = self._session_images.get(image_id)
+            if result is not None:
+                result.image_path = str(path)
 
     def clear_session_result_images(self):
         with self._mobile_api_lock:
@@ -1075,48 +1090,39 @@ class ResultDatabase:
                 return path
         return None
 
-    def get_mobile_session_images_data(self) -> dict:
-        items = []
-        for image_id, result in reversed(self._session_images.items()):
-            if self._session_result_image_path(image_id) is not None:
-                item = self._serialize_mobile_result(result)
-                item["image_id"] = image_id
-                item["image_url"] = f"/api/result-images/{image_id}"
-                items.append(item)
-        return {
-            "folder": {"id": "session-images", "label": "SESSION IMAGES"},
-            "summary": self._mobile_summary_data(items),
-            "items": items,
-        }
+    @staticmethod
+    def _saved_result_image_path(result: OneResult) -> Path | None:
+        try:
+            if result.image_path and (path := Path(result.image_path)).is_file():
+                return path.resolve()
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _preferred_result_image_path(self, result: OneResult) -> Path | None:
+        return self._saved_result_image_path(result) or self._session_result_image_path(
+            getattr(result, "session_image_id", None),
+        )
 
     def _mobile_result_image_url(self, result: OneResult) -> str:
-        image_path = getattr(result, "image_path", None)
-        if image_path and Path(image_path).is_file():
-            return f"/api/result-images/{int(result.timestamp)}"
         image_id = getattr(result, "session_image_id", None)
-        if image_id and self._session_result_image_path(image_id) is not None:
+        if image_id in self._session_images and self._preferred_result_image_path(result):
             return f"/api/result-images/{image_id}"
+        if self._saved_result_image_path(result):
+            return f"/api/result-images/{int(result.timestamp)}"
         return ""
 
     def get_mobile_result_image_path(self, image_id: str | int) -> Path | None:
         if isinstance(image_id, str) and image_id.startswith("session-"):
-            return self._session_result_image_path(image_id)
+            result = self._session_images.get(image_id)
+            return self._preferred_result_image_path(result) if result is not None else None
         try:
             timestamp = int(image_id)
         except (TypeError, ValueError):
             return None
         for result in self.results:
-            if result.timestamp != timestamp:
-                continue
-            image_path = getattr(result, "image_path", None)
-            if not image_path:
-                continue
-            try:
-                path = Path(image_path).resolve()
-                if path.exists() and path.is_file():
-                    return path
-            except Exception:
-                continue
+            if result.timestamp == timestamp and (path := self._saved_result_image_path(result)):
+                return path
         return None
 
     def _serialize_mobile_best(
@@ -1171,20 +1177,22 @@ class ResultDatabase:
             "image_url": self._mobile_result_image_url(result),
         }
 
-    def _mobile_saved_image_results(self) -> list[tuple[int, OneResult]]:
+    def _mobile_saved_image_results(self) -> list[tuple[str, OneResult]]:
         items = []
+        linked_images = set()
         for index, result in enumerate(self.results):
-            if not detect_mode.is_result(result.detect_mode):
+            if not detect_mode.is_result(result.detect_mode) or not self._preferred_result_image_path(result):
                 continue
-            image_path = getattr(result, "image_path", None)
-            if not image_path:
-                continue
-            try:
-                path = Path(image_path)
-                if path.exists() and path.is_file():
-                    items.append((index, result))
-            except Exception:
-                continue
+            image_id = getattr(result, "session_image_id", None)
+            if image_id in self._session_images:
+                linked_images.add(image_id)
+            else:
+                image_id = self._mobile_result_image_id(index, result)
+            items.append((image_id, result))
+        items.extend(
+            (image_id, result) for image_id, result in self._session_images.items()
+            if image_id not in linked_images and self._preferred_result_image_path(result)
+        )
         return items
 
     def _mobile_result_by_image_id(self, image_id: str) -> OneResult | None:
@@ -1199,22 +1207,14 @@ class ResultDatabase:
         result = self.results[index]
         if result.timestamp != timestamp or not detect_mode.is_result(result.detect_mode):
             return None
-        image_path = getattr(result, "image_path", None)
-        if not image_path:
-            return None
-        try:
-            path = Path(image_path)
-            if path.exists() and path.is_file():
-                return result
-        except Exception:
-            return None
-        return None
+        return result
 
     def get_mobile_saved_images_data(self) -> dict:
         items = []
-        for index, result in reversed(self._mobile_saved_image_results()):
+        entries = self._mobile_saved_image_results()
+        for image_id, result in sorted(reversed(entries), key=lambda entry: entry[1].timestamp, reverse=True):
             item = self._serialize_mobile_result(result)
-            item["image_id"] = self._mobile_result_image_id(index, result)
+            item["image_id"] = image_id
             items.append(item)
         return {
             "folder": {"id": "saved-images", "label": "SAVED IMAGES"},
@@ -1226,10 +1226,10 @@ class ResultDatabase:
         images = []
         for image_id in dict.fromkeys(image_ids):
             if image_id.startswith("session-"):
-                path = self._session_result_image_path(image_id)
+                path = self.get_mobile_result_image_path(image_id)
             else:
                 result = self._mobile_result_by_image_id(image_id)
-                path = Path(result.image_path) if result is not None else None
+                path = self._preferred_result_image_path(result) if result is not None else None
             if path is not None:
                 try:
                     with Image.open(path) as image:
@@ -1362,13 +1362,6 @@ class ResultDatabase:
         vf_items = self.get_mobile_vf_folder_data()["items"]
         current = self.get_mobile_current_folder_data()
         saved_image_count = len(self._mobile_saved_image_results())
-        session_folders = []
-        if getattr(self.config, "result_image_cache_enabled", False):
-            session_folders.append({
-                "id": "session-images",
-                "label": "SESSION IMAGES",
-                "count": len(self._session_images),
-            })
         return {
             "total_best_charts": len(bests),
             "total_results": sum(
@@ -1393,7 +1386,6 @@ class ResultDatabase:
                     "label": "SAVED IMAGES",
                     "count": saved_image_count,
                 },
-                *session_folders,
                 {
                     "id": "current",
                     "label": "CURRENT SONG",
