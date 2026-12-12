@@ -4,6 +4,12 @@ OBS連携による自動リザルト保存アプリケーション
 """
 
 import sys
+import time
+import threading
+from copy import copy
+from concurrent.futures import ThreadPoolExecutor
+from src.maintenance import backup_database
+from src import utility_dialogs
 import base64
 import datetime
 import io
@@ -66,28 +72,12 @@ except Exception:
     SWVER = "0.0.0"
 
 
-def check_auto_update():
-    """起動前にGitHub releaseを確認し、更新があればupdaterを実行する。"""
-    try:
-        from src.update import GitHubUpdater
-
-        updater = GitHubUpdater(
-            github_author='dj-kata',
-            github_repo='sdvx_helper',
-            zipfile_basename='sdvx_helper',
-            current_version=SWVER,
-            main_exe_name='sdvx_helper.exe',
-            include_prerelease_updates=Config().include_prerelease_updates,
-        )
-        return updater.check_and_update()
-    except Exception:
-        logger.error(f"自動アップデート確認エラー:\n{traceback.format_exc()}")
-        return False
-
-
 class MainWindow(MainWindowUI):
     """メインウィンドウクラス - 制御ロジックを担当"""
 
+    save_requested = Signal()
+    frame_ready = Signal(object)
+    update_ready = Signal(object, object, bool)
     musiclist_update_finished = Signal(bool)
     select_score_register_requested = Signal()
 
@@ -95,8 +85,25 @@ class MainWindow(MainWindowUI):
         self.config = Config()
         super().__init__(self.config)
 
+        self.closing = False
+        self._checking = False
+        self._busy = False
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Capture")
+        self.save_requested.connect(self.save_image, Qt.QueuedConnection)
+        self.frame_ready.connect(self._consume_frame, Qt.QueuedConnection)
+        self.update_ready.connect(self._offer_update, Qt.QueuedConnection)
+        self.frame_times = []
+        self.capture_ms = 0
+        self.frame_data = {}
+        try:
+            backup_database("sdvx_helper.db")
+        except Exception:
+            logger.exception("DBバックアップ失敗")
         self.song_database = SongDatabase()
         self.result_database = ResultDatabase(config=self.config)
+        self.pending = self.result_database.pending
+        self.scan_timer = QTimer(self)
+        self.scan_timer.timeout.connect(self._scan_one)
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
             orientation=self._parse_orientation(self.config.screen_orientation_override),
@@ -152,6 +159,7 @@ class MainWindow(MainWindowUI):
         self.score_viewer = None
 
         # 状態変数
+        self._detected_title = None
         self.detect_enter_time: float = 0.0   # detect状態に入った時刻
         self.detect_read_done: bool = False    # detect読み取り済みフラグ
         self.current_title: str | None = None  # detect/selectで確定した曲タイトル
@@ -178,6 +186,9 @@ class MainWindow(MainWindowUI):
         self.game_overlay = GameOverlay(self)
         self.html_catalog = None
         self.init_ui()
+        self.tray = utility_dialogs.create_tray(self)
+        self.rescan()
+        QTimer.singleShot(0, lambda: self.check_update(False))
         self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
 
@@ -317,21 +328,22 @@ class MainWindow(MainWindowUI):
 
             from PIL import Image
 
+            reader = copy(self.screen_reader)
             for path in candidates:
                 try:
                     with Image.open(path) as img:
-                        self.screen_reader.update_screen(expand_result_info_area(img))
-                        if not self.screen_reader.detect_screen().is_result_screen():
+                        reader.update_screen(expand_result_info_area(img))
+                        if not reader.detect_screen().is_result_screen():
                             skipped_non_result += 1
                             continue
 
                         mtime = int(path.stat().st_mtime)
-                        data = self.screen_reader.read_from_result()
+                        data = reader.read_from_result()
                         if not self._should_include_saved_summary_image(data, mtime):
                             skipped_no_update += 1
                             continue
 
-                        screen = self.screen_reader.corrected_screen
+                        screen = reader.corrected_screen
                         if screen is None:
                             continue
                         item = capture_summary_item_from_screen(screen, mtime)
@@ -492,7 +504,7 @@ class MainWindow(MainWindowUI):
             logger.warning("keyboardライブラリが利用できません。グローバルホットキーは無効です。")
             return
         try:
-            keyboard.add_hotkey('f6', self.save_image, suppress=False)
+            keyboard.add_hotkey('f6', self.save_requested.emit, suppress=False)
             keyboard.add_hotkey(
                 'f7',
                 lambda: self.select_score_register_requested.emit(),
@@ -615,7 +627,6 @@ class MainWindow(MainWindowUI):
 
     def _portal_fetch_musiclist(self):
         """バックグラウンドで楽曲マスタを取得する"""
-        import threading
         def _fetch():
             ok = self.portal_manager.get_musiclist()
             if ok:
@@ -629,7 +640,6 @@ class MainWindow(MainWindowUI):
 
     def _update_musiclist_async(self):
         """楽曲DB更新フック。v2では旧musiclist.pkl更新を行わない。"""
-        import threading
 
         def _fetch():
             ok = update_musiclist_from_remote()
@@ -640,9 +650,10 @@ class MainWindow(MainWindowUI):
     @Slot(bool)
     def _on_musiclist_update_finished(self, ok: bool):
         """楽曲DB更新後、参照中のDBを再読み込みする。"""
-        if not ok:
+        if not ok or self.closing:
             return
         self.song_database.load()
+        self.rescan()
         self.result_database.song_database.load()
         self.result_database.broadcast_vf_data()
         self.result_database.broadcast_stats_data()
@@ -653,8 +664,9 @@ class MainWindow(MainWindowUI):
         dialog = ConfigDialog(self.config, self.result_database,
                               rival_manager=self.rival_manager,
                               portal_manager=self.portal_manager,
-                              screen_reader=self.screen_reader, parent=self)
+                              screen_reader=copy(self.screen_reader), parent=self)
         dialog.result_images_import_requested.connect(self._on_result_images_imported)
+        dialog.result_images_import_requested.connect(self.rescan)
         dialog.import_finished.connect(self._on_any_data_imported)
         if dialog.exec():
             self._apply_config_changes()
@@ -785,38 +797,155 @@ class MainWindow(MainWindowUI):
 
     # ── メインループ ──────────────────────────────────────────────────────────
 
-    def main_loop(self):
-        """メインループ - 100ms毎に呼ばれる"""
+    def check_update(self, manual=True):
+        if self._checking or self.closing:
+            return
+        self._checking = True
+        include_pre = self.config.include_prerelease_updates
+
+        def check():
+            try:
+                from src.update import GitHubUpdater
+                updater = GitHubUpdater("dj-kata", "sdvx_helper", "sdvx_helper", SWVER,
+                                        "sdvx_helper.exe",
+                                        include_prerelease_updates=include_pre)
+                checked = updater.check_for_updates()
+            except Exception:
+                logger.exception("更新確認失敗")
+                updater, checked = None, None
+            if not self.closing:
+                self.update_ready.emit(updater, checked, manual)
+        threading.Thread(target=check, daemon=True).start()
+
+    def _offer_update(self, updater, checked, manual):
+        if self.closing:
+            return
         try:
-            if not self.obs_manager.is_capture_ready():
+            if updater is None:
+                if manual:
+                    QMessageBox.warning(self, "Update", "更新確認に失敗しました")
+            elif checked[0]:
+                if updater.last_release_is_prerelease and not self.config.include_prerelease_updates:
+                    return
+                if utility_dialogs.confirm_update(self, updater, checked[1]) and not self.closing:
+                    if updater.check_and_update(checked=checked, confirmed=True):
+                        self.close()
+            elif manual:
+                if checked[1]:
+                    QMessageBox.information(self, "Update", f"利用できる更新はありません。現在のバージョン: {SWVER}")
+                else:
+                    QMessageBox.warning(self, "Update", "更新確認に失敗しました")
+        except Exception:
+            logger.exception("アップデート失敗")
+        finally:
+            self._checking = False
+
+    def rescan(self):
+        self.scan_queue = self.pending.timestamps()
+        self.scan_count = 0
+        self.pending_action.setText(f"未認識リザルト ({len(self.scan_queue)})")
+        if self.scan_queue:
+            self.scan_timer.start(40)
+        else:
+            self.scan_timer.stop()
+
+    def _scan_one(self):
+        if self.scan_queue:
+            try:
+                if self.pending.resolve(self.scan_queue.pop(), self.song_database):
+                    self.scan_count += 1
+            except Exception:
+                logger.exception("未認識リザルトの再照合失敗")
+        if not self.scan_queue:
+            self.scan_timer.stop()
+            if self.scan_count:
+                self.refresh_pending()
+            self.statusBar().showMessage(f"再スキャン完了　{self.scan_count} 件を解決", 5000)
+
+    def refresh_pending(self):
+        self.pending_action.setText(f"未認識リザルト ({len(self.pending.timestamps())})")
+        self._refresh_autoload_offset_dependent_state()
+        self._on_any_data_imported()
+        self.result_database.broadcast_vf_data()
+        self.result_database.broadcast_stats_data()
+        self._last_select_cursong_key = None
+
+    def main_loop(self):
+        # 未処理のフレームを積まず、常に最新の1枚だけを処理する。
+        if self._busy or self.closing:
+            return
+        if not self.obs_manager.is_capture_ready():
+            self.obs_manager.screen = None
+            self.frame_times.clear()
+            return
+        self._busy = True
+        source = self.screen_reader
+        future = self._worker.submit(self._capture, source, copy(source), self._result_registered)
+        future.add_done_callback(self.frame_ready.emit)
+
+    def _capture(self, source, reader, registered):
+        start = time.monotonic()
+        frame = self.obs_manager.capture_frame()
+        elapsed = (time.monotonic() - start) * 1000
+        if frame is None:
+            return source, None
+        return self._analyze(source, reader, registered, frame, elapsed)
+
+    @staticmethod
+    def _analyze(source, reader, registered, frame, elapsed):
+        reader.update_screen(frame, live=True)
+        mode = reader.detect_screen() if reader.get_orientation() is not None else detect_mode.init
+        data = None
+        if mode == detect_mode.select:
+            data = reader.read_from_select()
+        elif mode.is_result_screen() and not registered:
+            data = reader.read_from_result()
+        return source, (frame, reader, mode, data, elapsed)
+
+    @Slot(object)
+    def _consume_frame(self, future):
+        try:
+            source, captured = future.result()
+            if self.closing or source is not self.screen_reader:
                 return
-
-            self.obs_manager.screenshot()
-            if self.obs_manager.screen is None:
+            if (captured is None and self.obs_manager.is_direct_capture()
+                    and self.obs_manager.direct_capture.needs_qt_grab):
+                start = time.monotonic()
+                frame = self.obs_manager.direct_capture.read_frame()
+                if frame is not None:
+                    _, captured = self._analyze(source, copy(source), self._result_registered,
+                                                frame, (time.monotonic() - start) * 1000)
+            if captured is None:
+                self.obs_manager.screen = None
+                self.frame_times.clear()
+                self.frame_data = {}
                 return
-
-            self.screen_reader.update_screen(self.obs_manager.screen)
-
-            new_mode = self.screen_reader.detect_screen()
-
+            frame, self.screen_reader, new_mode, data, self.capture_ms = captured
+            self.obs_manager.screen = frame
+            if data or not (new_mode.is_result_screen() and self.current_mode.is_result_screen()):
+                self.frame_data = data or {}
+            self.frame_times = self.frame_times[-29:] + [time.monotonic()]
             if new_mode != self.current_mode:
                 self._on_mode_changed(self.current_mode, new_mode)
                 self.current_mode = new_mode
 
             # 各モード処理
             if self.current_mode == detect_mode.select:
-                self._process_select()
+                self._process_select(data)
             elif self.current_mode == detect_mode.detect:
                 self._process_detect()
             elif self.current_mode.is_result_screen():
-                self._process_result()
+                self._process_result(data)
 
         except Exception:
+            self.obs_manager.screen = None
             logger.error(f"メインループエラー:\n{traceback.format_exc()}")
+
+        finally:
+            self._busy = False
 
     def _on_mode_changed(self, old: detect_mode, new: detect_mode):
         """モード変更時の処理"""
-        import time
         logger.info(f"モード変更: {old.name} → {new.name}")
         if old == detect_mode.detect and new != detect_mode.detect and not self.detect_read_done:
             elapsed = time.time() - self.detect_enter_time if self.detect_enter_time else 0.0
@@ -850,6 +979,8 @@ class MainWindow(MainWindowUI):
                 self._execute_obs_triggers(t)
 
         # detect状態に入った時刻を記録
+        if new in (detect_mode.detect, detect_mode.select):
+            self._detected_title = None
         if new == detect_mode.detect:
             self.detect_enter_time = time.time()
             self.detect_read_done = False
@@ -876,11 +1007,10 @@ class MainWindow(MainWindowUI):
 
     # ── 各モードの処理 ────────────────────────────────────────────────────────
 
-    def _process_select(self):
+    def _process_select(self, data):
         """選曲画面の処理: OBSテキスト更新 & スコアビューワ編集パネル更新。
         DB への登録はスコアビューワの「自動登録」モード有効時のみ行う。
         """
-        data = self.screen_reader.read_from_select()
         if not data:
             return
 
@@ -922,7 +1052,6 @@ class MainWindow(MainWindowUI):
 
     def _process_detect(self):
         """楽曲情報画面の処理: detect判定後、短く待って曲情報を読み取る"""
-        import time
         if self.detect_read_done:
             return
         elapsed = time.time() - self.detect_enter_time
@@ -954,6 +1083,7 @@ class MainWindow(MainWindowUI):
 
         self.current_title = title
         self.current_diff  = diff
+        self._detected_title = title
         self.detect_read_done = True
 
         # OBSテキストに曲情報を書く
@@ -1023,13 +1153,12 @@ class MainWindow(MainWindowUI):
         }
         self.result_database.broadcast_nowplaying_data(payload)
 
-    def _process_result(self):
+    def _process_result(self, data):
         """リザルト画面の処理: スコアを DB に登録して画像保存"""
         if self._result_registered:
             return
         if self.result_timestamp is None:
             self.result_timestamp = int(datetime.datetime.now().timestamp())
-        data = self.screen_reader.read_from_result()
         if self.config.result_image_cache_enabled and self._session_result_image_id is None:
             screen = self.screen_reader.current_image
             if screen is not None:
@@ -1087,9 +1216,12 @@ class MainWindow(MainWindowUI):
                 version=f"v.{SWVER}",
             )
 
-        title = recognized_title or self.current_title
+        # 選曲画面で最後に読めた曲は、実際にプレーした曲とは限らない。
+        title = recognized_title or self._detected_title
         diff = data.get('difficulty') or self.current_diff
         if not title or diff is None:
+            self.current_title = None
+            self.current_diff = diff
             screen = self._current_result_screen()
             self._capture_result_summary_from_current_screen(self.result_timestamp, screen=screen)
             if self.config.autosave_image and screen is not None and self._result_image_path is None:
@@ -1100,6 +1232,9 @@ class MainWindow(MainWindowUI):
                     self.result_database.link_session_result_file(
                         self._session_result_image_id, self._result_image_path,
                     )
+            self.pending.save(self.result_timestamp, data, self._result_image_path, self._session_result_image_id)
+            self._result_registered = True
+            self.pending_action.setText(f"未認識リザルト ({len(self.pending.timestamps())})")
             self._send_unknown_discord_result_once(
                 score=score, exscore=exscore, lamp=lamp, screen=screen,
             )
@@ -1107,6 +1242,7 @@ class MainWindow(MainWindowUI):
 
         self.current_title = title
         self.current_diff  = diff
+        self._detected_title = None
 
         info  = self.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
@@ -1157,6 +1293,8 @@ class MainWindow(MainWindowUI):
             self.result_database.save()
             self.play_count += 1
             if is_result_updated:
+                if self.config.best_sound:
+                    QApplication.beep()
                 self._portal_pending_results.append(result)
             self.last_saved_song = get_title_with_chart(title, diff)
             if self.score_viewer is not None and self.score_viewer.isVisible():
@@ -1223,7 +1361,6 @@ class MainWindow(MainWindowUI):
         if not rules:
             return
 
-        import threading
 
         artist = getattr(info, 'artist', '') if info else ''
 
@@ -1250,7 +1387,6 @@ class MainWindow(MainWindowUI):
         if not rules:
             return
 
-        import threading
 
         def _post():
             for rule in rules:
@@ -1274,8 +1410,6 @@ class MainWindow(MainWindowUI):
 
     def _current_result_screen(self):
         """回転補正済みの現在画面を返す。"""
-        if self.obs_manager.screen is not None:
-            self.screen_reader.update_screen(self.obs_manager.screen)
         return self.screen_reader.corrected_screen or self.obs_manager.screen
 
     @staticmethod
@@ -1402,6 +1536,9 @@ class MainWindow(MainWindowUI):
     def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None):
         """現在の画面キャプチャを保存する"""
         try:
+            if screen is None and (not self.frame_times or time.monotonic() - self.frame_times[-1] > 2):
+                self.statusBar().showMessage("画面取得待ち", 3000)
+                return False
             image_format = getattr(self.config, 'image_save_format', 'png')
             if image_format not in ('png', 'jpg'):
                 image_format = 'png'
@@ -1427,9 +1564,6 @@ class MainWindow(MainWindowUI):
             filename = escape_for_filename(filename)
             os.makedirs(self.config.image_save_path, exist_ok=True)
             full_path = Path(self.config.image_save_path) / filename
-
-            if screen is None and self.obs_manager.is_capture_ready():
-                self.obs_manager.screenshot()
 
             # 回転補正済み画像を優先、なければ生キャプチャ
             screen = screen or self._current_result_screen()
@@ -1509,6 +1643,15 @@ class MainWindow(MainWindowUI):
 
     def closeEvent(self, event):
         """アプリ終了時の処理"""
+        if self.closing:
+            event.accept()
+            return
+        self.closing = True
+        self.main_timer.stop()
+        self.display_timer.stop()
+        self.scan_timer.stop()
+        self._worker.shutdown(wait=True, cancel_futures=True)
+        self.tray.hide()
         logger.info("アプリ終了処理開始")
         try:
             self.config.load_config()
@@ -1534,7 +1677,6 @@ class MainWindow(MainWindowUI):
 
         # Portal: 今回の起動中に自己ベスト更新したリザルトだけ送信（最大15秒待機）
         if self.config.portal_token and self._portal_pending_results:
-            import threading
             total_vf = self.result_database.get_total_vf()
             def _upload():
                 try:
@@ -1552,9 +1694,6 @@ class MainWindow(MainWindowUI):
 
         if self.score_viewer is not None:
             self.score_viewer.close()
-
-        self.main_timer.stop()
-        self.display_timer.stop()
 
         logger.info("アプリケーション終了")
         event.accept()
@@ -1575,5 +1714,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if not check_auto_update():
-        main()
+    main()

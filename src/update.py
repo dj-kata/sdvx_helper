@@ -332,9 +332,9 @@ exit /b 1
         self.cancelled.set()
         self.status_var.set("更新のキャンセルを待っています...")
 
-    def check_and_update(self, show_no_update_message=False):
+    def check_and_update(self, show_no_update_message=False, *, checked=None, confirmed=False):
         """更新を確認し、終了後のインストールを予約した場合はTrueを返す。"""
-        available, latest, download_url = self.check_for_updates()
+        available, latest, download_url = checked if checked is not None else self.check_for_updates()
         if not available:
             if show_no_update_message:
                 if latest:
@@ -348,7 +348,11 @@ exit /b 1
 
         self.create_gui()
         try:
-            if not self.confirm_update(latest):
+            if confirmed:
+                self.progress_frame.pack(fill=tk.BOTH, expand=True)
+                self.root.protocol("WM_DELETE_WINDOW", self.request_cancel)
+                self.root.deiconify()
+            elif not self.confirm_update(latest):
                 return False
             if sys.platform != 'win32':
                 messagebox.showerror("アップデート確認", "自動更新はWindowsでのみ利用できます。", parent=self.root)

@@ -469,21 +469,19 @@ class OBSWebSocketManager(QObject):
         self.client.set_input_settings(source, {'text': text}, True)
         return True
     
-    def screenshot(self):
-        """設定された方式のキャプチャをself.screenに格納 (PIL Image)"""
+    def capture_frame(self):
+        """設定された方式のキャプチャを返す (PIL Image)"""
         if self.is_spout_capture():
             from PIL import Image
 
             frame = self.spout_capture.get_latest_frame()
-            self.screen = Image.fromarray(frame) if frame is not None else None
-            return
+            return Image.fromarray(frame) if frame is not None else None
         if self.is_direct_capture():
             if self.direct_capture is None:
                 self.direct_capture = DirectWindowCapture(self.config)
-            self.screen = self.direct_capture.read_frame()
-            return
+            return self.direct_capture.read_frame()
 
-        """OBSソースのキャプチャをself.screenに格納 (PIL Image)"""
+        """OBSソースのキャプチャを返す (PIL Image)"""
         from PIL import Image
         import os
         os.makedirs('out', exist_ok=True)
@@ -493,14 +491,16 @@ class OBSWebSocketManager(QObject):
         self.pich = getattr(self.config, 'screenshot_height', 0) or None
         try:
             if self.save_screenshot_dst(self.config.monitor_source_name, dst):
-                self.screen = Image.open(dst).convert('RGB')
+                with Image.open(dst) as image:
+                    frame = image.convert("RGB")
                 self._screenshot_failures = 0  # 成功: カウンタリセット
+                return frame
             else:
                 self._on_screenshot_failed()
-                self.screen = None
+                return None
         except Exception:
             self._on_screenshot_failed()
-            self.screen = None
+            return None
 
     def _on_screenshot_failed(self):
         """screenshot() 失敗を記録する。

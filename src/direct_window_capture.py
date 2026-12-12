@@ -34,6 +34,7 @@ class DirectWindowCapture:
 
     def __init__(self, config: Config):
         self.config = config
+        self.needs_qt_grab = False
         self.hwnd: int | None = None
         self.last_error = ""
         self._next_error_log_at = 0.0
@@ -44,6 +45,7 @@ class DirectWindowCapture:
         self.last_error = ""
 
     def read_frame(self) -> Image.Image | None:
+        self.needs_qt_grab = False
         if not sys.platform.startswith("win"):
             self.last_error = "直接取得はWindows専用です"
             return None
@@ -60,6 +62,8 @@ class DirectWindowCapture:
                 return None
 
             image = self._grab_client_area(hwnd, x, y, width, height)
+            if image is None and self.needs_qt_grab:
+                return None
             if image is None:
                 self.last_error = "対象ウィンドウの画像取得に失敗しました"
                 self.hwnd = None
@@ -217,6 +221,11 @@ class DirectWindowCapture:
             except Exception as e:
                 self._log_error("ImageGrabで直接キャプチャできませんでした: %s", e)
 
+        # QScreen/QPixmap はGUIスレッド専用。呼び出し元でフォールバックする。
+        from PySide6.QtCore import QThread
+        if QThread.currentThread() != QGuiApplication.instance().thread():
+            self.needs_qt_grab = True
+            return None
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return None

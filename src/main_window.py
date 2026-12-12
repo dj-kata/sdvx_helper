@@ -15,6 +15,7 @@ try:
 except ImportError:
     KEYBOARD_AVAILABLE = False
 
+from src import utility_dialogs
 from src.classes import detect_mode
 from src.logger import get_logger
 from src.network_info import get_mobile_score_url
@@ -99,6 +100,13 @@ class MainWindowUI(QMainWindow):
         self.mobile_score_url_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
         self.mobile_score_url_label.setOpenExternalLinks(True)
         status_layout.addWidget(self.mobile_score_url_label, 5, 1)
+        self.qr_button = QPushButton("QR")
+        self.qr_button.setFixedWidth(46)
+        self.qr_button.clicked.connect(lambda: utility_dialogs.qr(self))
+        status_layout.addWidget(self.qr_button, 5, 2)
+        self.pending_action = QPushButton("未認識リザルト (0)")
+        self.pending_action.clicked.connect(lambda: utility_dialogs.pending_dialog(self))
+        status_layout.addWidget(self.pending_action, 6, 0, 1, 3)
         self.update_mobile_score_url()
 
         status_group.setLayout(status_layout)
@@ -127,6 +135,9 @@ class MainWindowUI(QMainWindow):
         config_action = QAction(self.ui.menu.base_config, self)
         config_action.triggered.connect(self.open_config_dialog)
         file_menu.addAction(config_action)
+        file_menu.addAction("設定のエクスポート（認証情報を除く）", lambda: utility_dialogs.transfer(self, False))
+        file_menu.addAction("設定のインポート", lambda: utility_dialogs.transfer(self, True))
+        file_menu.addAction("タスクトレイに格納", lambda: utility_dialogs.minimize(self))
 
         obs_action = QAction(self.ui.menu.obs_config, self)
         obs_action.triggered.connect(self.open_obs_dialog)
@@ -153,11 +164,12 @@ class MainWindowUI(QMainWindow):
         file_menu.addSeparator()
 
         check_update_action = QAction(self.ui.menu.check_update, self)
-        check_update_action.triggered.connect(self.check_update)
+        check_update_action.triggered.connect(lambda: self.check_update(True))
         file_menu.addAction(check_update_action)
 
         # ツールメニュー
         tool_menu = menubar.addMenu(self.ui.menu.tool)
+        tool_menu.addAction("キャプチャ診断", lambda: utility_dialogs.diagnostics(self))
         score_viewer_action = QAction(self.ui.menu.score_viewer, self)
         score_viewer_action.triggered.connect(self.open_score_viewer)
         tool_menu.addAction(score_viewer_action)
@@ -201,7 +213,7 @@ class MainWindowUI(QMainWindow):
 
     def restore_window_geometry(self):
         """ウィンドウ位置とサイズを復元"""
-        minimum = self.minimumSizeHint().expandedTo(QSize(400, 320))
+        minimum = self.minimumSizeHint().expandedTo(QSize(420, 360))
         self.setMinimumSize(minimum)
         if self.config.main_window_geometry:
             import base64
@@ -239,6 +251,8 @@ class MainWindowUI(QMainWindow):
 
     def update_mobile_score_url(self):
         self._next_mobile_url_update = time.monotonic() + 5
+        self.mobile_url = None
+        self.qr_button.setEnabled(False)
         label = self.mobile_score_url_label
         if not self.config.mobile_score_server_enabled:
             label.setText(self.ui.main.mobile_score_url_disabled)
@@ -251,6 +265,8 @@ class MainWindowUI(QMainWindow):
         host, port = server.httpd.server_address
         url = get_mobile_score_url(port, self.config.mobile_score_server_interface, host)
         if url:
+            self.mobile_url = url
+            self.qr_button.setEnabled(True)
             label.setText(f'<a href="{url}">{url}</a>')
         else:
             label.setText(self.ui.main.mobile_score_url_unavailable)
@@ -354,38 +370,5 @@ class MainWindowUI(QMainWindow):
     def open_score_viewer(self):
         raise NotImplementedError
 
-    def check_update(self):
-        """GitHub releaseを手動確認する。"""
-        try:
-            from src.update import GitHubUpdater
-
-            try:
-                with open('version.txt', 'r') as f:
-                    current_version = f.readline().strip()
-            except Exception:
-                current_version = "0.0.0"
-
-            if current_version.startswith('v.'):
-                current_version = current_version[2:]
-            else:
-                current_version = current_version.lstrip('v')
-
-            updater = GitHubUpdater(
-                github_author='dj-kata',
-                github_repo='sdvx_helper',
-                zipfile_basename='sdvx_helper',
-                current_version=current_version,
-                main_exe_name='sdvx_helper.exe',
-                include_prerelease_updates=self.config.include_prerelease_updates,
-            )
-            if updater.check_and_update(show_no_update_message=True):
-                self.close()
-        except SystemExit:
-            raise
-        except Exception as e:
-            logger.error(f"手動アップデート確認エラー: {e}")
-            QMessageBox.critical(
-                self,
-                self.ui.message.error_title,
-                f"アップデート確認エラー: {e}",
-            )
+    def check_update(self, manual=True):
+        raise NotImplementedError

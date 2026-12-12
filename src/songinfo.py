@@ -157,6 +157,7 @@ class SongDatabase:
         """title → OneSongInfo のキャッシュ"""
         self._v1_to_v2_titles: Dict[str, str] = {}
         """v1表記 → v2(portal)表記 の変換キャッシュ"""
+        self._jacket_index = {}
         self.load()
 
     def load(self):
@@ -171,6 +172,7 @@ class SongDatabase:
 
     def _build_song_cache(self):
         """titles セクションから OneSongInfo のキャッシュを構築する"""
+        index = {diff: [] for diff in difficulty}
         self._songs = {}
         self._v1_to_v2_titles = {}
         for title, data in self._musiclist.get('titles', {}).items():
@@ -187,8 +189,19 @@ class SongDatabase:
                 info_hashes=info_hashes,
             )
             self._songs[title] = info
+            for diff, value in jacket_hashes.items():
+                if isinstance(value, str) and len(value.strip()) == 16:
+                    try:
+                        index[diff].append((int(value, 16), info.title))
+                    except ValueError:
+                        continue
             if info.title_v1 and info.title_v1 != info.title:
                 self._v1_to_v2_titles[info.title_v1] = info.title
+
+        self._jacket_index = index
+
+    def titles(self):
+        return sorted(self._songs, key=str.casefold)
 
     def _collect_hashes(self, section: str, title: str) -> Dict[difficulty, str]:
         """musiclistのhash辞書から指定曲の難易度別hashをコピーする。"""
@@ -223,21 +236,15 @@ class SongDatabase:
         Returns:
             str: 曲名。JACKET_MATCH_THRESHOLD以上離れていればNone。
         """
-        hash_jacket = imagehash.average_hash(jacket_img)
+        # average_hash は64ビット。DB読込時に整数化し、候補ごとの配列生成を避ける。
+        target = int(str(imagehash.average_hash(jacket_img)), 16)
         min_dist = JACKET_MATCH_THRESHOLD
         best_title = None
-
-        for info in self._songs.values():
-            hash_hex = info.get_jacket_hash(diff)
-            if not hash_hex:
-                continue
-            try:
-                dist = abs(imagehash.hex_to_hash(hash_hex) - hash_jacket)
-            except Exception:
-                continue
+        for value, title in self._jacket_index.get(diff, ()):
+            dist = (target ^ value).bit_count()
             if dist < min_dist:
                 min_dist = dist
-                best_title = info.title
+                best_title = title
 
         return best_title
 

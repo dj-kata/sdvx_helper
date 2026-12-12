@@ -243,8 +243,11 @@ class ImageImportWorker(QThread):
                             # ファイルの更新日時をタイムスタンプとして使用
                             ts = int(os.path.getmtime(f))
 
+                            if not title or diff is None:
+                                self.result_database.pending.save(ts, data, f)
+                                continue
                             result = OneResult(
-                                title=title or "UNKNOWN",
+                                title=title,
                                 difficulty=diff,
                                 lamp=lamp,
                                 score=score,
@@ -408,6 +411,8 @@ class ConfigDialog(QDialog):
         other_layout.addRow(self.keep_on_top_check)
         self.include_prerelease_updates_check = QCheckBox(self.ui.feature.include_prerelease_updates)
         other_layout.addRow(self.include_prerelease_updates_check)
+        self.best_sound = QCheckBox("自己ベスト更新時に通知音を鳴らす")
+        other_layout.addRow(self.best_sound)
 
         layout.addWidget(other_group)
 
@@ -616,6 +621,10 @@ class ConfigDialog(QDialog):
             self.overlay_enabled_check.toggled.connect(checkbox.setEnabled)
             layout.addWidget(checkbox)
 
+        from src.utility_dialogs import overlay_preview
+        preview = QPushButton("表示例を確認")
+        preview.clicked.connect(lambda: overlay_preview(self))
+        layout.addWidget(preview)
         layout.addStretch()
         return widget
 
@@ -1338,6 +1347,7 @@ class ConfigDialog(QDialog):
     def load_config_values(self):
         """設定値をUIに反映"""
         self.keep_on_top_check.setChecked(self.config.keep_on_top)
+        self.best_sound.setChecked(self.config.best_sound)
         self.include_prerelease_updates_check.setChecked(self.config.include_prerelease_updates)
         self.autoload_offset_spin.setValue(self.config.autoload_offset)
         self.websocket_data_port_edit.setText(str(self.config.websocket_data_port))
@@ -1433,6 +1443,7 @@ class ConfigDialog(QDialog):
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
+        self.config.best_sound = self.best_sound.isChecked()
         self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()
 

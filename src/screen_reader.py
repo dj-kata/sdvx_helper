@@ -124,6 +124,9 @@ class ScreenReader:
         self, song_db: SongDatabase, orientation: screen_orientation | None = None
     ):
         self._song_db = song_db
+        self._retry_frames = 0
+        self._retry_step = 1
+        self._crop_cache = None
         self._orientation = orientation  # None = 自動検出
         self._img: Image.Image | None = None  # 回転補正済み画像
         self._fail_count = 0  # 連続認識失敗カウント
@@ -137,20 +140,40 @@ class ScreenReader:
 
     # ─── 画像更新・向き検出 ────────────────────────────────────────────────────
 
-    def update_screen(self, img: Image.Image) -> None:
+    def update_screen(self, img: Image.Image, *, live=False) -> None:
         """OBSから受け取った生画像をセットし、回転補正を適用する。
 
         向きが未設定の場合や連続失敗が閾値を超えた場合に自動検出を実行する。
         """
         if self._orientation is None or self._fail_count >= _REDETECT_THRESHOLD:
-            detected = self._auto_detect_orientation(img)
+            if live and self._retry_frames:
+                self._retry_frames -= 1
+                if self._orientation is None:
+                    self._img = img
+                    return
+                detected = None
+            else:
+                detected = self._auto_detect_orientation(img)
+                if live and detected is None:
+                    self._retry_frames = self._retry_step
+                    self._retry_step = min(9, self._retry_step * 2)
             if detected is not None:
                 self._orientation = detected
+                self._retry_frames = 0
+                self._retry_step = 1
+                self._crop_cache = None
                 self._fail_count = 0
 
         if self._orientation is not None:
             rotated = self._rotate_img(img, self._orientation)
-            box = self._portrait_content_box(rotated)
+            key = (rotated.size, self._orientation)
+            if live and self._crop_cache and self._crop_cache[0] == key and self._crop_cache[2]:
+                _, box, remaining = self._crop_cache
+                self._crop_cache = (key, box, remaining - 1)
+            else:
+                box = self._portrait_content_box(rotated)
+                if live:
+                    self._crop_cache = (key, box, 4)
             x1, y1, x2, y2 = box
             self.portrait_content_region = (
                 x1 / rotated.width, y1 / rotated.height,
@@ -295,6 +318,8 @@ class ScreenReader:
             self._fail_count = 0
             return detect_mode.select
         self._fail_count += 1
+        if self._fail_count == 1:
+            self._crop_cache = None
         return detect_mode.init
 
     # ─── 数字認識 ─────────────────────────────────────────────────────────────

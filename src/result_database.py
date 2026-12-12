@@ -11,6 +11,7 @@ import math
 import os
 import pickle
 import threading
+import time
 import traceback
 from io import BytesIO
 from pathlib import Path
@@ -26,6 +27,7 @@ from src.funcs import (
     convert_lamp,
     convert_difficulty,
 )
+from src.pending_results import PendingResults
 from src.result import OneResult, OneBestData
 from src.volforce import calc_total_vf, calc_vf, VF_TOP_N
 from src.songinfo import SongDatabase
@@ -79,6 +81,7 @@ class ResultDatabase:
     def __init__(self, config=None):
         self.song_database = SongDatabase()
         self.db = SQLiteDatabase(_DB_PATH)
+        self.pending = PendingResults(self)
         self.results: List[OneResult] = []  # メモリ上のキャッシュ
         self._bests_cache: Dict[Tuple[str, difficulty], OneBestData] = {}
         self._display_bests_cache: dict = {}
@@ -95,6 +98,7 @@ class ResultDatabase:
         self.ws_loop = None
         self._mobile_api_lock = threading.RLock()
         self._session_image_dir: TemporaryDirectory | None = None
+        self._image_count_cache = None
         self._session_images: dict[str, OneResult] = {}
         self.mobile_receipt_start_time: int | None = None
 
@@ -584,6 +588,7 @@ class ResultDatabase:
             return False
         try:
             result.image_path = image_path
+            self._image_count_cache = None
             self.db.update_personal_result_image_path(row_id, image_path)
             self.db.commit()
             return True
@@ -1053,6 +1058,7 @@ class ResultDatabase:
                 logger.exception("リザルト画像の一時保存に失敗しました")
                 return None
             self._session_images[image_id] = result
+            self._image_count_cache = None
             result.session_image_id = image_id
             return image_id
 
@@ -1061,6 +1067,7 @@ class ResultDatabase:
             if image_id not in self._session_images:
                 return
             self._session_images[image_id] = result
+            self._image_count_cache = None
             result.session_image_id = image_id
             path = self._session_result_image_path(image_id)
             if path is not None and screen is not None:
@@ -1076,10 +1083,12 @@ class ResultDatabase:
             result = self._session_images.get(image_id)
             if result is not None:
                 result.image_path = str(path)
+                self._image_count_cache = None
 
     def clear_session_result_images(self):
         with self._mobile_api_lock:
             self._session_images.clear()
+            self._image_count_cache = None
             if self._session_image_dir is not None:
                 self._session_image_dir.cleanup()
                 self._session_image_dir = None
@@ -1403,7 +1412,12 @@ class ResultDatabase:
         }
         vf_items = self.get_mobile_vf_folder_data()["items"]
         current = self.get_mobile_current_folder_data()
-        saved_image_count = len(self._mobile_saved_image_results())
+        # 外部での画像削除も反映するため、件数だけ短時間キャッシュする。
+        cached = self._image_count_cache
+        if cached is None or cached[0] != self._results_revision or time.monotonic() >= cached[1]:
+            cached = (self._results_revision, time.monotonic() + 30, len(self._mobile_saved_image_results()))
+            self._image_count_cache = cached
+        saved_image_count = cached[2]
         return {
             "total_best_charts": len(bests),
             "total_results": sum(

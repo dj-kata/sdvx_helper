@@ -41,6 +41,7 @@ class Config:
         """OBS 制御トリガー設定リスト"""
 
         # ─── 表示 ─────────────────────────────────────────────────────────
+        self.best_sound = False
         self.keep_on_top: bool = False
         self.include_prerelease_updates: bool = False
         self.language:    str  = 'ja'
