@@ -16,7 +16,7 @@ If the game is on a second display and capture fails, enable **Always capture al
 2. In SDVX Helper, select **Spout2**. Enter the same name under **Spout sender name**. The default is `Spout_OBS_Filter`.
 3. Check that the status in the main window changes from waiting for a sender to connected.
 
-The Windows x64 release includes the receiver library. If you run from source, use the Windows version of uv to run `uv sync --locked --python 3.12`.
+The 64-bit Windows release includes everything SDVX Helper needs to receive Spout2 video. If it keeps waiting for a sender, check that the sender filter is active and the names match exactly.
 
 ## OBS WebSocket
 

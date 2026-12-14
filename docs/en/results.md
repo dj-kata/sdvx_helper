@@ -8,17 +8,16 @@ Go to **File → Configure → Image Saving**. Enable **Auto-save result screen*
 
 Enable **Draw rival ranking on result images** to add a ranking in the lower right. Each row shows rank, name, clear lamp, score and EX score. Your row uses the score from the current play. If the ranking is too long, the last line shows how many players are omitted.
 
-A brief interruption in recognition will not trigger another automatic save for the same play. The next gameplay screen resets automatic saving.
+SDVX Helper automatically saves one image per play, even if the same result screen appears again. Automatic saving resumes when the next play begins.
 
 ## Save or share a screenshot
 
 Press **F6** or choose **File → Save Image** to capture the current screen. Use the [mobile score viewer](mobile.md) to combine result images linked to your play history.
 
-## Optional Discord reports for developers
+## If a song title is missing
 
-These reports help investigate unrecognized jackets. Leave the webhook URLs blank to disable them.
+Check the orientation in [Capture Settings](capture.md) and make sure the entire game screen, including the jacket, is visible. If only specific songs are affected, please include the song title, difficulty and capture method in a [GitHub issue](https://github.com/dj-kata/sdvx_helper/issues).
 
-- For an unrecognized result, set the difficulty-specific `SDVX_HELPER_UNKNOWN_JACKET_RESULT_*_WEBHOOK_URL` keys in `.env`. See `.env.sample` for the exact names.
-- When you register a jacket in Score Viewer edit mode, SDVX Helper reports unrecognized jackets and mismatches with the stored song hash to `SDVX_HELPER_MISSING_JACKET_HASH_EDIT_WEBHOOK_URL`.
+### Image reports to Discord
 
-For a packaged release, put `.env` next to the executable. For development, `make build-sync` copies only the webhook settings from the build environment into `jacket_webhooks.env` beside the synced executable. A local `.env` entry takes precedence, even when blank. The public ZIP excludes the webhook settings file.
+The public release sends no images for recognition reports by default. If you configure Discord reporting for unrecognized songs, SDVX Helper sends a cropped result image when it cannot identify a song. In Score Viewer edit mode, it sends the jacket image when you register an unrecognized jacket or one that differs from the image on file.

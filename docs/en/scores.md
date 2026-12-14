@@ -6,9 +6,16 @@ Open **Tool → Score Viewer** to review recorded scores, personal bests and VOL
 
 ## Import scores from CSV
 
-Choose **Tool → Import score CSV**. Select an official arcade CSV or an `sdvx_score.csv` file exported by SDVX Helper. For arcade scores, review the confirmation prompt before merging them with your personal bests.
+Choose **Tool → Import score CSV** and select one of these files.
 
-Imported scores count toward personal bests without adding individual plays to your history. This version does not support an official Konasute CSV. Support depends on the publication of its format.
+- An official score CSV from the arcade version of SOUND VOLTEX
+- The `sdvx_score.csv` file that SDVX Helper saves when you exit (in `out/` by default)
+
+You cannot currently import an official Konasute CSV.
+
+For arcade scores, SDVX Helper asks whether to merge them with your personal bests. Cancel at this prompt if you want to keep arcade and Konasute scores separate.
+
+Both types of import count toward personal bests without adding individual plays to your history.
 
 ## Add a rival
 
