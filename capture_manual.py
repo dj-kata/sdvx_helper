@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import time
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication,QTabWidget
 from PySide6.QtCore import QLocale
 from src.config import Config
@@ -13,6 +13,12 @@ from src.html_catalog import HtmlCatalog
 
 app=QApplication([])
 app.setStyle("Fusion")
+if not QFontDatabase.families(QFontDatabase.Japanese):
+    from urllib.request import urlretrieve
+    urlretrieve("https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Japanese/NotoSansCJKjp-Regular.otf", "jp.otf")
+    assert QFontDatabase.addApplicationFont("jp.otf") >= 0
+    app.setFont(QFont("Noto Sans CJK JP",9))
+
 Path('docs/assets/gui').mkdir(parents=True, exist_ok=True)
 class Example(MainWindowUI):
     open_html_catalog=import_score_csv=set_game_overlay_enabled=lambda *args: None
