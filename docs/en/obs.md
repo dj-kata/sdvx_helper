@@ -7,6 +7,8 @@
 3. Set the source width and height to the recommended values in the catalog.
 4. Keep SDVX Helper running. Select a song and play it to check that the source updates.
 
+![OBS template catalog showing the recommended sizes](assets/gui/en-catalog.png)
+
 | Template | What it shows |
 | --- | --- |
 | `history_cursong.html` | Personal bests and play history for the selected song |
@@ -34,6 +36,8 @@ Each panel is enabled by default and can be switched off individually.
 The panels rotate and move with the game screen. The game must be in the foreground, and Windows must support excluding the overlay from screen capture.
 
 If the overlay is missing, bring the game to the foreground and check that SDVX Helper recognizes the song selection or result screen. See `log/game_overlay.log` for the reason the overlay was hidden.
+
+![Overlay settings with all three panels enabled](assets/gui/en-overlay.png)
 
 ## Automate OBS
 

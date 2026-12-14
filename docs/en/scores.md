@@ -19,6 +19,8 @@ Both types of import count toward personal bests without adding individual plays
 
 ## Add a rival
 
-Open **File → Configure → Rival**. Enter the rival’s name and the sharing URL for their score CSV. You can compare the retrieved scores on individual charts or in `rival.html`.
+Open **File → Configure → Rival**. Some labels on this tab appear in Japanese. Enter the rival’s name in **名前**, paste the sharing link for their score CSV into **URL**, then click **追加** (Add). You can compare scores on individual charts or in `rival.html`.
+
+![Rival settings for entering a name and a shared CSV link](assets/gui/en-rival.png)
 
 For [sdvx_helper portal](https://sh-portal.maya2silence.com) integration, open **File → Configure → Portal**.

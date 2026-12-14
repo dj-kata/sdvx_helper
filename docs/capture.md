@@ -18,6 +18,8 @@
 
 Windows 64ビット版の配布ZIPには、Spout2の受信に必要なファイルが含まれています。送信待ちのままの場合は、送信側のフィルターが有効で、送信名が一致しているか確認してください。
 
+![Spout2 を選んだキャプチャ設定](assets/gui/ja-capture.png)
+
 ## OBS WebSocket
 
 1. OBS の **ツール → WebSocketサーバー設定** でサーバーを有効にします。

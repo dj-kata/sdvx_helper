@@ -10,6 +10,8 @@ Enable **Draw rival ranking on result images** to add a ranking in the lower rig
 
 SDVX Helper automatically saves one image per play, even if the same result screen appears again. Automatic saving resumes when the next play begins.
 
+![Image Saving with automatic saving and rival rankings enabled](assets/gui/en-results.png)
+
 ## Save or share a screenshot
 
 Press **F6** or choose **File → Save Image** to capture the current screen. Use the [mobile score viewer](mobile.md) to combine result images linked to your play history.

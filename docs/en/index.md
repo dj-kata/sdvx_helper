@@ -2,6 +2,8 @@
 
 SDVX Helper is a Windows companion app for the Konasute (PC) version of SOUND VOLTEX. It reads the game screen to record your plays, track personal bests and calculate VOLFORCE.
 
+![Main window at its minimum size during song selection (sample data)](assets/gui/en-main.png)
+
 Start with [Installation](install.md) and [Game capture](capture.md). You can record scores without running OBS.
 
 | I want to… | Guide |

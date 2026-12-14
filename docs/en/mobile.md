@@ -10,6 +10,8 @@ Selecting a network interface changes the IP address shown in the URL. It does n
 
 Use the server only on a trusted local network. If the page fails to load, check that the server is running and Windows Firewall allows connections from that network.
 
+![Features with the mobile score viewer enabled](assets/gui/en-mobile.png)
+
 ## Save a summary of today’s plays
 
 Open **RECEIPT** and choose a layout. Save the image from the new browser tab.

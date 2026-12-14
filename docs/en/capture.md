@@ -18,6 +18,8 @@ If the game is on a second display and capture fails, enable **Always capture al
 
 The 64-bit Windows release includes everything SDVX Helper needs to receive Spout2 video. If it keeps waiting for a sender, check that the sender filter is active and the names match exactly.
 
+![Capture Settings with Spout2 selected](assets/gui/en-capture.png)
+
 ## OBS WebSocket
 
 1. In OBS, open **Tools → WebSocket Server Settings** and enable the server.

@@ -21,4 +21,6 @@ AC版のスコアを取り込むときは、現在の自己ベストと統合す
 
 **ファイル → 基本設定 → ライバル登録** で、ライバル名とスコア CSV の共有 URL を登録します。取得したスコアは単曲の比較や `rival.html` で確認できます。Portal 連携を使用する場合は **基本設定 → Portal連携** を開きます。
 
+![ライバルの名前と共有URLを登録する画面](assets/gui/ja-rival.png)
+
 Portal の利用先は [sdvx_helper portal](https://sh-portal.maya2silence.com) です。
