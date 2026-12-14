@@ -22,7 +22,31 @@ theme:
 
 plugins:
   - search:
-      lang: ja
+      lang: [ja, en]
+  - i18n:
+      docs_structure: folder
+      fallback_to_default: false
+      languages:
+        - locale: ja
+          default: true
+          name: 日本語
+          build: true
+        - locale: en
+          name: English
+          build: true
+          site_name: SDVX Helper Manual
+          site_description: Set up SDVX Helper for SOUND VOLTEX on Windows, track scores and stream with OBS.
+          nav_translations:
+            はじめに: Overview
+            導入と設定: Getting started
+            インストール: Installation
+            ゲーム画面の取得: Game capture
+            リザルト画像とプレーログ: Result images and play history
+            配信とスコア管理: Streaming and scores
+            OBSテンプレートとオーバーレイ: OBS templates and game overlay
+            スマホからのスコア閲覧: Mobile score viewer
+            スコアビューワ・CSV・ライバル: Score Viewer, CSV imports and rivals
+            更新情報: Updates
 
 markdown_extensions:
   - admonition

@@ -2,9 +2,11 @@
 
 `docs/` の Markdown が原稿です。ナビゲーションの追加や並び替えはルートの `mkdocs.yml` を編集します。
 
+日本語版は `docs/` 直下、英語版は `docs/en/` に同じファイル名で置きます。ページを追加するときは両言語の原稿を作り、`mkdocs.yml` の `nav` と英語の `nav_translations` を更新します。本文から同じ言語のページへは `[Game capture](capture.md)` のように相対リンクを使います。
+
 ## ローカルでプレビュー
 
-リポジトリのルートで実行します。初回に説明書専用の環境を作成します。
+リポジトリのルートで実行します。初回に説明書専用の環境を作成します。既存の環境を使う場合も、英語版の追加後は下記の `uv pip install` を再実行してください。
 
 Linux・macOS
 
@@ -22,7 +24,7 @@ uv pip install --python .venv-docs\Scripts\python.exe -r requirements-docs.txt
 .\.venv-docs\Scripts\python.exe -m mkdocs serve --strict --dev-addr 127.0.0.1:8000
 ```
 
-ブラウザで [http://127.0.0.1:8000/sdvx_helper/](http://127.0.0.1:8000/sdvx_helper/) を開きます。Markdown を保存すると表示が再読み込みされます。
+ブラウザで [日本語版](http://127.0.0.1:8000/sdvx_helper/) または [英語版](http://127.0.0.1:8000/sdvx_helper/en/) を開きます。ヘッダーの言語メニューで同じページの翻訳に切り替えられます。Markdown を保存すると表示が再読み込みされます。
 
 公開用ファイルを生成する場合は、同じ説明書用 Python で `-m mkdocs build --strict` を実行します。出力先は Git 管理対象外の `site/` です。
 
