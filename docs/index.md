@@ -2,6 +2,8 @@
 
 sdvx_helper は Windows で動作するコナステ版 SOUND VOLTEX の配信補助ツールです。ゲーム画面からリザルトを読み取り、プレーログ、自己ベスト、VOLFORCE を確認できます。
 
+![選曲画面を認識したときのメイン画面（最小サイズ・表示例）](assets/gui/ja-main.png)
+
 初めて使う場合は [インストール](install.md) と [ゲーム画面の取得](capture.md) から始めてください。
 
 | やりたいこと | 説明 |
