@@ -42,6 +42,7 @@ plugins:
             インストール: Installation
             ゲーム画面の取得: Game capture
             リザルト画像とプレーログ: Result images and play history
+            VOICEVOX音声案内: VOICEVOX voice guidance
             配信とスコア管理: Streaming and scores
             OBSテンプレートとオーバーレイ: OBS templates and game overlay
             スマホからのスコア閲覧: Mobile score viewer
@@ -69,6 +70,7 @@ nav:
       - インストール: install.md
       - ゲーム画面の取得: capture.md
       - リザルト画像とプレーログ: results.md
+      - VOICEVOX音声案内: voice.md
   - 配信とスコア管理:
       - OBSテンプレートとオーバーレイ: obs.md
       - スマホからのスコア閲覧: mobile.md

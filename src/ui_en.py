@@ -54,8 +54,34 @@ class UIText:
         browse = 'Browse...'
         select_image_path = 'Select path for saving images'
 
+    class voice:
+        enable = "Enable voice guidance"
+        test = "Test"
+        basic = "Basic Settings"
+        items = "Announcements"
+        volume = "Volume:"
+        pan = "Balance (-100 left / +100 right):"
+        pan_tip = "0: center, -100: left only, 100: right only."
+        startup = "SDVX Helper startup"
+        personal_best = "Personal best updates"
+        result_saved = "Result saved"
+        errors = "Error notifications"
+        shutdown = "SDVX Helper shutdown"
+        url = "VOICEVOX engine URL:"
+        speaker = "Speaker style ID:"
+        output_device = "Output device:"
+        system_default = "System default"
+        output_unavailable = "Saved device (disconnected)"
+        help = "Start VOICEVOX before use. Announcements are played in Japanese. Use the test button to check the engine and output settings. Saved settings apply immediately, except the startup announcement, which applies from the next launch."
+        test_running = "Playing the test announcement…"
+        test_finished = "Test playback finished."
+        test_failed = "Test playback failed. Check VOICEVOX, its engine URL and your audio output device."
+        unavailable = "Voice guidance: Cannot connect to VOICEVOX. Check the engine URL in Settings → Voice Guidance."
+        closing = "Finishing voice guidance…"
+
     class tab:
         """Settings dialog tabs"""
+        voice_guidance = 'Voice Guidance'
         feature = 'Features'
         image_save = 'Image Saving'
         capture = 'Capture Settings'

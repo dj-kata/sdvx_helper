@@ -8,11 +8,12 @@ import base64
 import datetime
 import io
 import traceback
+from time import monotonic
 import os
 from pathlib import Path
 
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox
 from PySide6.QtCore import QTimer, Qt, Signal, Slot
 
 try:
@@ -55,6 +56,7 @@ from src.summary_generator import (
     generate_summary_from_items,
 )
 from src.result_image import expand_result_info_area, prepare_result_image
+from src.voice_guidance import VoiceGuidance, RESULT_SAVED_MESSAGE, STARTUP_MESSAGE
 
 logger = get_logger('sdvx_helper')
 
@@ -94,6 +96,10 @@ class MainWindow(MainWindowUI):
     def __init__(self):
         self.config = Config()
         super().__init__(self.config)
+        self.voice_guidance = VoiceGuidance(self.config)
+        self._voice_capture_check_after = monotonic() + 5
+        self._close_cleanup_started = False
+        self._close_cleanup_done = False
 
         self.song_database = SongDatabase()
         self.result_database = ResultDatabase(config=self.config)
@@ -178,6 +184,11 @@ class MainWindow(MainWindowUI):
         self.game_overlay = GameOverlay(self)
         self.html_catalog = None
         self.init_ui()
+        self.voice_warning_label = QLabel(self.ui.voice.unavailable)
+        self.voice_warning_label.setWordWrap(True)
+        self.voice_warning_label.setStyleSheet("color: red;")
+        self.voice_warning_label.hide()
+        self.statusBar().addPermanentWidget(self.voice_warning_label)
         self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
 
@@ -198,11 +209,13 @@ class MainWindow(MainWindowUI):
         # 表示更新 (500ms)
         self.display_timer = QTimer()
         self.display_timer.timeout.connect(self.update_display)
+        self.display_timer.timeout.connect(self._check_voice_guidance)
         self.display_timer.start(500)
 
         # グローバルホットキー
         self.setup_global_hotkeys()
 
+        self.voice_guidance.announce("startup", STARTUP_MESSAGE)
         logger.info("アプリケーション起動完了")
 
     # ── プロパティ ────────────────────────────────────────────────────────────
@@ -360,6 +373,20 @@ class MainWindow(MainWindowUI):
             logger.error(f"起動時summary復元エラー:\n{traceback.format_exc()}")
 
     # ── OBS関連 ──────────────────────────────────────────────────────────────
+
+    def _check_voice_guidance(self):
+        if not self.config.enable_voice_guidance:
+            self.voice_warning_label.hide()
+            return
+        self.voice_warning_label.setText(self.ui.voice.unavailable)
+        self.voice_warning_label.setVisible(self.voice_guidance.poll_connection() is False)
+        if monotonic() >= self._voice_capture_check_after:
+            self.voice_guidance.obs_status(
+                obs_required=self.obs_manager.uses_obs_websocket(),
+                obs_connected=self.obs_manager.is_connected,
+                spout_enabled=self.obs_manager.is_spout_capture(),
+                spout_connected=self.obs_manager.spout_capture.is_connected,
+            )
 
     def _check_obs_configuration(self):
         """OBS設定の問題があればダイアログを表示"""
@@ -757,6 +784,9 @@ class MainWindow(MainWindowUI):
     def _apply_config_changes(self):
         """設定変更を全モジュールに反映"""
         self.config.load_config()
+        self.voice_guidance.set_config(self.config)
+        self._voice_capture_check_after = monotonic() + 5
+        self._check_voice_guidance()
         self.obs_manager.set_config(self.config)
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
@@ -1155,6 +1185,7 @@ class MainWindow(MainWindowUI):
         self._result_registered = True
         if added:
             self.result_database.save()
+            self.voice_guidance.personal_best(result, pre_score, pre_exscore, pre_lamp)
             self.play_count += 1
             if is_result_updated:
                 self._portal_pending_results.append(result)
@@ -1434,7 +1465,8 @@ class MainWindow(MainWindowUI):
             # 回転補正済み画像を優先、なければ生キャプチャ
             screen = screen or self._current_result_screen()
             if screen is not None:
-                if result is not None or self.screen_reader.is_onresult():
+                is_result_image = result is not None or self.screen_reader.is_onresult()
+                if is_result_image:
                     if result is None and self.config.save_result_rivals:
                         data = self.screen_reader.read_from_result() or {}
                         title = data.get('title') or self.current_title
@@ -1455,6 +1487,8 @@ class MainWindow(MainWindowUI):
                     screen.save(str(full_path), format='JPEG', quality=92, optimize=True)
                 else:
                     screen.save(str(full_path), format='PNG')
+                if is_result_image:
+                    self.voice_guidance.announce('result_saved', RESULT_SAVED_MESSAGE)
                 logger.info(f"画像保存: {full_path}")
                 self.statusBar().showMessage(f"保存: {filename}", 5000)
                 return full_path
@@ -1509,6 +1543,17 @@ class MainWindow(MainWindowUI):
 
     def closeEvent(self, event):
         """アプリ終了時の処理"""
+        if self._close_cleanup_started:
+            if self._close_cleanup_done and self._voice_is_done_for_shutdown():
+                event.accept()
+            else:
+                event.ignore()
+            return
+        self._close_cleanup_started = True
+        self.main_timer.stop()
+        self.display_timer.stop()
+        self._voice_shutdown_deadline = monotonic() + 10
+        self.voice_guidance.shutdown()
         logger.info("アプリ終了処理開始")
         try:
             self.config.load_config()
@@ -1553,11 +1598,28 @@ class MainWindow(MainWindowUI):
         if self.score_viewer is not None:
             self.score_viewer.close()
 
-        self.main_timer.stop()
-        self.display_timer.stop()
+        self._close_cleanup_done = True
+        if self._voice_is_done_for_shutdown():
+            logger.info("アプリケーション終了")
+            event.accept()
+        else:
+            # Never join the worker on the GUI thread while it synthesizes/plays.
+            event.ignore()
+            self.setEnabled(False)
+            self.statusBar().showMessage(self.ui.voice.closing)
+            QTimer.singleShot(100, self._finish_voice_shutdown)
 
-        logger.info("アプリケーション終了")
-        event.accept()
+    def _voice_is_done_for_shutdown(self):
+        return self.voice_guidance.is_finished() or (
+            monotonic() >= self._voice_shutdown_deadline and self.voice_guidance.cancel_shutdown()
+        )
+
+    def _finish_voice_shutdown(self):
+        if self._voice_is_done_for_shutdown():
+            logger.info("アプリケーション終了")
+            self.close()
+        else:
+            QTimer.singleShot(100, self._finish_voice_shutdown)
 
 
 def main():

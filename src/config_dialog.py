@@ -9,7 +9,7 @@ import pickle
 import traceback
 import os
 
-from PySide6.QtCore import Signal, QThread, QUrl, Qt
+from PySide6.QtCore import Signal, QThread, QTimer, QUrl, Qt
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLineEdit, QSpinBox, QCheckBox, QPushButton,
                                QGroupBox, QFileDialog, QTabWidget, QWidget,
@@ -21,6 +21,9 @@ from PySide6.QtGui import QIntValidator, QDesktopServices
 from src.network_info import get_local_ipv4_interfaces
 
 from src.config import Config
+from src.voice_audio import audio_output_devices
+from src.voice_guidance import start_voice_preview
+from src.voice_settings import VOICE_DEFAULTS, VOICE_EVENTS
 from src.logger import get_logger
 from src.funcs import load_ui_text, convert_difficulty, convert_lamp
 from src.result import OneResult
@@ -354,6 +357,7 @@ class ConfigDialog(QDialog):
         tab_widget.addTab(self.create_image_save_tab(), self.ui.tab.image_save)
         tab_widget.addTab(self.create_capture_tab(), self.ui.tab.capture)
         tab_widget.addTab(self.create_overlay_tab(), self.ui.tab.overlay)
+        tab_widget.addTab(self.create_voice_guidance_tab(), self.ui.tab.voice_guidance)
         tab_widget.addTab(self.create_rival_tab(), self.ui.tab.rival)
         tab_widget.addTab(self.create_portal_tab(), self.ui.tab.portal)
         tab_widget.addTab(self.create_import_tab(), self.ui.tab.import_data)
@@ -364,6 +368,81 @@ class ConfigDialog(QDialog):
         layout.addWidget(button_box)
 
     # ── タブ作成 ─────────────────────────────────────────────────────────────
+
+    def create_voice_guidance_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        self.voice_basic_group = QGroupBox(self.ui.voice.basic)
+        basic_layout = QVBoxLayout(self.voice_basic_group)
+        layout.addWidget(self.voice_basic_group)
+        enable_row = QHBoxLayout()
+        self.enable_voice_guidance_check = QCheckBox(self.ui.voice.enable)
+        enable_row.addWidget(self.enable_voice_guidance_check)
+        self.voice_test_button = QPushButton(self.ui.voice.test)
+        self.voice_test_button.clicked.connect(self.on_voice_test)
+        enable_row.addWidget(self.voice_test_button)
+        enable_row.addStretch()
+        basic_layout.addLayout(enable_row)
+        self.voice_test_timer = QTimer(self)
+        self.voice_test_timer.setInterval(100)
+        self.voice_test_timer.timeout.connect(self._poll_voice_test)
+        form = QFormLayout()
+        self.voicevox_url_edit = QLineEdit()
+        self.voicevox_speaker_spin = QSpinBox()
+        self.voicevox_speaker_spin.setRange(0, 2147483647)
+        self.voice_output_combo = QComboBox()
+        self.voice_output_combo.addItem(self.ui.voice.system_default, '')
+        for device_id, name in audio_output_devices():
+            self.voice_output_combo.addItem(name, device_id)
+        self.voice_volume_spin = QSpinBox()
+        self.voice_volume_spin.setRange(0, 100)
+        self.voice_volume_spin.setSuffix('%')
+        self.voice_pan_spin = QSpinBox()
+        self.voice_pan_spin.setRange(-100, 100)
+        self.voice_pan_spin.setToolTip(self.ui.voice.pan_tip)
+        form.addRow(self.ui.voice.url, self.voicevox_url_edit)
+        form.addRow(self.ui.voice.speaker, self.voicevox_speaker_spin)
+        form.addRow(self.ui.voice.output_device, self.voice_output_combo)
+        form.addRow(self.ui.voice.volume, self.voice_volume_spin)
+        form.addRow(self.ui.voice.pan, self.voice_pan_spin)
+        basic_layout.addLayout(form)
+        self.voice_options = QGroupBox(self.ui.voice.items)
+        options_layout = QVBoxLayout(self.voice_options)
+        self.voice_item_checks = {}
+        for key in VOICE_EVENTS:
+            check = QCheckBox(getattr(self.ui.voice, key))
+            self.voice_item_checks[key] = check
+            options_layout.addWidget(check)
+        layout.addWidget(self.voice_options)
+        help_label = QLabel(self.ui.voice.help)
+        help_label.setWordWrap(True)
+        layout.addWidget(help_label)
+        self.voice_test_status = QLabel()
+        self.voice_test_status.setWordWrap(True)
+        layout.addWidget(self.voice_test_status)
+        layout.addStretch()
+        self.enable_voice_guidance_check.toggled.connect(self.voice_options.setEnabled)
+        return widget
+
+    def on_voice_test(self):
+        if self.voice_test_timer.isActive():
+            return
+        url = self.voicevox_url_edit.text().strip().rstrip('/') or VOICE_DEFAULTS['voicevox_url']
+        self.voice_test_worker = start_voice_preview(
+            url, self.voicevox_speaker_spin.value(), self.voice_output_combo.currentData(),
+            self.voice_volume_spin.value(), self.voice_pan_spin.value(),
+        )
+        self.voice_test_status.setText(self.ui.voice.test_running)
+        self.voice_test_button.setEnabled(False)
+        self.voice_test_timer.start()
+
+    def _poll_voice_test(self):
+        if not self.voice_test_worker.is_alive():
+            self.voice_test_timer.stop()
+            self.voice_test_button.setEnabled(True)
+            self.voice_test_status.setText(
+                self.ui.voice.test_failed if self.voice_test_worker.failed else self.ui.voice.test_finished
+            )
 
     def create_feature_tab(self):
         """機能設定タブ"""
@@ -1337,6 +1416,20 @@ class ConfigDialog(QDialog):
 
     def load_config_values(self):
         """設定値をUIに反映"""
+        self.enable_voice_guidance_check.setChecked(self.config.enable_voice_guidance)
+        self.voice_options.setEnabled(self.config.enable_voice_guidance)
+        for key, check in self.voice_item_checks.items():
+            check.setChecked(getattr(self.config, 'voice_' + key))
+        self.voicevox_url_edit.setText(self.config.voicevox_url)
+        self.voicevox_speaker_spin.setValue(self.config.voicevox_speaker_id)
+        device = self.config.voice_output_device
+        index = self.voice_output_combo.findData(device)
+        if index < 0:
+            self.voice_output_combo.addItem(self.ui.voice.output_unavailable, device)
+            index = self.voice_output_combo.count() - 1
+        self.voice_output_combo.setCurrentIndex(index)
+        self.voice_volume_spin.setValue(self.config.voice_volume)
+        self.voice_pan_spin.setValue(self.config.voice_pan)
         self.keep_on_top_check.setChecked(self.config.keep_on_top)
         self.include_prerelease_updates_check.setChecked(self.config.include_prerelease_updates)
         self.autoload_offset_spin.setValue(self.config.autoload_offset)
@@ -1432,6 +1525,16 @@ class ConfigDialog(QDialog):
 
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
+        self.config.enable_voice_guidance = self.enable_voice_guidance_check.isChecked()
+        for key, check in self.voice_item_checks.items():
+            setattr(self.config, 'voice_' + key, check.isChecked())
+        self.config.voicevox_url = (
+            self.voicevox_url_edit.text().strip().rstrip('/') or VOICE_DEFAULTS['voicevox_url']
+        )
+        self.config.voicevox_speaker_id = self.voicevox_speaker_spin.value()
+        self.config.voice_output_device = self.voice_output_combo.currentData()
+        self.config.voice_volume = self.voice_volume_spin.value()
+        self.config.voice_pan = self.voice_pan_spin.value()
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
         self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()

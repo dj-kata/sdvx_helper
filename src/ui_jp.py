@@ -54,8 +54,34 @@ class UIText:
         browse = '参照...'
         select_image_path = '画像保存先フォルダを選択'
 
+    class voice:
+        enable = "音声案内を有効にする"
+        test = "テスト"
+        basic = "基本設定"
+        items = "案内する項目"
+        volume = "音量:"
+        pan = "定位（左 -100 ～ 右 +100）:"
+        pan_tip = "0で中央、-100で左のみ、100で右のみから再生します。"
+        startup = "SDVX Helper起動時"
+        personal_best = "自己ベスト時"
+        result_saved = "リザルト保存時"
+        errors = "エラー通知"
+        shutdown = "SDVX Helper終了時"
+        url = "VOICEVOX接続先URL:"
+        speaker = "話者スタイルID:"
+        output_device = "出力デバイス:"
+        system_default = "システムの既定"
+        output_unavailable = "保存済みのデバイス（未接続）"
+        help = "VOICEVOXを起動してから使用してください。音声は日本語で再生します。接続先や出力設定はテスト再生で確認できます。設定は保存後すぐに反映され、起動時の案内は次回起動時から有効です。"
+        test_running = "テスト音声を再生しています…"
+        test_finished = "テスト再生が完了しました。"
+        test_failed = "テスト再生に失敗しました。VOICEVOXの起動・接続先・出力デバイスを確認してください。"
+        unavailable = "音声案内: VOICEVOXに接続できません。基本設定 → 音声案内で接続先を確認してください。"
+        closing = "音声案内の終了を待っています…"
+
     class tab:
         """設定ダイアログのタブ"""
+        voice_guidance = '音声案内'
         feature = '機能設定'
         image_save = '画像保存'
         capture = 'キャプチャ設定'

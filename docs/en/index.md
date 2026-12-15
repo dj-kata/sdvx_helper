@@ -10,6 +10,7 @@ Start with [Installation](install.md) and [Game capture](capture.md). You can re
 | --- | --- |
 | Save a screenshot after each play | [Result images and play history](results.md) |
 | Show scores on stream or over the game | [OBS templates and game overlay](obs.md) |
+| Hear announcements for personal bests and saved results | [VOICEVOX voice guidance](voice.md) |
 | Review scores on my phone, combine screenshots or share a result on X | [Mobile score viewer](mobile.md) |
 | Check personal bests, import scores or compare rivals | [Score Viewer, CSV imports and rivals](scores.md) |
 | Check for a new version | [Updates](releases.md) |

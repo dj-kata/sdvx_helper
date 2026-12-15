@@ -2,6 +2,7 @@
 import json
 import traceback
 from src.logger import get_logger
+from src.voice_settings import VOICE_DEFAULTS
 
 logger = get_logger(__name__)
 
@@ -13,6 +14,7 @@ class Config:
 
     def __init__(self, config_file: str = _CONFIG_FILE):
         self._config_file = config_file
+        self.__dict__.update(VOICE_DEFAULTS)
 
         # ─── OBS WebSocket ────────────────────────────────────────────────
         self.websocket_host:     str  = 'localhost'
@@ -158,6 +160,14 @@ class Config:
                 self.summary_bg_alpha = 200
             if self.summary_exit_filename not in ('datetime', 'date'):
                 self.summary_exit_filename = 'datetime'
+            for key, default in VOICE_DEFAULTS.items():
+                value = getattr(self, key)
+                if type(value) is not type(default):
+                    setattr(self, key, default)
+            self.voicevox_url = self.voicevox_url.strip().rstrip('/') or VOICE_DEFAULTS['voicevox_url']
+            self.voicevox_speaker_id = max(0, min(2147483647, self.voicevox_speaker_id))
+            self.voice_volume = max(0, min(100, self.voice_volume))
+            self.voice_pan = max(-100, min(100, self.voice_pan))
             self._normalize_discord_rules()
             self._normalize_rival_config()
             logger.info(f"config.json ロード完了")
