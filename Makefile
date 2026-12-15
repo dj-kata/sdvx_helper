@@ -16,7 +16,7 @@ target := $(project_name)/.built
 target_zip := $(project_name).zip
 webhook_settings := build/jacket_webhooks.env
 srcs := $(wildcard *.py *.pyw src/*.py misc/*.py)
-assets := $(wildcard template/* resources/*)
+assets := $(wildcard template/* template/thumbnails/*.png resources/*)
 
 .PHONY: all top build-sync test run edit dist clean
 

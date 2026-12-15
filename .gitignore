@@ -14,6 +14,7 @@ jackets/*
 *.zip
 *.png
 !resources/result_mode_score.png
+!template/thumbnails/*.png
 log/*
 params_secret.py
 src/portal_secret.py

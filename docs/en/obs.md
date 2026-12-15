@@ -7,7 +7,7 @@
 3. Set the source width and height to the recommended values in the catalog.
 4. Keep SDVX Helper running. Select a song and play it to check that the source updates.
 
-![OBS template catalog showing the recommended sizes](assets/gui/en-catalog.png)
+Select a template to see a static preview with sample data on the right. OBS does not need to be connected.
 
 | Template | What it shows |
 | --- | --- |
