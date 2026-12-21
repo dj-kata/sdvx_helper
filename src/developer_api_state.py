@@ -9,6 +9,9 @@ from uuid import uuid4
 
 TOPICS = ("screen", "select", "play", "result")
 CAPTURE_GAP = 2.0
+# Spout observations took up to 4.699 s from detect exit to play.
+# Allow ~3 s of loading headroom, without relaxing source/gap checks.
+DETECT_HANDOFF = 8.0
 FRAME_TIMEOUT = 1.0
 RESULT_BRIDGE = 10.0
 RESULT_RESUME = 1.0
@@ -82,6 +85,7 @@ class DeveloperApiState:
         self._play_gap = self._result_gap = None
         self._result = None
         self._last_frame_at = self._token = None
+        self._capture_input_key = None
 
     def _emit(self, topic, data, play_id=None, *, ordered=False):
         # The intervening play number is reserved for transport-side invalidation.
@@ -128,6 +132,47 @@ class DeveloperApiState:
         if self._result is not None:
             self._result = None
             self._emit("result", _outcome("unavailable"), ordered=True)
+
+    @staticmethod
+    def _capture_key(config):
+        """Settings that select the pixels, not display or OBS control options."""
+        if isinstance(config, dict):
+            read = config.get
+        else:
+            def read(name, default=None):
+                return getattr(config, name, default)
+
+        def setting(name, default=""):
+            return str(read(name, default) or default).strip()
+
+        mode = read("capture_method", "direct_window")
+        if mode == "direct_window":
+            return mode, setting("direct_capture_exe").casefold(), setting("direct_capture_title").casefold()
+        if mode == "spout":
+            return mode, setting("spout_sender_name", "Spout_OBS_Filter") or "Spout_OBS_Filter"
+        return (mode, setting("websocket_host", "localhost").casefold(),
+                read("websocket_port", 4444), read("obs_scene_collection", ""),
+                read("monitor_source_name", ""))
+
+    @_guard
+    def sync_capture_input(self, config, previous_config=None, *, now=None):
+        current = self._capture_key(config)
+        prior = self._capture_input_key
+        if prior is None and previous_config is not None:
+            prior = self._capture_key(previous_config)
+        self._capture_input_key = current
+        if prior is None or prior == current:
+            return
+        now = monotonic() if now is None else now
+        old_play_snapshot = not self._active and self._play_id is not None
+        self._play_id = self._play_music = None
+        self._clear_identity(now)
+        if old_play_snapshot:
+            self._play(now, ordered=True)
+        self._set_selection(None)
+        self._last_frame_at = self._token = None
+        self.mode, self.capture_ready, self.score_display = "init", False, None
+        self._screen()
 
     @_guard
     def frame(self, ready, token=None, *, sampled_at=None, now=None):
@@ -212,6 +257,8 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         self.mode, self.score_display = mode, display
+        if self._candidate_until is not None and now >= self._candidate_until:
+            self._candidate = self._candidate_until = None
         if mode == old:
             if mode == "play" and not self._active:
                 self._start_play(now)
@@ -236,10 +283,10 @@ class DeveloperApiState:
             self._emit("result", _outcome("inactive"), ordered=True)
         if old in ("select", "detect"):
             self._set_selection(None)
-            if mode == "init":
-                self._candidate_until = now + CAPTURE_GAP
-        if self._candidate_until is not None and now >= self._candidate_until:
-            self._candidate = self._candidate_until = None
+            if mode == "init" and self._candidate is not None:
+                # Only the decided chart may survive a full load. A plain
+                # select candidate retains its existing short bridge.
+                self._candidate_until = now + (DETECT_HANDOFF if old == "detect" else CAPTURE_GAP)
 
         if mode in ("select", "detect"):
             self._play_gap = self._result_gap = self._candidate = self._candidate_until = None
