@@ -145,6 +145,8 @@ build_exe_options = {
         "src.logger",
         "src.main_window",
         "src.mobile_http_server",
+        "stream_helper_core.logging_utils",
+        "stream_helper_core.http_response",
         "src.obs_control",
         "src.obs_dialog",
         "src.obs_websocket_manager",

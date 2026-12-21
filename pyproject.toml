@@ -18,6 +18,7 @@ dependencies = [
     # external icuuc.dll in this environment, which breaks QtCore/QtGui import.
     "pyside6>=6.9,<6.10",
     "websockets>=16.0",
+    "stream-helper-core[websocket,updates] @ https://github.com/dj-kata/stream_helper_core/archive/1d0a67dbd5f4d76e40e65eca39fc66528a8fefa6.tar.gz",
     "spoutgl==0.1.1; sys_platform == 'win32' and platform_machine == 'AMD64' and python_version < '3.14'",
 ]
 
