@@ -63,3 +63,32 @@ Windowsの検証用Artifactは統合ブランチのActionsのみが生成しま�
 
 実行環境にホスト側の資格情報を置く必要がある場合は
 [ビルドと認証情報の分離](package-credentials.md)を参照してください。
+
+### CI Artifactから確認する場合
+
+[Windows統合ビルドの実行一覧](https://github.com/dj-kata/sdvx_helper/actions/workflows/windows-validation.yml)
+で対象コミットの成功を確認し、Artifactを新しい検証用フォルダへ展開してください。
+同梱のZIPから取り出したexeの隣にある `validation-revision.txt` が対象コミットと
+一致することを確認します。配布物に設定・DB・認証ファイルは含みません。
+
+既存のHelperを閉じてから、展開先で次を実行します。既にあるフォルダを上書きせず、
+起動後に検証版の設定だけで開発者向けAPIを有効にしてください。
+
+```powershell
+$PreviousProfile = $env:SDVX_PLAY_SCORE_CALIBRATION
+try {
+    $env:SDVX_PLAY_SCORE_CALIBRATION = (Resolve-Path '.\validation-profile.json').Path
+    Start-Process -FilePath '.\sdvx_helper.exe' -WorkingDirectory (Get-Location).Path
+} finally { $env:SDVX_PLAY_SCORE_CALIBRATION = $PreviousProfile }
+```
+
+ソースの検証ワークツリーから、検証版に設定したポート（例は8770）と、
+未作成のローカルログパスを指定して受信します。
+
+```powershell
+$RunId = [Guid]::NewGuid().ToString('N')
+$Log = Join-Path $env:TEMP "sdvx-$RunId-events.jsonl"
+$Summary = Join-Path $env:TEMP "sdvx-$RunId-summary.json"
+uv run --isolated --locked --python 3.12 python -X utf8 -B -m misc.verify_r12_live --port 8770 --log $Log --summary $Summary
+```
+簡単にビルド・起動・収録まで行う場合は、上記の `Invoke-SdvxValidation.ps1` を使ってください。
