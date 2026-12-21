@@ -1,6 +1,7 @@
 sdvx_*er/*
 dist/*
 build*
+/.sdvx-package.*/
 to_bin/*
 *.spec
 *.log

@@ -1,6 +1,7 @@
 """更新対象の選択とプレリリース設定を検証する。"""
 
 from collections import deque
+from contextlib import ExitStack
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -251,7 +252,7 @@ class VerifiedDownloadTests(unittest.TestCase):
                     values = []
                     var.return_value.set.side_effect = values.append
                     var.return_value.get.side_effect = lambda: bool(values)
-                    self.assertFalse(self.updater.prepare_update(self.tag_url))
+                    self.assertFalse(self.updater.prepare_update(self.tag_url, "1.7.0"))
                 self.assertEqual(installed.read_text(encoding="utf-8"), "1.6.0")
                 self.assertFalse(self.updater.temp_dir.exists())
                 unpack.assert_not_called()
@@ -274,10 +275,76 @@ class VerifiedDownloadTests(unittest.TestCase):
             values = []
             var.return_value.set.side_effect = values.append
             var.return_value.get.side_effect = lambda: bool(values)
-            self.assertTrue(self.updater.prepare_update(self.tag_url))
+            self.assertTrue(self.updater.prepare_update(self.tag_url, "1.7.0"))
         unpack.assert_called_once()
         restart.assert_called_once()
         launch.assert_called_once()
         self.assertEqual(installed.read_text(encoding="utf-8"), "1.6.0")
         staged = self.updater.temp_dir / "sdvx_helper" / installed.name
         self.assertEqual(staged.read_text(encoding="utf-8"), "1.7.0")
+
+
+    def test_selected_release_tag_must_match_zip_version_before_scheduling(self):
+        fixtures = (
+            ("equivalent", "1.7.0\n", True),
+            ("mismatch", "v.1.6.0", False),
+            ("missing", None, False),
+            ("empty", "  \r\n", False),
+            ("malformed", "1.7.0\nnot a version", False),
+            ("invalid_utf8", b"\xff", False),
+        )
+        for name, archive_version, accepted in fixtures:
+            with self.subTest(name=name), TemporaryDirectory() as case, ExitStack() as stack:
+                base = Path(case)
+                installed = base / "version.txt"
+                installed.write_text("1.6.0", encoding="utf-8")
+                exe = base / "sdvx_helper.exe"
+                exe.write_bytes(b"installed")
+                data = BytesIO()
+                with ZipFile(data, "w") as archive:
+                    archive.writestr("sdvx_helper/sdvx_helper.exe", b"replacement")
+                    archive.writestr("sdvx_helper/lib/item", b"fixture")
+                    if archive_version is not None:
+                        archive.writestr("sdvx_helper/version.txt", archive_version)
+                payload = data.getvalue()
+                metadata = release("v.1.7.0")
+                metadata["assets"][0]["digest"] = "sha256:" + sha256(payload).hexdigest()
+                self.get.return_value.json.return_value = metadata
+                self.get.reset_mock()
+                self.response.iter_content.return_value = [payload]
+                updater = GitHubUpdater(
+                    "dj-kata", "sdvx_helper", "sdvx_helper", "1.6.0",
+                    main_exe_name=exe.name,
+                )
+                updater.base_dir = base
+                fake_gui = FakeTk()
+                fake_gui.destroy = Mock()
+                updater.root = fake_gui
+                updater.status_var = Mock()
+                updater.progress_var = Mock()
+                stack.enter_context(patch.object(updater, "create_gui"))
+                stack.enter_context(patch.object(updater, "confirm_update", return_value=True))
+                stack.enter_context(patch("src.update.sys")).platform = "win32"
+                stack.enter_context(patch("src.update.subprocess.CREATE_NEW_CONSOLE", 16, create=True))
+                var = stack.enter_context(patch("src.update.tk.BooleanVar"))
+                states = []
+                var.return_value.set.side_effect = states.append
+                var.return_value.get.side_effect = lambda: bool(states)
+                error = stack.enter_context(patch("src.update.messagebox.showerror"))
+                restart = stack.enter_context(patch.object(
+                    updater, "create_restart_script", wraps=updater.create_restart_script,
+                ))
+                launch = stack.enter_context(patch("src.update.subprocess.Popen"))
+
+                self.assertIs(updater.check_and_update(), accepted)
+                self.assertEqual([call.args[0] for call in self.get.call_args_list], [
+                    "https://api.github.com/repos/dj-kata/sdvx_helper/releases/latest",
+                    metadata["assets"][0]["browser_download_url"],
+                ])
+                self.assertEqual(restart.call_count, int(accepted))
+                self.assertEqual(launch.call_count, int(accepted))
+                self.assertEqual(error.call_count, int(not accepted))
+                self.assertEqual((base / "restart_update.bat").exists(), accepted)
+                self.assertEqual(updater.temp_dir.exists(), accepted)
+                self.assertEqual(installed.read_text(encoding="utf-8"), "1.6.0")
+                self.assertEqual(exe.read_bytes(), b"installed")

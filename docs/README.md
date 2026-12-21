@@ -48,4 +48,4 @@ Windows x64 でソースから起動する場合は Windows 版 uv で `uv sync 
 
 `.env.sample` にある難易度別の `SDVX_HELPER_UNKNOWN_JACKET_RESULT_*_WEBHOOK_URL` を `.env` に設定すると、曲名を認識できなかったリザルトを対応する Discord Webhook へ送信します。スコアビューワの編集モードから、未認識または曲の登録済みハッシュに一致しないジャケットを登録すると、`SDVX_HELPER_MISSING_JACKET_HASH_EDIT_WEBHOOK_URL` に送信します。空欄の通知先は無効です。
 
-配布版で設定する場合は、実行ファイルの横に `.env` を置きます。開発用の `make build-sync` は、ビルド元の `.env` から通知先だけを `jacket_webhooks.env` に書き出し、同期先の実行ファイルの横へ配置します。その場所の `.env` に同じキーがある場合は、空欄を含め `.env` の値が優先されます。公開用 ZIP に通知先ファイルは入りません。
+配布版で設定する場合は、実行ファイルの横に `.env` を置きます。開発用の `make build-sync` は私有ファイルをコピーしないため、同期先への通知設定は必要に応じて手動で行います。その場所の `.env` に同じキーがある場合は、空欄を含め `.env` の値が優先されます。公開用 ZIP に通知先ファイルは入りません。

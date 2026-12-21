@@ -12,36 +12,36 @@ SYNC_DEST ?=
 windows_uv = $(if $(strip $(WUV)),"$(WUV)",$(error WUV is not set. Set the Windows uv.exe path in .env))
 main_file_name := sdvx_helper
 project_name := sdvx_helper
-target := $(project_name)/.built
 target_zip := $(project_name).zip
-webhook_settings := build/jacket_webhooks.env
-srcs := $(wildcard *.py *.pyw src/*.py misc/*.py)
-assets := $(wildcard template/* resources/*)
 
-.PHONY: all top build-sync test run edit dist clean
+.PHONY: all top $(target_zip) build-sync test run edit dist clean
 
 all top: $(target_zip)
 
-$(target_zip): $(target)
-	@rm -f "$@"
-	$(ZIP) "$@" "$(project_name)"
-
-# 成功したビルドだけをキャッシュし、ZIPと同期で共用する。
-$(target): Makefile $(srcs) $(assets) version.txt pyproject.toml uv.lock .python-version $(wildcard .env)
-	@rm -rf "$(project_name)"
-	$(windows_uv) run $(UV_RUN_FLAGS) setup.py build
-	@rm -f $(project_name)/lib/PySide6/Qt6WebEngine*.dll
-	@rm -rf "$(project_name)/log"
-	@rm -f $(project_name)/*.json
-	@touch "$(target)"
-
-build-sync:
-	@test -n "$(strip $(SYNC_DEST))" || { echo "SYNC_DEST に同期先の親ディレクトリを指定してください (.env)。" >&2; exit 1; }
-	+$(MAKE) all
-	@$(windows_uv) run $(UV_RUN_FLAGS) python -m src.jacket_webhook_config
-	@mkdir -p -- "$(SYNC_DEST)"
-	$(RSYNC) -av --exclude='/.built' -- "$(project_name)/" "$(SYNC_DEST)/$(project_name)/"
-	$(RSYNC) -a -- "$(webhook_settings)" "$(SYNC_DEST)/$(project_name)/"
+# Always freeze into a fresh stage. The previous runtime folder and public
+# ZIP are not inputs, even when they contain a legacy .built stamp.
+# Create the stage beside the ZIP so the final rename is on one filesystem.
+$(target_zip) build-sync dist:
+	@set -eu; \
+	if [ "$@" = build-sync ] && [ -z "$(strip $(SYNC_DEST))" ]; then \
+		echo "SYNC_DEST に同期先の親ディレクトリを指定してください (.env)。" >&2; exit 1; \
+	fi; \
+	stage=$$(mktemp -d .sdvx-package.XXXXXX); \
+	trap 'rm -rf -- "$$stage"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	app="$$stage/$(project_name)"; \
+	$(windows_uv) run $(UV_RUN_FLAGS) setup.py build_exe --build-exe="$$app"; \
+	rm -f "$$app"/lib/PySide6/Qt6WebEngine*.dll; \
+	(cd "$$stage" && $(ZIP) "$(target_zip)" "$(project_name)"); \
+	test -s "$$stage/$(target_zip)"; \
+	if [ "$@" = build-sync ]; then \
+		mkdir -p -- "$(SYNC_DEST)/$(project_name)"; \
+		$(RSYNC) -av -- "$$app/" "$(SYNC_DEST)/$(project_name)/"; \
+	elif [ "$@" = dist ]; then \
+		mkdir -p to_bin; \
+		cp -a html version.txt "$$app"/*.exe to_bin/; \
+	fi; \
+	mv -fT -- "$$stage/$(target_zip)" "$(target_zip)"
 
 test:
 	$(windows_uv) run $(UV_RUN_FLAGS) python -B -m unittest discover -s misc
@@ -52,11 +52,5 @@ run:
 edit:
 	$(windows_uv) run -m misc.manage_db --gui
 
-dist:
-	@cp -a html to_bin/
-	@cp -a version.txt to_bin/
-	@cp -a $(project_name)/*.exe to_bin/
-
 clean:
-	@rm -f "$(target)"
 	@rm -rf __pycache__
