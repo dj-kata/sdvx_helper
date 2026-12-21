@@ -293,6 +293,28 @@ class PlayScoreReaderTests(unittest.TestCase):
 
 
 class PlayScoreVerifierTests(unittest.TestCase):
+    def test_verifier_uses_the_same_canonical_root_as_the_image(self):
+        with TemporaryDirectory() as temporary:
+            images = Path(temporary)
+            (images / "nested").mkdir()
+            # A lexical alias reproduces the discrepancy seen when Windows
+            # resolves a temp folder to its long or canonical directory name.
+            root_alias = images / "nested" / ".."
+            calibration = synthetic_calibration()
+            expected = [
+                ExpectedFrame("normal.png", "n", 0, "score", 0, 0),
+                ExpectedFrame("ex.png", "e", 0, "ex_score", 5, 8),
+            ]
+            synthetic_frame(calibration, "score", "0", "0").save(images / "normal.png")
+            synthetic_frame(calibration, "ex_score", "5", "8").save(images / "ex.png")
+            outputs = []
+            self.assertTrue(evaluate(root_alias, expected, PlayScoreReader(calibration),
+                                     lambda frame, _: (frame, "play"), outputs.append))
+            reports = list(map(json.loads, outputs))
+            self.assertEqual([r["status"] for r in reports[:-1]], ["correct", "correct"])
+            self.assertEqual([r["published_status"] for r in reports[:-1]], ["correct", "correct"])
+            self.assertTrue(reports[-1]["accepted"])
+
     def test_keeps_missing_in_denominator_and_does_not_pass_all_missing(self):
         with TemporaryDirectory() as temporary:
             images = Path(temporary)
