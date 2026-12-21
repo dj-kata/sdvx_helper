@@ -121,6 +121,7 @@ build_exe_options = {
         "src.official_csv_import",
         "src.logger",
         "src.main_window",
+        "stream_helper_core.network_info",
         "src.mobile_http_server",
         "stream_helper_core.logging_utils",
         "stream_helper_core.http_response",
