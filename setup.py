@@ -4,7 +4,6 @@ SDVX Helper - cx_Freeze build settings.
 
 import sys
 import shutil
-import os
 import platform
 from importlib.util import find_spec
 from pathlib import Path
@@ -12,16 +11,21 @@ from pathlib import Path
 from cx_Freeze import Executable, setup
 from cx_Freeze.command.build_exe import build_exe as cx_build_exe
 
-from src.jacket_webhook_config import stage_webhook_settings
-
-
 PROJECT_NAME = "sdvx_helper"
 ENTRY_POINT = "sdvx_helper.pyw"
 EXE_NAME = "sdvx_helper.exe" if sys.platform == "win32" else "sdvx_helper"
 BUILD_DIR = "sdvx_helper"
 FREEZE_BUILD_DIR = "build/sdvx_helper_freeze"
 ICON_FILE = Path("src/icon.ico")
-HMAC_KEY_ENV_NAME = "maya2_key"
+# Optional locally provisioned Python modules must not be frozen even if
+# cx_Freeze follows their imports in source-mode fallback code.
+LOCAL_SECRET_MODULES = ("src.portal_secret", "src.credentials", "src.credentials_encrypted")
+PRIVATE_OUTPUT_NAMES = frozenset({
+    ".env", "portal_secret.txt", "jacket_webhooks.env", "config.json", "params_secret.py",
+    "sdvx_helper.db", "sdvx_helper.db-wal", "sdvx_helper.db-shm",
+    *(module.rsplit(".", 1)[-1] + extension
+      for module in LOCAL_SECRET_MODULES for extension in (".py", ".pyc")),
+})
 
 
 def add_if_exists(include_files: list[tuple[str, str]], src: str, dst: str) -> None:
@@ -30,39 +34,15 @@ def add_if_exists(include_files: list[tuple[str, str]], src: str, dst: str) -> N
         include_files.append((str(path), dst))
 
 
-def read_dotenv_value(name: str, path: Path = Path(".env")) -> str:
-    if not path.exists():
-        return ""
-
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        if key.strip() != name:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        return value
-    return ""
-
-
-def add_portal_secret_if_available(include_files: list[tuple[str, str]]) -> None:
-    key = os.environ.get(HMAC_KEY_ENV_NAME, "").strip() or read_dotenv_value(
-        HMAC_KEY_ENV_NAME
-    )
-    if not key:
-        print(
-            "Warning: maya2_key is not set. "
-            "Portal score upload will be disabled in this build."
+def assert_private_files_absent(directory: Path) -> None:
+    """Reject contaminated output without reading values or deleting user data."""
+    if directory.is_dir() and any(
+        member.name.casefold() in PRIVATE_OUTPUT_NAMES for member in directory.rglob("*")
+    ):
+        raise RuntimeError(
+            f"Private files found under {directory}. Use a fresh output directory; "
+            "keep credentials and app data in a separate local runtime directory."
         )
-        return
-
-    secret_path = Path("build/portal_secret.txt")
-    secret_path.parent.mkdir(parents=True, exist_ok=True)
-    secret_path.write_text(f"{key}\n", encoding="utf-8")
-    include_files.append((str(secret_path), "portal_secret.txt"))
 
 
 include_files: list[tuple[str, str]] = []
@@ -98,7 +78,6 @@ add_if_exists(include_files, "LICENSE", "LICENSE")
 add_if_exists(include_files, "README.md", "README.md")
 add_if_exists(include_files, "en_README.md", "en_README.md")
 add_if_exists(include_files, str(ICON_FILE), str(ICON_FILE))
-add_portal_secret_if_available(include_files)
 
 # The wheel loads Spout.dll from beside its native extension on Windows.
 spout_package = []
@@ -120,7 +99,6 @@ build_exe_options = {
         "PySide6.QtWidgets",
         "PIL",
         "bs4",
-        "google.cloud.storage",
         "imagehash",
         "keyboard",
         "numpy",
@@ -134,7 +112,6 @@ build_exe_options = {
         "src.classes",
         "src.config",
         "src.config_dialog",
-        "src.credentials_loader",
         "src.database_sqlite",
         "src.define",
         "src.direct_window_capture",
@@ -161,7 +138,6 @@ build_exe_options = {
         "src.screen_layout",
         "src.screen_reader",
         "src.songinfo",
-        "src.storage",
         "src.spout_capture",
         "src.summary_generator",
         "src.ui_en",
@@ -171,6 +147,7 @@ build_exe_options = {
         "src.websocket_server",
     ],
     "excludes": [
+        *LOCAL_SECRET_MODULES,
         "matplotlib",
         "pandas",
         "pip",
@@ -206,16 +183,22 @@ class build_exe(cx_build_exe):
     """Build in a clean staging directory, then copy into sdvx_helper/."""
 
     def run(self) -> None:
-        super().run()
         src = Path(FREEZE_BUILD_DIR)
+        dst = Path(BUILD_DIR)
+        # Previously a build could put a portal key in both trees. Do not
+        # copy or erase anything if the caller points us at an old output.
+        assert_private_files_absent(src)
+        assert_private_files_absent(dst)
+        for resource_dir in ("resources", "template"):
+            assert_private_files_absent(Path(resource_dir))
+        super().run()
+        assert_private_files_absent(src)
         if spout_package:
             package = src / "lib" / "SpoutGL"
             if not (package / "Spout.dll").is_file() or not any(package.glob("_spoutgl*.pyd")):
                 raise RuntimeError("ビルド出力に SpoutGL の DLL または拡張モジュールがありません。")
-        dst = Path(BUILD_DIR)
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src, dst, dirs_exist_ok=True)
-        stage_webhook_settings(Path(".env"), Path("build"))
 
 
 executables = [

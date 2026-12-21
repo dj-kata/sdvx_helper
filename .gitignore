@@ -17,6 +17,8 @@ jackets/*
 log/*
 params_secret.py
 src/portal_secret.py
+src/credentials.py
+src/credentials_encrypted.py
 portal_secret.txt
 out/*
 debug/*
