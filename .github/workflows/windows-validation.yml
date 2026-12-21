@@ -54,6 +54,8 @@ jobs:
           }
           $zip = Join-Path $env:RUNNER_TEMP 'sdvx_helper_win64_validation.zip'
           Compress-Archive -LiteralPath $env:APP_PATH -DestinationPath $zip
+          uv run --isolated --locked --python 3.12 python -B misc/verify_windows_artifact.py $zip $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed; nothing was uploaded.' }
           "archive_path=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
