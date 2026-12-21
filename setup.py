@@ -143,6 +143,7 @@ build_exe_options = {
         "src.ui_en",
         "src.ui_jp",
         "src.update",
+        "stream_helper_core.github_update",
         "src.volforce",
         "src.websocket_server",
     ],
