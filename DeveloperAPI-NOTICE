@@ -1,0 +1,8 @@
+This project contains developer API transport code derived from
+dj-kata/inf_daken_counter_obsw, commit
+4ca1d872e8505f29dfa3a81fe16325e6e596be4c, src/developer_api_transport.py.
+Copyright the contributors of dj-kata/inf_daken_counter_obsw.
+Source: https://github.com/dj-kata/inf_daken_counter_obsw
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+The protocol transport is reused; SDVX-specific state, score and result
+handling are implemented separately in this project.

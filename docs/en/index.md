@@ -13,5 +13,6 @@ Start with [Installation](install.md) and [Game capture](capture.md). You can re
 | Review scores on my phone, combine screenshots or share a result on X | [Mobile score viewer](mobile.md) |
 | Check personal bests, import scores or compare rivals | [Score Viewer, CSV imports and rivals](scores.md) |
 | Check for a new version | [Updates](releases.md) |
+| Subscribe to screen state and confirmed results from another app | [Local Developer API](developer-api.md) |
 
 To report a problem or suggest a feature, visit [GitHub Issues](https://github.com/dj-kata/sdvx_helper/issues).

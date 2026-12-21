@@ -411,6 +411,20 @@ class ConfigDialog(QDialog):
 
         layout.addWidget(other_group)
 
+        developer_api_group = QGroupBox(self.ui.feature.developer_api_group)
+        developer_api_layout = QFormLayout(developer_api_group)
+        self.developer_api_enabled_check = QCheckBox(self.ui.feature.developer_api_enabled)
+        developer_api_layout.addRow(self.developer_api_enabled_check)
+        self.developer_api_port_spin = QSpinBox()
+        self.developer_api_port_spin.setRange(1, 65535)
+        self.developer_api_port_spin.setEnabled(False)
+        self.developer_api_enabled_check.toggled.connect(self.developer_api_port_spin.setEnabled)
+        developer_api_layout.addRow(self.ui.feature.developer_api_port, self.developer_api_port_spin)
+        api_help = QLabel(self.ui.feature.developer_api_help)
+        api_help.setWordWrap(True)
+        developer_api_layout.addRow(api_help)
+        layout.addWidget(developer_api_group)
+
         csv_group = QGroupBox(self.ui.feature.csv_group)
         csv_layout = QFormLayout()
         csv_group.setLayout(csv_layout)
@@ -1350,6 +1364,8 @@ class ConfigDialog(QDialog):
         )
 
         self._load_mobile_score_server_interfaces()
+        self.developer_api_enabled_check.setChecked(self.config.developer_api_enabled)
+        self.developer_api_port_spin.setValue(self.config.developer_api_port)
 
         self.image_save_path_edit.setText(self.config.image_save_path)
         self.autosave_image_check.setChecked(self.config.autosave_image)
@@ -1435,6 +1451,8 @@ class ConfigDialog(QDialog):
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
         self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()
+        self.config.developer_api_enabled = self.developer_api_enabled_check.isChecked()
+        self.config.developer_api_port = self.developer_api_port_spin.value()
 
         try:
             port = int(self.websocket_data_port_edit.text())

@@ -1,11 +1,19 @@
 import logging
 import os
 import sys
-from logging.handlers import RotatingFileHandler
+from threading import RLock
+
+from stream_helper_core.logging_utils import attach_rotating_file_handler
 
 # ログ保存ディレクトリの作成
 LOG_DIR = "log"
 os.makedirs(LOG_DIR, exist_ok=True)
+
+_FORMATTER = logging.Formatter(
+    '[%(asctime)s] [%(levelname)s] %(filename)s:%(lineno)d:%(funcName)s - %(message)s'
+)
+_INIT_LOCK = RLock()
+
 
 def get_logger(name=None):
     '''
@@ -43,26 +51,16 @@ def get_logger(name=None):
     # 親loggerへの伝播を無効化（重複ログを防ぐ）
     logger.propagate = False
 
-    # 既にハンドラがある場合は追加しない（二重出力を防ぐ）
-    if not logger.handlers:
-        # ログフォーマットの設定
-        # 時刻, レベル, ファイル名:行数, 関数名, メッセージ
-        formatter = logging.Formatter(
-            '[%(asctime)s] [%(levelname)s] %(filename)s:%(lineno)d:%(funcName)s - %(message)s'
+    # 別名のロガーでも、同じファイルを二重に開かない。
+    with _INIT_LOCK:
+        attach_rotating_file_handler(
+            logger, log_file, max_bytes=2 * 1024 * 1024, backup_count=3,
+            encoding="utf-8", formatter=_FORMATTER,
         )
-
-        # ファイル出力設定 (2MB制限, 3世代までバックアップ)
-        file_handler = RotatingFileHandler(
-            log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8'
-        )
-        file_handler.setFormatter(formatter)
-
-        # コンソール出力設定（デバッグ中に便利）
-        stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(formatter)
-
-        logger.addHandler(file_handler)
-        logger.addHandler(stream_handler)
+        if not any(type(handler) is logging.StreamHandler for handler in logger.handlers):
+            stream_handler = logging.StreamHandler()
+            stream_handler.setFormatter(_FORMATTER)
+            logger.addHandler(stream_handler)
 
     return logger
 

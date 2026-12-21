@@ -1,0 +1,104 @@
+# Local Developer API v1
+
+Other processes on the same PC can subscribe to the screen state, selected chart, play state, and saved results from SDVX Helper. A match client can consume this data, but the display mode is not a scoring rule. Comparing charts, synchronizing players, calculating match outcomes, and forwarding data to a remote server are the external app's responsibilities. The values are observations of the game screen, not official game data.
+
+**S2b validation build:** The reader can distinguish main display modes using a calibration for each mode, but no profile is bundled as it has not been verified on actual game screens. By default live scores and the observation time are `null` and all validity flags are `false`. Saved result notifications still work.
+
+For evaluation with your own verified two-mode JSON calibration, set the local file path in `SDVX_PLAY_SCORE_CALIBRATION` in the terminal that launches SDVX Helper before starting the API. Calibrate the markers, score locations and digit references independently for each display mode. Missing or invalid calibration disables live reading. Synthetic success is not game coverage. To compare images, run `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json`.
+
+## Setup and connection
+
+In settings, enable Developer API, choose a port (1–65535), and save. The API is off by default; its default port is 8770. Disabling the API or changing its port disconnects existing clients. If the port is in use, only the API fails to start; it does not switch to another port or the LAN.
+
+~~~text
+ws://127.0.0.1:8770/api/v1?topics=screen,select,play,result
+~~~
+
+- The listener is IPv4 loopback only and read-only. There is no authentication: other local processes can connect. Do not expose it externally through port forwarding.
+- Clients must omit the Origin header. Browsers, the literal `null` Origin and website Origins are rejected.
+- Only `/api/v1` is accepted. Omit `topics` to subscribe to all four. Empty, duplicate or unknown topics, repeated `topics` parameters and unknown query parameters are rejected before application data is sent.
+- A snapshot for the subscribed topics is sent on connect. To request it again, send one JSON text message `{"type":"request_snapshot"}` of at most 256 characters, at least 0.5 seconds between requests. Binary messages, extra fields and write commands are not accepted. Invalid requests affect only the connection that sent them.
+- This API is separate from the OBS connection (default 4444), OBS template WebSocket (8767, six topics), mobile HTTP (8787) and the INFINITAS counter's API (8769). If two apps use the same legacy template or mobile port, configure those services as before.
+
+### Try the Python client
+
+Start SDVX Helper with the API enabled, then run from the repository root in a separate terminal. Stop with Ctrl+C.
+
+~~~powershell
+uv run --isolated --locked --python 3.12 python misc/developer_api_client.py --port 8770 --topics play result
+~~~
+
+Omit `--topics` to receive all four. Pass `--request-snapshot` to request one extra snapshot on connection. You can see the initial state even when the game is not running.
+
+## Common fields
+
+Each message is one UTF-8 JSON text frame.
+
+| Field | Type and meaning |
+| --- | --- |
+| `version` | Integer `1`. |
+| `type` | `screen`, `select`, `play` or `result`. |
+| `session_id` | Opaque string, changes on startup or API restart. |
+| `play_id` | Identifier within this session. Retrying a chart produces a new ID. `null` if unrelated or unknown. |
+| `sequence` | Positive integer increasing per session and topic. |
+| `timestamp_ms` | Publication time in Unix milliseconds. Snapshots preserve the original sequence and timestamp. |
+| `data` | Topic-specific object, described below. |
+
+The play sequence can have gaps. After the last subscriber disconnects, invalidating the previous observation uses a new number; re-sending the same state keeps its number.
+
+### `screen` and `select`
+
+~~~json
+{"version":1,"type":"screen","session_id":"s-demo","play_id":null,"sequence":4,"timestamp_ms":1797800379000,"data":{"mode":"detect","capture_ready":true,"score_display":null}}
+~~~
+
+~~~json
+{"version":1,"type":"select","session_id":"s-demo","play_id":null,"sequence":5,"timestamp_ms":1797800379500,"data":{"music":{"title":"Sample Song","difficulty":"EXH","level":16,"source":"detect"}}}
+~~~
+
+`mode` is `init` (unclassified), `select`, `detect` (chart information after selection), `play` or `result`. `capture_ready=false` indicates unavailable capture. Standard and EX result screens both report `result`; their `score_display` values are `score` or `ex_score`, with `null` for unknown or not applicable.
+
+`music` contains the string `title` and `difficulty` (`NOV / ADV / EXH / MXM`). MXM identifies the fourth slot, not a guessed underlying chart type. `level` is an integer or `null`; `source` is `select / detect / result / fallback`. `music` is `null` if the title or difficulty could not be identified. Selection failures and leaving the screen clear the selection instead of keeping the previous chart. Match using title, difficulty and level; a key containing only title and difficulty does not distinguish all levels.
+
+### `play`
+
+Live values come from image recognition and can be unavailable. After a single high misread, a new rising series can correct the previous live value downward. Use `result` to settle matches or save final scores.
+
+~~~json
+{"version":1,"type":"play","session_id":"s-demo","play_id":"s-demo-3","sequence":1,"timestamp_ms":1797800380000,"data":{"active":true,"music":{"title":"Sample Song","difficulty":"EXH","level":16,"source":"detect"},"score_display":null,"score":null,"ex_score":null,"score_valid":false,"ex_score_valid":false,"valid":false,"observed_at_ms":null}}
+~~~
+
+`active` identifies a play in progress. Start, end and state changes generate updates, and active plays produce a heartbeat about every two seconds. `music` is provisional; prefer the confirmed result when it is available.
+
+A held score jump is not accepted just because time passes while the reading stays flat or fluctuates slightly. A misread within the allowed range can still be published temporarily. Use saved results for final scores in both modes.
+
+When live recognition is available, show the standard score only for `active && score_valid` and EX only for `active && ex_score_valid`. `valid` is true only when both are valid. `score_display` describes the large number on screen, never the meaning of `score` (standard) or `ex_score` (EX). Scores are integers; a detected zero is not `null`. `observed_at_ms` is the capture time of a valid observation in Unix milliseconds, not refreshed by replay or a heartbeat.
+
+For an EX gameplay HUD without a standard-score field, explicitly set `modes.ex_score.score` to `null` in the calibration JSON. The reader skips that field and does not count it as a digit error. It does not substitute the MAX difference, maximum chain, a previous value, or an estimate. The main EX field is required. Use separate gameplay captures to check whether the standard HUD has a secondary score. Existing synthetic calibrations that define both fields still work.
+
+Example excerpt from `data` when EX zero is recognized. Check `active && ex_score_valid` and observation freshness, not `valid`, for EX-only display. If EX cannot be read, `ex_score` and `observed_at_ms` are `null` and all validity flags are false. An unknown display mode also sets `score_display` to `null`. Confirmed results continue to use the values successfully saved by the app.
+
+```json
+{"active":true,"score_display":"ex_score","score":null,"score_valid":false,"ex_score":0,"ex_score_valid":true,"valid":false,"observed_at_ms":1797800380100}
+```
+
+### `result`
+
+~~~json
+{"version":1,"type":"result","session_id":"s-demo","play_id":"s-demo-3","sequence":8,"timestamp_ms":1797800400123,"data":{"status":"confirmed","music":{"title":"Sample Song","difficulty":"EXH","level":16,"source":"result"},"score":9876543,"ex_score":5432,"lamp":"clear","grade":"AAA+","score_display":"ex_score","previous":{"score":9800000,"ex_score":null,"lamp":"played"},"updated":true,"chart_changed":false,"confirmation_sequence":8}}
+~~~
+
+- `status` is `inactive` (off the result screen), `pending` (recognition or save still pending), `confirmed` (game result row committed to the DB), or `unavailable` (no saved result that can be matched). Other result fields are `null` until confirmed.
+- `score` and `ex_score` are the saved standard and EX values, integers or `null`. They cannot be converted into one another. `lamp` is the SDVX lamp identifier; `grade` uses the app's existing calculation. `previous` is the personal best from before saving, if available; `updated` uses the app's existing update decision. `chart_changed` is a boolean only if both chart identities can be compared, otherwise `null`.
+- Switching between standard and EX display does not create another result. Missing chart identification, save failure, rejected duplicates, selection registration, F6/F7, CSV and past image imports, or saving/caching an image alone do not confirm new results. Confirmation starts only after a row from the game's result screen is saved.
+- `confirmation_sequence` is the original confirmation message's integer sequence and is unchanged when the same result is shown again. Snapshots represent the current screen, not a results history.
+
+## Reconnection, expiry, and confirmed values
+
+- Clear old display state and sequences when the session changes. Deduplicate by sequence per topic within a session; do not assume arrival order across topics. An unchanged snapshot can restore the display on reconnect.
+- Deduplicate committed results by `(session_id, data.confirmation_sequence)`, not the outer sequence alone. Replace a provisional score only with a confirmation for the **same session and same non-null play ID**. A null ID or a late confirmation for another play does not belong to the current play.
+- Hide live scores on invalid input, play end, capture loss, disconnect, or five seconds after the last valid observation. Repeated heartbeats with an unchanged observation do not extend this deadline. The example computes the remaining time from the observation on the same PC, then uses a monotonic clock for elapsed time. Clock synchronization across players is not required.
+- Slow connections may have intermediate updates coalesced or may be disconnected. Reconnect to retrieve the latest state. This is not replay of events missed while disconnected and does not provide exactly-once delivery.
+- Player names, internal DB row IDs, rivals, tokens, connection configuration, paths, images, jackets and webhook URLs are not sent. HTTP APIs, daily aggregates, write operations and remote match connections are out of scope.
+
+The verifier reports raw OCR separately from the values accepted by the production play state when replayed using CSV `play_id` and `elapsed_ms`. To pass its minimum check, both reports must have no incorrect values or input errors, plus at least one exact match with a non-null main score (including zero) for each display mode. Missing frames remain in the accuracy denominator. A pass alone is not sufficient: evaluate the standard and EX displays independently on plays not used for calibration.

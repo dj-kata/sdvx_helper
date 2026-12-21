@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
-import mimetypes
 import socket
 import threading
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+from stream_helper_core.http_response import HTTPResponseHandler
 
 from src.logger import get_logger
 
@@ -72,7 +72,7 @@ class MobileScoreHTTPServer:
         result_database = self.result_database
         stopping = self._stopping
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(HTTPResponseHandler):
             server_version = "SDVXHelperMobileHTTP/1.0"
 
             def log_message(self, format, *args):
@@ -80,7 +80,7 @@ class MobileScoreHTTPServer:
 
             def do_GET(self):
                 if stopping.is_set():
-                    self._safe_send_error(HTTPStatus.SERVICE_UNAVAILABLE, "server stopping")
+                    self.try_send_json_error(HTTPStatus.SERVICE_UNAVAILABLE, "server stopping")
                     return
 
                 parsed = urlparse(self.path)
@@ -89,22 +89,22 @@ class MobileScoreHTTPServer:
 
                 try:
                     if path == "/" or path == "/index.html":
-                        self._send_file(Path("template") / "mobile_score_viewer.html")
+                        self.send_file(Path("template") / "mobile_score_viewer.html")
                     elif path.startswith("/api/"):
                         self._handle_api(path, query)
                     elif path.startswith("/jackets/"):
-                        self._send_file(Path("jackets") / Path(path).name)
+                        self.send_file(Path("jackets") / Path(path).name)
                     elif path.startswith("/resources/"):
-                        self._send_file(Path("resources") / Path(path).name)
+                        self.send_file(Path("resources") / Path(path).name)
                     else:
-                        self._send_error(HTTPStatus.NOT_FOUND, "not found")
+                        self.send_json_error(HTTPStatus.NOT_FOUND, "not found")
                 except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                     logger.debug(f"HTTPクライアント切断: {path}")
                 except socket.timeout:
                     logger.debug(f"HTTPクライアントタイムアウト: {path}")
                 except Exception as e:
                     logger.error(f"スマホ向けHTTPリクエストエラー: {e}")
-                    self._safe_send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal error")
+                    self.try_send_json_error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal error")
 
             def _handle_api(self, path: str, query: dict[str, list[str]]):
                 lock = getattr(result_database, "_mobile_api_lock", None)
@@ -115,37 +115,37 @@ class MobileScoreHTTPServer:
 
             def _handle_api_unlocked(self, path: str, query: dict[str, list[str]]):
                 if path == "/api/folders":
-                    self._send_json(result_database.get_mobile_folders_data())
+                    self.send_json(result_database.get_mobile_folders_data())
                     return
                 if path.startswith("/api/folders/level/"):
                     level_text = path.rsplit("/", 1)[-1]
-                    self._send_json(result_database.get_mobile_level_folder_data(int(level_text)))
+                    self.send_json(result_database.get_mobile_level_folder_data(int(level_text)))
                     return
                 if path == "/api/folders/vf":
-                    self._send_json(result_database.get_mobile_vf_folder_data())
+                    self.send_json(result_database.get_mobile_vf_folder_data())
                     return
                 if path == "/api/folders/current":
-                    self._send_json(result_database.get_mobile_current_folder_data())
+                    self.send_json(result_database.get_mobile_current_folder_data())
                     return
                 if path == "/api/folders/saved-images":
-                    self._send_json(result_database.get_mobile_saved_images_data())
+                    self.send_json(result_database.get_mobile_saved_images_data())
                     return
                 if path == "/api/folders/receipt":
-                    self._send_json(result_database.get_mobile_receipt_data())
+                    self.send_json(result_database.get_mobile_receipt_data())
                     return
                 if path == "/api/history":
                     limit = int((query.get("limit") or ["200"])[0])
                     offset = int((query.get("offset") or ["0"])[0])
-                    self._send_json(result_database.get_mobile_history_data(limit, offset))
+                    self.send_json(result_database.get_mobile_history_data(limit, offset))
                     return
                 if path.startswith("/api/result-images/"):
                     image_id = path.rsplit("/", 1)[-1]
                     image_path = result_database.get_mobile_result_image_path(image_id)
                     if image_path is None:
-                        self._send_error(HTTPStatus.NOT_FOUND, "image not found")
+                        self.send_json_error(HTTPStatus.NOT_FOUND, "image not found")
                     else:
                         cache_control = "no-store" if image_id.startswith("session-") else "no-cache"
-                        self._send_file(image_path, cache_control=cache_control)
+                        self.send_file(image_path, cache_control=cache_control)
                     return
                 if path == "/api/combined-result-image":
                     image_ids = []
@@ -153,9 +153,9 @@ class MobileScoreHTTPServer:
                         image_ids.extend([item for item in value.split(",") if item])
                     body = result_database.generate_mobile_combined_result_image(image_ids)
                     if body is None:
-                        self._send_error(HTTPStatus.NOT_FOUND, "image not found")
+                        self.send_json_error(HTTPStatus.NOT_FOUND, "image not found")
                     else:
-                        self._send_body(
+                        self.send_body(
                             HTTPStatus.OK,
                             body,
                             "image/jpeg",
@@ -163,7 +163,7 @@ class MobileScoreHTTPServer:
                         )
                     return
                 if path == "/api/receipt-images/v2":
-                    self._send_body(
+                    self.send_body(
                         HTTPStatus.OK,
                         result_database.generate_mobile_v2_receipt_image(),
                         "image/png",
@@ -171,65 +171,16 @@ class MobileScoreHTTPServer:
                     )
                     return
                 if path == "/api/receipt-images/v1":
-                    self._send_file(Path("out") / "summary_full.png", cache_control="no-store")
+                    self.send_file(Path("out") / "summary_full.png", cache_control="no-store")
                     return
                 if path.startswith("/api/charts/"):
                     chart_id = path.rsplit("/", 1)[-1]
                     data = result_database.get_mobile_chart_detail_data(chart_id)
                     if data is None:
-                        self._send_error(HTTPStatus.NOT_FOUND, "chart not found")
+                        self.send_json_error(HTTPStatus.NOT_FOUND, "chart not found")
                     else:
-                        self._send_json(data)
+                        self.send_json(data)
                     return
-                self._send_error(HTTPStatus.NOT_FOUND, "api not found")
-
-            def _send_json(self, data: dict):
-                body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                self._send_body(
-                    HTTPStatus.OK,
-                    body,
-                    "application/json; charset=utf-8",
-                    cache_control="no-store",
-                )
-
-            def _send_file(self, path: Path, *, cache_control: str = "no-cache"):
-                if not path.exists() or not path.is_file():
-                    self._send_error(HTTPStatus.NOT_FOUND, "file not found")
-                    return
-                body = path.read_bytes()
-                content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-                if path.suffix.lower() == ".html":
-                    content_type = "text/html; charset=utf-8"
-                self._send_body(
-                    HTTPStatus.OK,
-                    body,
-                    content_type,
-                    cache_control=cache_control,
-                )
-
-            def _send_error(self, status: HTTPStatus, message: str):
-                body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
-                self._send_body(status, body, "application/json; charset=utf-8")
-
-            def _safe_send_error(self, status: HTTPStatus, message: str):
-                try:
-                    self._send_error(status, message)
-                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-                    pass
-
-            def _send_body(
-                self,
-                status: HTTPStatus,
-                body: bytes,
-                content_type: str,
-                cache_control: str | None = None,
-            ):
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                if cache_control:
-                    self.send_header("Cache-Control", cache_control)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.send_json_error(HTTPStatus.NOT_FOUND, "api not found")
 
         return Handler
