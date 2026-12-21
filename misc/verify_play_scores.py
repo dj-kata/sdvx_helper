@@ -221,6 +221,9 @@ def _count_result(counts, expected, reading):
 
 
 def evaluate(images: Path, expected_frames, reader: PlayScoreReader, normalize, emit=print) -> bool:
+    # Resolve both sides of the containment check (e.g. Windows temp paths
+    # may use short names, and library callers can supply a relative root).
+    images = images.resolve()
     by_mode = {mode: _empty_counts() for mode in (*MODES, "unknown")}
     published_by_mode = {mode: _empty_counts() for mode in by_mode}
     plays = {}
