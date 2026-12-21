@@ -7,6 +7,8 @@ import logging
 from time import monotonic, time_ns
 from uuid import uuid4
 
+from src.capture_identity import capture_input_key
+
 TOPICS = ("screen", "select", "play", "result")
 CAPTURE_GAP = 2.0
 # Spout observations took up to 4.699 s from detect exit to play.
@@ -133,33 +135,12 @@ class DeveloperApiState:
             self._result = None
             self._emit("result", _outcome("unavailable"), ordered=True)
 
-    @staticmethod
-    def _capture_key(config):
-        """Settings that select the pixels, not display or OBS control options."""
-        if isinstance(config, dict):
-            read = config.get
-        else:
-            def read(name, default=None):
-                return getattr(config, name, default)
-
-        def setting(name, default=""):
-            return str(read(name, default) or default).strip()
-
-        mode = read("capture_method", "direct_window")
-        if mode == "direct_window":
-            return mode, setting("direct_capture_exe").casefold(), setting("direct_capture_title").casefold()
-        if mode == "spout":
-            return mode, setting("spout_sender_name", "Spout_OBS_Filter") or "Spout_OBS_Filter"
-        return (mode, setting("websocket_host", "localhost").casefold(),
-                read("websocket_port", 4444), read("obs_scene_collection", ""),
-                read("monitor_source_name", ""))
-
     @_guard
     def sync_capture_input(self, config, previous_config=None, *, now=None):
-        current = self._capture_key(config)
+        current = capture_input_key(config)
         prior = self._capture_input_key
         if prior is None and previous_config is not None:
-            prior = self._capture_key(previous_config)
+            prior = capture_input_key(previous_config)
         self._capture_input_key = current
         if prior is None or prior == current:
             return
