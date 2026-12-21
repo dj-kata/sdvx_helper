@@ -2,7 +2,9 @@
 
 Other processes on the same PC can subscribe to the screen state, selected chart, play state, and saved results from SDVX Helper. A match client can consume this data, but the display mode is not a scoring rule. Comparing charts, synchronizing players, calculating match outcomes, and forwarding data to a remote server are the external app's responsibilities. The values are observations of the game screen, not official game data.
 
-S2a does not read scores during gameplay. Live values and observation time are `null`; validity flags are `false`. Saved results are available.
+**S2b validation build:** The fixed test profile passed replay of four independent Spout recordings (two standard and two EX). It does not activate automatically. By default, live values and observation time are `null` and validity flags are `false`; saved results are still available. The R12 chart handoff and non-Spout capture routes still need Windows verification.
+
+For evaluation with your own verified two-mode JSON calibration, set the local file path in `SDVX_PLAY_SCORE_CALIBRATION` in the terminal that launches SDVX Helper before starting the API. Calibrate the markers, score locations and digit references independently for each display mode. Missing or invalid calibration disables live reading. Synthetic success is not game coverage. To compare images, run `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json`.
 
 ## Setup and connection
 
@@ -60,12 +62,25 @@ The play sequence can have gaps. After the last subscriber disconnects, invalida
 
 ### `play`
 
+Live values come from image recognition and can be unavailable. After a single high misread, a new rising series can correct the previous live value downward. Use `result` to settle matches or save final scores.
+
 ~~~json
 {"version":1,"type":"play","session_id":"s-demo","play_id":"s-demo-3","sequence":1,"timestamp_ms":1797800380000,"data":{"active":true,"music":{"title":"Sample Song","difficulty":"EXH","level":16,"source":"detect"},"score_display":null,"score":null,"ex_score":null,"score_valid":false,"ex_score_valid":false,"valid":false,"observed_at_ms":null}}
 ~~~
 
 `active` identifies a play in progress. Start, end and state changes generate updates, and active plays produce a heartbeat about every two seconds. `music` is provisional; prefer the confirmed result when it is available.
 
+A held score jump is not accepted just because time passes while the reading stays flat or fluctuates slightly. A misread within the allowed range can still be published temporarily. Use saved results for final scores in both modes.
+
+When live recognition is available, show the standard score only for `active && score_valid` and EX only for `active && ex_score_valid`. `valid` is true only when both are valid. `score_display` describes the large number on screen, never the meaning of `score` (standard) or `ex_score` (EX). Scores are integers; a detected zero is not `null`. `observed_at_ms` is the capture time of a valid observation in Unix milliseconds, not refreshed by replay or a heartbeat.
+
+For an EX gameplay HUD without a standard-score field, explicitly set `modes.ex_score.score` to `null` in the calibration JSON. The reader skips that field and does not count it as a digit error. It does not substitute the MAX difference, maximum chain, a previous value, or an estimate. The main EX field is required. Use separate gameplay captures to check whether the standard HUD has a secondary score. Existing synthetic calibrations that define both fields still work.
+
+Example excerpt from `data` when EX zero is recognized. Check `active && ex_score_valid` and observation freshness, not `valid`, for EX-only display. If EX cannot be read, `ex_score` and `observed_at_ms` are `null` and all validity flags are false. An unknown display mode also sets `score_display` to `null`. Confirmed results continue to use the values successfully saved by the app.
+
+```json
+{"active":true,"score_display":"ex_score","score":null,"score_valid":false,"ex_score":0,"ex_score_valid":true,"valid":false,"observed_at_ms":1797800380100}
+```
 
 ### `result`
 
@@ -85,3 +100,5 @@ The play sequence can have gaps. After the last subscriber disconnects, invalida
 - Hide live scores on invalid input, play end, capture loss, disconnect, or five seconds after the last valid observation. Repeated heartbeats with an unchanged observation do not extend this deadline. The example computes the remaining time from the observation on the same PC, then uses a monotonic clock for elapsed time. Clock synchronization across players is not required.
 - Slow connections may have intermediate updates coalesced or may be disconnected. Reconnect to retrieve the latest state. This is not replay of events missed while disconnected and does not provide exactly-once delivery.
 - Player names, internal DB row IDs, rivals, tokens, connection configuration, paths, images, jackets and webhook URLs are not sent. HTTP APIs, daily aggregates, write operations and remote match connections are out of scope.
+
+The verifier reports raw OCR separately from the values accepted by the production play state when replayed using CSV `play_id` and `elapsed_ms`. To pass its minimum check, both reports must have no incorrect values or input errors, plus at least one exact match with a non-null main score (including zero) for each display mode. Missing frames remain in the accuracy denominator. A pass alone is not sufficient: evaluate the standard and EX displays independently on plays not used for calibration.

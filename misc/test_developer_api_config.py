@@ -51,6 +51,7 @@ class DeveloperApiLifecycleTests(TestCase):
         cls.window = runpy.run_path(str(path), run_name="test_developer_api_lifecycle")["MainWindow"]
 
     def setUp(self):
+        cls_no_calibration = self.window._configured_play_reader
         calibration = patch.dict("os.environ", {"SDVX_PLAY_SCORE_CALIBRATION": ""})
         calibration.start()
         self.addCleanup(calibration.stop)
@@ -62,6 +63,7 @@ class DeveloperApiLifecycleTests(TestCase):
             _developer_api_timer=None,
             _developer_api_closing=False,
             _developer_api_failed=Mock(),
+            _configured_play_reader=cls_no_calibration,
             _schedule_developer_api_poll=Mock(),
         )
         for name in ("_sync_developer_api", "_poll_developer_api", "_stop_developer_api"):

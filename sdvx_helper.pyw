@@ -9,7 +9,7 @@ import datetime
 from copy import deepcopy
 import io
 import traceback
-from time import monotonic
+from time import monotonic, time_ns
 import os
 from pathlib import Path
 
@@ -144,6 +144,7 @@ class MainWindow(MainWindowUI):
 
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
+        self._developer_play_reader = None
         self._developer_api_state = None
         self._developer_api_server = None
         self._developer_api_timer = None
@@ -832,6 +833,7 @@ class MainWindow(MainWindowUI):
 
             server = DeveloperApiServer(port)
             state = DeveloperApiState(server)
+            self._developer_play_reader = self._configured_play_reader()
             server.start(state.initial())
         except Exception as exc:
             self._developer_api_failed(port, str(exc))
@@ -839,6 +841,38 @@ class MainWindow(MainWindowUI):
         self._developer_api_server = server
         self._developer_api_state = state
         self._schedule_developer_api_poll()
+
+    @staticmethod
+    def _configured_play_reader():
+        path = os.environ.get("SDVX_PLAY_SCORE_CALIBRATION")
+        if not path:
+            return None
+        from src.play_score_reader import PlayScoreCalibration, PlayScoreReader
+
+        try:
+            return PlayScoreReader(PlayScoreCalibration.from_json(Path(path)))
+        except (OSError, ValueError, TypeError, KeyError):
+            logger.warning("ライブスコアの校正設定が無効です。ライブ値は配信しません")
+            return None
+
+    def _read_developer_play(self, api, fresh, sampled_at):
+        if not fresh or self._developer_play_reader is None:
+            return
+        generation = api.transport.play_generation()
+        if generation is None:
+            return
+        now = monotonic()
+        if sampled_at is None or not 0 <= now - sampled_at < 1.0:
+            api.observe_live(None, None, generation, now=now)
+            return
+        observed = time_ns() // 1_000_000 - int((now - sampled_at) * 1000)
+        image = (self.screen_reader.corrected_screen
+                 if self.screen_reader.get_orientation() is not None else None)
+        value = self._developer_play_reader.read(image)
+        finished = monotonic()
+        if finished - sampled_at >= 1.0:
+            value = None
+        api.observe_live(value, observed, generation, now=finished)
 
     def _schedule_developer_api_poll(self):
         # Use one coalescing timer, and only while an API bind/stop is pending.
@@ -895,7 +929,7 @@ class MainWindow(MainWindowUI):
             if api is not None:
                 token = self.obs_manager.capture_sample if track_spout else None
                 sampled_at = self.obs_manager.capture_sample_at if track_spout else capture_started
-                api.frame(True, token, sampled_at=sampled_at)
+                fresh = api.frame(True, token, sampled_at=sampled_at)
 
             self.screen_reader.update_screen(self.obs_manager.screen)
 
@@ -912,6 +946,9 @@ class MainWindow(MainWindowUI):
                 self._process_select()
             elif self.current_mode == detect_mode.detect:
                 self._process_detect()
+            elif self.current_mode == detect_mode.play:
+                if api is not None:
+                    self._read_developer_play(api, fresh, sampled_at)
             elif self.current_mode.is_result_screen():
                 self._process_result()
 
@@ -1049,10 +1086,13 @@ class MainWindow(MainWindowUI):
         else:
             logger.warning("detect切り出し失敗: read_detect_images returned None")
 
+        api = self.__dict__.get("_developer_api_state")
         data = self.screen_reader.read_from_detect()
         if not data:
             logger.warning("detect認識失敗: read_from_detect returned None")
             self.detect_read_done = True
+            if api is not None:
+                api.selection(source="detect")
             return
 
         title = data.get('title')
@@ -1061,6 +1101,8 @@ class MainWindow(MainWindowUI):
         if not title or diff is None:
             logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
             self.detect_read_done = True
+            if api is not None:
+                api.selection(source="detect")
             return
 
         self.current_title = title
@@ -1070,7 +1112,6 @@ class MainWindow(MainWindowUI):
         # OBSテキストに曲情報を書く
         info = self.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
-        api = self.__dict__.get("_developer_api_state")
         if api is not None:
             api.selection(title, diff, level, source="detect")
         lv_str = f"Lv.{level}" if level else ""

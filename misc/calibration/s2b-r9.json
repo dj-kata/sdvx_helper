@@ -1,0 +1,254 @@
+{
+  "version": 1,
+  "min_mode_margin": 5,
+  "modes": {
+    "score": {
+      "marker": {
+        "rect": [
+          926,
+          351,
+          64,
+          15
+        ],
+        "reference": "ffff83828283fefc",
+        "max_distance": 8,
+        "min_contrast": 35,
+        "min_mean_luminance": 209
+      },
+      "score": {
+        "groups": [
+          {
+            "rects": [
+              [
+                687,
+                393,
+                52,
+                51
+              ],
+              [
+                739,
+                393,
+                52,
+                51
+              ],
+              [
+                791,
+                393,
+                53,
+                51
+              ],
+              [
+                844,
+                393,
+                53,
+                51
+              ]
+            ],
+            "references": [
+              "1e1f434343427c78",
+              "0c1c0c0c0c0c0c0c",
+              "787e033b7f407f7e",
+              "7c7c023f3b037878",
+              "0c1c0646467f7e04",
+              "787f404c5e037e7c",
+              "007e407e7e437e30",
+              "7e7e0c0c1c183030",
+              "003f437f7f437e20",
+              "0c1e03437f033e3c"
+            ],
+            "luminance_threshold": 160,
+            "blank_max_luminance": 20,
+            "max_distance": 12,
+            "min_margin": 3,
+            "dim_zero": {
+              "threshold": 73,
+              "reference": "1e3f434343427c78"
+            }
+          },
+          {
+            "rects": [
+              [
+                898,
+                403,
+                41,
+                40
+              ],
+              [
+                939,
+                403,
+                41,
+                40
+              ],
+              [
+                980,
+                403,
+                41,
+                40
+              ],
+              [
+                1021,
+                403,
+                42,
+                40
+              ]
+            ],
+            "references": [
+              "1e3f0343c3c2f878",
+              "0c1c1c0c0c0c0c0c",
+              "007e02327e407e7c",
+              "787c021f3b037870",
+              "0c3c0c44c4ff7e04",
+              "007f404c5e037e7c",
+              "007c407c7e437e1c",
+              "7e7e0c0c18183030",
+              "007e427e7e427e40",
+              "083e0343fb033e3c"
+            ],
+            "luminance_threshold": 160,
+            "blank_max_luminance": 20,
+            "max_distance": 12,
+            "min_margin": 3,
+            "dim_zero": {
+              "threshold": 73,
+              "reference": "003f4343c3c2fc78"
+            }
+          }
+        ],
+        "max_value": 10000000
+      },
+      "ex_score": {
+        "groups": [
+          {
+            "rects": [
+              [
+                929,
+                455,
+                16,
+                22
+              ],
+              [
+                945,
+                455,
+                16,
+                22
+              ],
+              [
+                961,
+                455,
+                16,
+                22
+              ],
+              [
+                977,
+                455,
+                16,
+                22
+              ],
+              [
+                993,
+                455,
+                16,
+                22
+              ]
+            ],
+            "references": [
+              "087e636363633e00",
+              "080c0c0c0c0c0c08",
+              "007e031f3c607f00",
+              "007e030e1e037e00",
+              "000b13337f1f0300",
+              "007f607e03037e00",
+              "007f607e63637e00",
+              "3e7f02060c0c1800",
+              "007e637e7e637e00",
+              "007e63633f037e00"
+            ],
+            "luminance_threshold": 160,
+            "blank_max_luminance": 20,
+            "max_distance": 12,
+            "min_margin": 3,
+            "dim_zero": {
+              "threshold": 73,
+              "reference": "007e636363633e00"
+            }
+          }
+        ],
+        "max_value": 99999
+      }
+    },
+    "ex_score": {
+      "marker": {
+        "rect": [
+          926,
+          351,
+          64,
+          15
+        ],
+        "reference": "ffff0008282066fc",
+        "max_distance": 8,
+        "min_contrast": 35,
+        "min_mean_luminance": 209
+      },
+      "score": null,
+      "ex_score": {
+        "groups": [
+          {
+            "rects": [
+              [
+                687,
+                393,
+                53,
+                51
+              ],
+              [
+                740,
+                393,
+                53,
+                51
+              ],
+              [
+                793,
+                393,
+                53,
+                51
+              ],
+              [
+                846,
+                393,
+                53,
+                51
+              ],
+              [
+                899,
+                393,
+                53,
+                51
+              ]
+            ],
+            "references": [
+              "1e3f0343c3c2fc78",
+              "0c1c0c0c0c0c0c0c",
+              "787e023a7e407f7e",
+              "787c023e3b037870",
+              "0c1c0444c6ff7e04",
+              "787e404c5e037e7c",
+              "007e407e7e437e30",
+              "7e7e0c0c18183030",
+              "007f437f7f437e60",
+              "0c1e0343ff033e3c"
+            ],
+            "luminance_threshold": 160,
+            "blank_max_luminance": 20,
+            "max_distance": 12,
+            "min_margin": 3,
+            "dim_zero": {
+              "threshold": 73,
+              "reference": "1e3f43434342fc78"
+            }
+          }
+        ],
+        "max_value": 99999
+      }
+    }
+  }
+}

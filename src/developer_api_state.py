@@ -9,6 +9,9 @@ from uuid import uuid4
 
 TOPICS = ("screen", "select", "play", "result")
 CAPTURE_GAP = 2.0
+# Spout observations took up to 4.699 s from detect exit to play.
+# Allow ~3 s of loading headroom, without relaxing source/gap checks.
+DETECT_HANDOFF = 8.0
 FRAME_TIMEOUT = 1.0
 RESULT_BRIDGE = 10.0
 RESULT_RESUME = 1.0
@@ -82,8 +85,12 @@ class DeveloperApiState:
         self._play_gap = self._result_gap = None
         self._result = None
         self._last_frame_at = self._token = None
+        self._live_generation = self._live_display = None
+        self._live_values = (None, None)
+        self._live_observed = None
+        self._reset_score_history()
 
-    def _emit(self, topic, data, play_id=None, *, ordered=False):
+    def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None):
         # The intervening play number is reserved for transport-side invalidation.
         sequence = self.sequences[topic] + (2 if topic == "play" else 1)
         self.sequences[topic] = sequence
@@ -92,7 +99,10 @@ class DeveloperApiState:
         if self._initial is not None:
             self._initial.append((topic, envelope))
         else:
-            self.transport.submit(topic, envelope, ordered=ordered)
+            if live_generation is None:
+                self.transport.submit(topic, envelope, ordered=ordered)
+            else:
+                self.transport.submit(topic, envelope, ordered=ordered, live_generation=live_generation)
 
     def initial(self):
         messages = self._initial = []
@@ -114,14 +124,145 @@ class DeveloperApiState:
 
     def _play(self, now, *, ordered=False):
         self._last_play_publish = now
-        payload = dict(active=self._active, music=self._play_music, score_display=None,
-                       score=None, ex_score=None, score_valid=False,
-                       ex_score_valid=False, valid=False, observed_at_ms=None)
-        self._emit("play", payload, self._play_id, ordered=ordered)
+        score, ex_score = self._live_values
+        payload = dict(active=self._active, music=self._play_music, score_display=self._live_display,
+                       score=score, ex_score=ex_score, score_valid=score is not None,
+                       ex_score_valid=ex_score is not None, valid=score is not None and ex_score is not None,
+                       observed_at_ms=self._live_observed)
+        self._emit("play", payload, self._play_id, ordered=ordered,
+                   live_generation=self._live_generation if self._live_display is not None else None)
+
+    def _clear_live(self):
+        self._live_generation = self._live_display = self._live_observed = None
+        self._live_values = (None, None)
+        for idx in range(2):
+            self._break_score_streak(idx)
+
+    def _break_score_streak(self, idx):
+        pending = self._suspect[idx]
+        if pending is not None and pending[2]:
+            value, at, _, limit = pending
+            # A short gap breaks the evidence, not the original jump allowance.
+            # Do not refresh the expiry with missing or unobserved ticks.
+            self._suspect[idx] = value, at, 0, limit
+        self._recovery[idx] = None
+
+    def _reset_score_history(self):
+        self._accepted = [None, None]
+        self._score_floor = [None, None]
+        self._rejoin_ceiling = [None, None]
+        self._suspect = [None, None]
+        self._recovery = [None, None]
+
+    def _recover_after_high_read(self, idx, value, now, rate):
+        floor = self._score_floor[idx]
+        if floor is not None and value < floor:
+            self._recovery[idx] = None
+            return None
+        candidate = self._recovery[idx]
+        count = 1
+        if candidate is not None:
+            prev, observed_at, previous_count = candidate
+            elapsed = now - observed_at
+            if 0 < elapsed < FRAME_TIMEOUT:
+                if prev == value:
+                    # Flat or reused OCR is not evidence of a rising trajectory.
+                    self._recovery[idx] = value, now, previous_count
+                    return None
+                if 0 < value - prev <= max(1.0, elapsed * 8.0) * rate:
+                    count = previous_count + 1
+        if count < 3:
+            self._recovery[idx] = value, now, count
+            return None
+        ceiling = self._rejoin_ceiling[idx]
+        if ceiling is None or value <= ceiling:
+            # Ordinary recovery, or a return to the pre-jump range. A lower
+            # but still displaced series may be published without becoming
+            # the new floor; a second/third jump must not ratchet it upward.
+            self._score_floor[idx] = candidate[0]
+            self._rejoin_ceiling[idx] = None
+        self._accepted[idx] = value, now
+        self._recovery[idx] = None
+        return value
+
+    def _validated_score(self, idx, value, now):
+        value = _number(value)
+        if value is None or value > (10_000_000 if idx == 0 else 99_999):
+            self._break_score_streak(idx)
+            return None
+        was = self._accepted[idx]
+        if was is not None:
+            old_value, old_at = was
+            rate = 500_000 if idx == 0 else 1000
+            if value < old_value:
+                self._suspect[idx] = None
+                return self._recover_after_high_read(idx, value, now, rate)
+            self._recovery[idx] = None
+            # Conservative guards, not calibrated thresholds. Hold implausible
+            # jumps and require coherent evidence to recover after a bad baseline.
+            limit = max(1.0, (now - old_at) * 8.0) * rate
+            pending = self._suspect[idx]
+            if pending is not None and 0 <= now - pending[1] < FRAME_TIMEOUT:
+                # Freeze the allowance at the start of a continuous suspect
+                # run. Neither a plateau nor a small dip earns a pass merely
+                # because time since the last accepted value has increased.
+                limit = pending[3]
+            else:
+                pending = None
+            if value - old_value > limit:
+                count = 1
+                if pending is not None and pending[2]:
+                    last, last_at, last_count, _ = pending
+                    elapsed = now - last_at
+                    if value == last:
+                        self._suspect[idx] = (last, now, last_count, limit)
+                        return None
+                    if elapsed > 0 and 0 < value - last <= max(1.0, elapsed * 8.0) * rate:
+                        count = last_count + 1
+                self._suspect[idx] = (value, now, count, limit)
+                if count < 3:
+                    return None
+                # Publishing coherent growth doesn't make its level trusted.
+                # Freeze the original jump boundary across later high/lower
+                # plateaus, gaps and subscriptions. Only a return to that
+                # range (or a new play) can end this provisional period.
+                if self._rejoin_ceiling[idx] is None:
+                    self._rejoin_ceiling[idx] = old_value + limit
+            if value > old_value and self._rejoin_ceiling[idx] is None:
+                self._score_floor[idx] = old_value
+        self._accepted[idx] = value, now
+        self._suspect[idx] = None
+        return value
+
+    @_guard
+    def observe_live(self, reading, observed_ms, generation, *, now=None):
+        if not self._active or self.mode != "play" or not self.capture_ready:
+            return
+        if generation is None or generation != self.transport.play_generation():
+            return
+        now = monotonic() if now is None else now
+        mode = getattr(reading, "score_display", None)
+        if mode not in ("score", "ex_score"):
+            mode = None
+        previous = self._live_display, self._live_values
+        new_subscription = generation != self._live_generation
+        if new_subscription or mode != self._live_display:
+            self._clear_live()
+        self._live_generation = generation
+        self._live_display = mode
+        if mode is not None:
+            self._live_values = (self._validated_score(0, reading.score, now),
+                                 self._validated_score(1, reading.ex_score, now))
+        self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
+        if previous != (mode, self._live_values) or new_subscription and mode is not None:
+            self._play(now, ordered=previous[0] != mode or tuple(v is None for v in previous[1])
+                       != tuple(v is None for v in self._live_values))
 
     def _clear_identity(self, now):
+        self._reset_score_history()
         if self._active:
             self._active = False
+            self._clear_live()
             self._play(now, ordered=True)
         self._play_id = self._play_music = self._candidate = None
         self._candidate_until = self._play_gap = self._result_gap = None
@@ -153,15 +294,27 @@ class DeveloperApiState:
             self._token = token
         reused = not new_token and last is not None and 0 <= now - last < FRAME_TIMEOUT
         available = bool(ready and within_timeout and (fresh or reused))
+        if self._live_generation is not None and self.transport.play_generation() != self._live_generation:
+            self._invalid_live(now)
         if not available:
             if self._selection is not None:
                 self._set_selection(None)
+            self._on_no_live_sample(now)
         if available != self.capture_ready:
             self.capture_ready = available
             self._screen()
         if self._active and now-self._last_play_publish >= HEARTBEAT:
             self._play(now)
         return fresh
+
+    def _invalid_live(self, now):
+        had_live = self._live_display is not None or self._live_observed is not None
+        self._clear_live()
+        if had_live and self._active:
+            self._play(now, ordered=True)
+
+    def _on_no_live_sample(self, now):
+        self._invalid_live(now)
 
     def _set_selection(self, value):
         if value != self._selection:
@@ -186,11 +339,13 @@ class DeveloperApiState:
 
     def _start_play(self, now, *, resumed=False):
         if not resumed:
+            self._reset_score_history()
             self._play_number += 1
             self._play_id = f"{self.session_id}-{self._play_number}"
             self._play_music = self._candidate
         self._candidate = self._candidate_until = None
         self._active = True
+        self._clear_live()
         self._play(now, ordered=True)
 
     def _result_status(self):
@@ -212,6 +367,8 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         self.mode, self.score_display = mode, display
+        if self._candidate_until is not None and now >= self._candidate_until:
+            self._candidate = self._candidate_until = None
         if mode == old:
             if mode == "play" and not self._active:
                 self._start_play(now)
@@ -228,6 +385,7 @@ class DeveloperApiState:
 
         if self._active:
             self._active = False
+            self._clear_live()
             self._play(now, ordered=True)
             self._play_gap = (self._play_id, self._play_music, now)
         if old == "result":
@@ -236,10 +394,10 @@ class DeveloperApiState:
             self._emit("result", _outcome("inactive"), ordered=True)
         if old in ("select", "detect"):
             self._set_selection(None)
-            if mode == "init":
-                self._candidate_until = now + CAPTURE_GAP
-        if self._candidate_until is not None and now >= self._candidate_until:
-            self._candidate = self._candidate_until = None
+            if mode == "init" and self._candidate is not None:
+                # Only the decided chart may survive a full load. A plain
+                # select candidate retains its existing short bridge.
+                self._candidate_until = now + (DETECT_HANDOFF if old == "detect" else CAPTURE_GAP)
 
         if mode in ("select", "detect"):
             self._play_gap = self._result_gap = self._candidate = self._candidate_until = None

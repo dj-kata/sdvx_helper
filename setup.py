@@ -131,6 +131,7 @@ build_exe_options = {
         "src.obs_control",
         "src.obs_dialog",
         "src.obs_websocket_manager",
+        "src.play_score_reader",
         "src.portal_manager",
         "src.portal_uploaded_scores",
         "src.result",
