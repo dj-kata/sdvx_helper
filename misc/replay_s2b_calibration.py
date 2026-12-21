@@ -165,7 +165,7 @@ async def replay(path, labels, reader, write, intervals=None):
                     state.transition(row["mode"], now=t)
                     if row["mode"] == "play" and fresh:
                         state.observe_live(reading if 0 <= t - sample < FRAME_TIMEOUT else None,
-                                           REPLAY_EPOCH_MS + sample_ms, server.play_generation(), now=t)
+                                           REPLAY_EPOCH_MS + sample_ms, server.play_generation(), now=t, sampled_at=sample)
                 raw = values(reading)
                 kept = state._live_display, *state._live_values
                 target = server.last_play

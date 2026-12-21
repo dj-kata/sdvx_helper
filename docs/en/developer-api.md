@@ -6,6 +6,8 @@ Other processes on the same PC can subscribe to the screen state, selected chart
 
 For evaluation with your own verified two-mode JSON calibration, set the local file path in `SDVX_PLAY_SCORE_CALIBRATION` in the terminal that launches SDVX Helper before starting the API. Calibrate the markers, score locations and digit references independently for each display mode. Missing or invalid calibration disables live reading. Synthetic success is not game coverage. To compare images, run `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json`.
 
+Download the fixed [validation profile](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json) to a local file (SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`). In a regular packaged build, set `SDVX_PLAY_SCORE_CALIBRATION` to its absolute path before launching the app. Enabling the API alone does not enable live recognition.
+
 ## Setup and connection
 
 In settings, enable Developer API, choose a port (1–65535), and save. The API is off by default; its default port is 8770. Disabling the API or changing its port disconnects existing clients. If the port is in use, only the API fails to start; it does not switch to another port or the LAN.
@@ -59,6 +61,8 @@ The play sequence can have gaps. After the last subscriber disconnects, invalida
 `mode` is `init` (unclassified), `select`, `detect` (chart information after selection), `play` or `result`. `capture_ready=false` indicates unavailable capture. Standard and EX result screens both report `result`; their `score_display` values are `score` or `ex_score`, with `null` for unknown or not applicable.
 
 `music` contains the string `title` and `difficulty` (`NOV / ADV / EXH / MXM`). MXM identifies the fourth slot, not a guessed underlying chart type. `level` is an integer or `null`; `source` is `select / detect / result / fallback`. `music` is `null` if the title or difficulty could not be identified. Selection failures and leaving the screen clear the selection instead of keeping the previous chart. Match using title, difficulty and level; a key containing only title and difficulty does not distinguish all levels.
+
+Leaving the screen clears the public `select.music`. When capture remains continuous, the private handoff candidate is held for less than eight seconds after confirmed chart detection (`detect`) or less than two seconds after ordinary selection. A capture gap of at least two seconds or a change of capture input discards the previous chart candidate and play ID. Display-only settings changes preserve the current play.
 
 ### `play`
 
