@@ -98,7 +98,7 @@ class ObservedServer(DeveloperApiServer):
 
     def submit(self, topic, envelope, **kwargs):
         accepted = super().submit(topic, envelope, **kwargs)
-        if topic == "play":
+        if topic == "play" and not kwargs.get("snapshot_only"):
             if not accepted:
                 raise RuntimeError("replay transport did not accept play state")
             self.last_play = envelope

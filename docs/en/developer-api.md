@@ -46,7 +46,7 @@ Each message is one UTF-8 JSON text frame.
 | `timestamp_ms` | Publication time in Unix milliseconds. Snapshots preserve the original sequence and timestamp. |
 | `data` | Topic-specific object, described below. |
 
-The play sequence can have gaps. After the last subscriber disconnects, invalidating the previous observation uses a new number; re-sending the same state keeps its number.
+The play sequence can have gaps. A fresh observation of an unchanged score is available to new subscribers and snapshot requests with a new sequence, without an extra broadcast. After the last subscriber disconnects, invalidating the previous observation uses a new number; re-sending the same state keeps its number.
 
 ### `screen` and `select`
 
