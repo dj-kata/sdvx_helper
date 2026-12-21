@@ -1,0 +1,63 @@
+name: Windows integration validation
+
+on:
+  push:
+    branches:
+      - test/sdvx-integration
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdvx-windows-integration
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.15'
+          enable-cache: false
+      - name: Run committed regression tests
+        shell: pwsh
+        run: uv run --isolated --locked --python 3.12 python -B -m unittest discover -s misc
+      - name: Build a private-data-free validation executable
+        id: freeze
+        shell: pwsh
+        run: |
+          ./misc/Invoke-SdvxValidation.ps1 -BuildOnly -OutputRoot (Join-Path $env:RUNNER_TEMP 'sdvx-validation')
+      - name: Stage the validation ZIP
+        id: archive
+        shell: pwsh
+        env:
+          APP_PATH: ${{ steps.freeze.outputs.app_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:APP_PATH -or -not (Test-Path (Join-Path $env:APP_PATH 'sdvx_helper.exe') -PathType Leaf)) {
+              throw 'The validation executable was not built.'
+          }
+          $private = Get-ChildItem -LiteralPath $env:APP_PATH -Recurse -Force -File | Where-Object {
+              $_.Name -match '^\.env(\.|$)|^(portal_secret|credentials|credentials_encrypted|params_secret)\.|^jacket_webhooks\.env$|^config\.json$|\.db(-wal|-shm)?$|\.log$|\.jsonl$'
+          } | Select-Object -First 1
+          if ($private) { throw 'Unexpected private data in the build output; nothing was uploaded.' }
+          if (-not (Test-Path (Join-Path $env:APP_PATH 'validation-profile.json') -PathType Leaf)) {
+              throw 'The unchanged validation profile is missing.'
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'sdvx_helper_win64_validation.zip'
+          Compress-Archive -LiteralPath $env:APP_PATH -DestinationPath $zip
+          "archive_path=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sdvx_helper_win64_validation-${{ github.sha }}
+          path: ${{ steps.archive.outputs.archive_path }}
+          if-no-files-found: error
+          retention-days: 7

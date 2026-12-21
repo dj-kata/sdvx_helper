@@ -1672,6 +1672,9 @@ class MainWindow(MainWindowUI):
 
     def closeEvent(self, event):
         """アプリ終了時の処理"""
+        discovery, self._mobile_url_discovery = self._mobile_url_discovery, None
+        if discovery is not None:
+            discovery.close()
         logger.info("アプリ終了処理開始")
         self._stop_developer_api()
         try:

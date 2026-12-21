@@ -1,0 +1,118 @@
+import io
+import json
+import unittest
+
+from misc.verify_r12_live import HandoffCheck, consume
+
+
+MUSIC = dict(title="Current", difficulty="MXM", level=19, source="detect")
+
+
+class Timeline:
+    def __init__(self):
+        self.check = HandoffCheck()
+        self.seq = 0
+
+    def at(self, at, kind, *, play_id=None, session="session", snapshot=False, **data):
+        self.seq += 1
+        event = dict(version=1, type=kind, timestamp_ms=at, session_id=session,
+                     sequence=self.seq, play_id=play_id, data=data)
+        return self.check.observe(event, snapshot=snapshot)
+
+    def detect(self):
+        self.at(10, "screen", mode="detect", capture_ready=True)
+        self.at(50, "select", music=MUSIC)
+
+    def loading(self):
+        self.at(100, "select", music=None)
+        self.at(100, "screen", mode="init", capture_ready=True)
+
+    def play(self, at=4799, music=MUSIC, play_id="one", **extra):
+        return self.at(at, "play", play_id=play_id, music=music, active=True, **extra)
+
+
+class HandoffCheckTests(unittest.TestCase):
+    def test_detect_handoff_at_observed_delay_and_later_topics(self):
+        t = Timeline()
+        t.detect()
+        t.loading()
+        self.assertEqual(t.play()["verdict"], "pass")
+        self.assertTrue(t.check.passed(1))
+        self.assertFalse(t.check.passed(2))
+        self.assertIsNone(t.play(at=4800, music=None))
+        t.at(4800, "screen", mode="play", capture_ready=True)
+        self.assertIsNone(t.at(9000, "result", status="confirmed"))
+        self.assertEqual(len(t.check.results), 1)
+
+    def test_null_wrong_song_difficulty_level_or_source_fails(self):
+        for value in (None, dict(MUSIC, title="Other"), dict(MUSIC, difficulty="EXH"),
+                      dict(MUSIC, level=18), dict(MUSIC, source="select")):
+            with self.subTest(value=value):
+                t = Timeline()
+                t.detect()
+                t.loading()
+                self.assertEqual(t.play(music=value)["verdict"], "fail")
+                self.assertFalse(t.check.passed(1))
+
+    def test_direct_detect_to_play_tolerates_public_select_clear(self):
+        t = Timeline()
+        t.detect()
+        t.at(100, "select", music=None)
+        self.assertEqual(t.play(at=100)["verdict"], "pass")
+
+    def test_no_valid_detect_is_inconclusive_and_ordinary_select_is_not_detect(self):
+        t = Timeline()
+        t.at(10, "screen", mode="select", capture_ready=True)
+        t.at(50, "select", music=dict(MUSIC, source="select"))
+        self.assertEqual(t.play(music=None)["verdict"], "inconclusive")
+        self.assertFalse(t.check.passed(1))
+
+    def test_boundaries_do_not_renew_on_init_and_return_to_select_cancels(self):
+        for ms, verdict in ((8099, "pass"), (8100, "inconclusive"), (9000, "inconclusive")):
+            with self.subTest(ms=ms):
+                t = Timeline()
+                t.detect()
+                t.loading()
+                t.at(4000, "screen", mode="init", capture_ready=True)
+                self.assertEqual(t.play(at=ms)["verdict"], verdict)
+        t = Timeline()
+        t.detect()
+        t.loading()
+        t.at(400, "screen", mode="select", capture_ready=True)
+        self.assertEqual(t.play()["verdict"], "inconclusive")
+
+    def test_capture_outage_retires_observed_detect_even_if_capture_resumes(self):
+        t = Timeline()
+        t.detect()
+        t.loading()
+        t.at(200, "screen", mode="init", capture_ready=False)
+        t.at(2200, "screen", mode="init", capture_ready=True)
+        self.assertEqual(t.play()["verdict"], "inconclusive")
+
+    def test_snapshots_and_session_switch_do_not_create_handoff_evidence(self):
+        t = Timeline()
+        t.detect()
+        t.check.new_connection()
+        self.assertEqual(t.play(snapshot=True)["verdict"], "inconclusive")
+        self.assertIsNone(t.play())
+        t = Timeline()
+        t.detect()
+        self.assertEqual(t.play(session="new")["verdict"], "inconclusive")
+        t = Timeline()
+        t.at(10, "screen", mode="detect", capture_ready=True, snapshot=True)
+        t.at(50, "select", music=MUSIC, snapshot=True)
+        self.assertEqual(t.play()["verdict"], "inconclusive")
+
+    def test_logs_raw_event_and_outcome_separately(self):
+        out = io.StringIO()
+        event = dict(version=1, type="play", timestamp_ms=100, session_id="ID",
+                     sequence=1, play_id="play", data={"active": True, "music": None})
+        consume(out, HandoffCheck(), event)
+        events = list(map(json.loads, out.getvalue().splitlines()))
+        self.assertEqual([line["kind"] for line in events], ["api", "handoff"])
+        self.assertEqual(events[0]["event"], event)
+        self.assertEqual(events[1]["outcome"]["verdict"], "inconclusive")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,142 @@
+# Build and validate a clean, committed SDVX Helper snapshot.
+[CmdletBinding()]
+param(
+    [switch]$BuildOnly,
+    [string]$Uv,
+    [string]$OutputRoot = (Join-Path $env:LOCALAPPDATA 'SDVX-Helper-Validation'),
+    [ValidateRange(1, 65535)][int]$Port = 18770,
+    [ValidateRange(1, 100)][int]$ExpectedPlays = 2,
+    [ValidateSet('spout', 'direct_window', 'obs_websocket')][string]$CaptureMethod = 'spout',
+    [ValidateNotNullOrEmpty()][string]$SpoutSender = 'Spout_OBS_Filter'
+)
+
+$ErrorActionPreference = 'Stop'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use Windows PowerShell and Windows uv.' }
+$Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $Uv) {
+    $Uv = 'uv'
+    $DotEnv = Join-Path $Root '.env'
+    if (Test-Path -LiteralPath $DotEnv -PathType Leaf) {
+        $Line = Get-Content -LiteralPath $DotEnv | Where-Object { $_ -match '^\s*WUV\s*=' } | Select-Object -First 1
+        if ($Line) { $Uv = ($Line -split '=', 2)[1].Trim().Trim('"').Trim("'") }
+    }
+}
+Push-Location $Root
+try { $Uv = (Get-Command -CommandType Application $Uv -ErrorAction Stop).Source }
+finally { Pop-Location }
+
+$OutputRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
+$RootPrefix = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+if ($OutputRoot.TrimEnd('\', '/') -ieq $Root.TrimEnd('\', '/') -or
+    $OutputRoot.StartsWith($RootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Use an output directory outside the checkout.'
+}
+[void](New-Item -ItemType Directory -Path $OutputRoot -Force)
+$RunName = "$(Get-Date -Format yyyyMMdd-HHmmss)-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+$RunDir = (New-Item -ItemType Directory -Path (Join-Path $OutputRoot $RunName)).FullName
+$Archive = Join-Path $RunDir 'source.zip'
+$Source = Join-Path $RunDir 'source'
+
+function Assert-Exit([string]$Step) {
+    if ($LASTEXITCODE -ne 0) { throw "$Step failed (exit $LASTEXITCODE)." }
+}
+
+Push-Location $Root
+try {
+    $Revision = git rev-parse --verify HEAD
+    Assert-Exit 'Read source revision'
+    git archive --format=zip "--output=$Archive" $Revision
+    Assert-Exit 'Stage committed source'
+}
+finally { Pop-Location }
+
+Expand-Archive -LiteralPath $Archive -DestinationPath $Source
+Remove-Item -LiteralPath $Archive
+[IO.File]::WriteAllText((Join-Path $RunDir 'revision.txt'), "$Revision`n")
+$Profile = Join-Path $Source 'misc\calibration\s2b-r9.json'
+$ExpectedProfile = '80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350'
+if ((Get-FileHash -LiteralPath $Profile -Algorithm SHA256).Hash -ne $ExpectedProfile) {
+    throw 'Unexpected OCR calibration profile.'
+}
+
+# Do not pass runtime credentials from a developer shell to validation
+# subprocesses, even when the committed snapshot supports Portal/notifications.
+$RuntimeKeys = @('maya2_key', 'GOOGLE_APPLICATION_CREDENTIALS',
+    'SDVX_HELPER_UNKNOWN_JACKET_RESULT_NOV_WEBHOOK_URL',
+    'SDVX_HELPER_UNKNOWN_JACKET_RESULT_ADV_WEBHOOK_URL',
+    'SDVX_HELPER_UNKNOWN_JACKET_RESULT_EXH_WEBHOOK_URL',
+    'SDVX_HELPER_UNKNOWN_JACKET_RESULT_APPEND_WEBHOOK_URL',
+    'SDVX_HELPER_MISSING_JACKET_HASH_EDIT_WEBHOOK_URL')
+$SavedEnv = @{}
+Push-Location $Source
+try {
+    foreach ($Key in $RuntimeKeys) {
+        $SavedEnv[$Key] = [Environment]::GetEnvironmentVariable($Key, 'Process')
+        [Environment]::SetEnvironmentVariable($Key, $null, 'Process')
+    }
+    Write-Host "Building $Revision in $RunDir"
+    & $Uv run --isolated --locked --no-env-file --python 3.12 python setup.py build
+    Assert-Exit 'Build'
+    $App = Join-Path $Source 'sdvx_helper'
+    $Exe = Join-Path $App 'sdvx_helper.exe'
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Expected executable was not built.' }
+    foreach ($Name in @('portal_secret.txt', 'jacket_webhooks.env', '.env', 'config.json')) {
+        if (Test-Path -LiteralPath (Join-Path $App $Name)) {
+            throw "Unexpected settings/credential file: $Name. Do not share this build."
+        }
+    }
+    $AppProfile = Join-Path $App 'validation-profile.json'
+    Copy-Item -LiteralPath $Profile -Destination $AppProfile
+    [IO.File]::WriteAllText((Join-Path $App 'validation-revision.txt'), "$Revision`n")
+    Write-Host "Application: $App"
+    if ($BuildOnly) {
+        if ($env:GITHUB_OUTPUT) {
+            [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "app_path=$App`n", [Text.UTF8Encoding]::new($false))
+        }
+        return
+    }
+
+    # Reject an occupied port before starting or recording. The API
+    # has no authentication; do not deliberately attach to another app.
+    $Probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+    $Probe.ExclusiveAddressUse = $true
+    try { $Probe.Start() }
+    catch { throw "Validation port $Port is already in use or unavailable. Pick another -Port." }
+    finally { $Probe.Stop() }
+
+    # Never override existing settings. The only file written is in a
+    # fresh app working directory, with no copied user config/DB/credentials.
+    $ConfigPath = Join-Path $App 'config.json'
+    if (Test-Path -LiteralPath $ConfigPath) { throw 'Unexpected existing test config.' }
+    $Config = [ordered]@{
+        developer_api_enabled = $true
+        developer_api_port = $Port
+        capture_method = $CaptureMethod
+        spout_sender_name = $SpoutSender
+        mobile_score_server_enabled = $false
+        obs_control_enabled = $false
+    }
+    [IO.File]::WriteAllText($ConfigPath, ($Config | ConvertTo-Json -Depth 3),
+                            ([Text.UTF8Encoding]::new($false)))
+
+    $SavedProfile = $env:SDVX_PLAY_SCORE_CALIBRATION
+    try {
+        $env:SDVX_PLAY_SCORE_CALIBRATION = $AppProfile
+        Start-Process -FilePath $Exe -WorkingDirectory $App
+    }
+    finally { $env:SDVX_PLAY_SCORE_CALIBRATION = $SavedProfile }
+
+    $Events = Join-Path $RunDir 'api-events.jsonl'
+    $Summary = Join-Path $RunDir 'r12-summary.json'
+    Write-Host "Private log: $Events"
+    Write-Host 'Close other Helper instances using this port before testing.'
+    & $Uv run --isolated --locked --no-env-file --python 3.12 python -X utf8 -B -m misc.verify_r12_live `
+        --port $Port --expected-plays $ExpectedPlays --log $Events --summary $Summary
+    Assert-Exit 'R12 validation'
+}
+finally {
+    foreach ($Key in $SavedEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($Key, $SavedEnv[$Key], 'Process')
+    }
+    Pop-Location
+}
