@@ -6,8 +6,10 @@ OBS連携による自動リザルト保存アプリケーション
 import sys
 import base64
 import datetime
+from copy import deepcopy
 import io
 import traceback
+from time import monotonic
 import os
 from pathlib import Path
 
@@ -21,7 +23,7 @@ try:
 except ImportError:
     KEYBOARD_AVAILABLE = False
 
-from src.config import Config
+from src.config import Config, DEVELOPER_API_CONFIG_KEYS
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
 from src.obs_websocket_manager import OBSWebSocketManager
@@ -142,6 +144,11 @@ class MainWindow(MainWindowUI):
 
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
+        self._developer_api_state = None
+        self._developer_api_server = None
+        self._developer_api_timer = None
+        self._developer_api_port = None
+        self._developer_api_closing = False
         self._start_time: int = int(datetime.datetime.now().timestamp())
         self.result_database.mobile_receipt_start_time = self.start_time_with_offset
         self.play_count: int = 0
@@ -189,6 +196,8 @@ class MainWindow(MainWindowUI):
 
         # OBSトリガー: アプリ起動時
         self._execute_obs_triggers('app_start')
+
+        self._sync_developer_api()
 
         # メインループ (100ms)
         self.main_timer = QTimer()
@@ -650,6 +659,7 @@ class MainWindow(MainWindowUI):
 
     def open_config_dialog(self):
         """設定ダイアログを開く"""
+        previous_config = deepcopy(vars(self.config))
         dialog = ConfigDialog(self.config, self.result_database,
                               rival_manager=self.rival_manager,
                               portal_manager=self.portal_manager,
@@ -657,9 +667,9 @@ class MainWindow(MainWindowUI):
         dialog.result_images_import_requested.connect(self._on_result_images_imported)
         dialog.import_finished.connect(self._on_any_data_imported)
         if dialog.exec():
-            self._apply_config_changes()
+            legacy_applied = self._apply_config_changes(previous_config)
             # トークンが更新された場合は楽曲マスタを再取得
-            if self.config.portal_token and not self.portal_manager.master_db:
+            if legacy_applied and self.config.portal_token and not self.portal_manager.master_db:
                 self._portal_fetch_musiclist()
             self.statusBar().showMessage("設定を更新しました", 3000)
 
@@ -754,9 +764,16 @@ class MainWindow(MainWindowUI):
         if self.score_viewer is not None and self.score_viewer.isVisible():
             self.score_viewer.refresh_data()
 
-    def _apply_config_changes(self):
-        """設定変更を全モジュールに反映"""
+    def _apply_config_changes(self, previous_config=None):
+        """設定変更を全モジュールに反映。APIのみの変更は配信し直さない。"""
         self.config.load_config()
+        self._sync_developer_api()
+        if previous_config is not None:
+            current = vars(self.config)
+            changed = {key for key in current.keys() | previous_config.keys()
+                       if not key.startswith('_') and current.get(key) != previous_config.get(key)}
+            if changed and changed <= DEVELOPER_API_CONFIG_KEYS:
+                return False
         self.obs_manager.set_config(self.config)
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
@@ -775,6 +792,75 @@ class MainWindow(MainWindowUI):
         elif not self.obs_manager.is_connected:
             self.obs_manager.connect()
         self._refresh_autoload_offset_dependent_state()
+        return True
+
+    def _sync_developer_api(self):
+        """Only replace a listener when its own settings actually changed."""
+        port = self.config.developer_api_port if self.config.developer_api_enabled else None
+        if self._developer_api_closing or port == self._developer_api_port:
+            return
+        self._developer_api_port = port
+        self._developer_api_state = None  # Retire the producer before requesting stop.
+        if self._developer_api_server is not None:
+            self._developer_api_server.stop(timeout=0)
+        self._poll_developer_api()
+
+    def _poll_developer_api(self):
+        server = self._developer_api_server
+        if server is not None and (self._developer_api_state is None or server.start_error):
+            if self._developer_api_state is not None:
+                self._developer_api_state = None
+                self._developer_api_failed(server.port, server.start_error)
+            if not server.stop(timeout=0):
+                self._schedule_developer_api_poll()
+                return
+            self._developer_api_server = None
+            # Failed binds are not repeatedly retried; a config change can retry.
+            if server.port == self._developer_api_port and server.start_error:
+                return
+        elif server is not None:
+            if server.bound_port is None:
+                self._schedule_developer_api_poll()
+            return
+
+        port = self._developer_api_port
+        if port is None or self._developer_api_closing:
+            return
+        try:
+            from src.developer_api_state import DeveloperApiState
+            from src.developer_api_transport import DeveloperApiServer
+
+            server = DeveloperApiServer(port)
+            state = DeveloperApiState(server)
+            server.start(state.initial())
+        except Exception as exc:
+            self._developer_api_failed(port, str(exc))
+            return
+        self._developer_api_server = server
+        self._developer_api_state = state
+        self._schedule_developer_api_poll()
+
+    def _schedule_developer_api_poll(self):
+        # Use one coalescing timer, and only while an API bind/stop is pending.
+        if self._developer_api_timer is None:
+            self._developer_api_timer = QTimer(self)
+            self._developer_api_timer.setSingleShot(True)
+            self._developer_api_timer.timeout.connect(self._poll_developer_api)
+        self._developer_api_timer.start(50)
+
+    def _developer_api_failed(self, port, reason):
+        message = self.ui.feature.developer_api_failed.format(port=port, reason=reason)
+        logger.warning("%s", message)
+        self.statusBar().showMessage(message, 10000)
+
+    def _stop_developer_api(self, *, timeout=0):
+        self._developer_api_closing = True
+        self._developer_api_state = None
+        if self._developer_api_timer is not None:
+            self._developer_api_timer.stop()
+        server = self._developer_api_server
+        if server is not None and server.stop(timeout=timeout):
+            self._developer_api_server = None
 
     def show_about(self):
         """バージョン情報表示"""
@@ -787,13 +873,29 @@ class MainWindow(MainWindowUI):
 
     def main_loop(self):
         """メインループ - 100ms毎に呼ばれる"""
+        api = self.__dict__.get("_developer_api_state")
         try:
             if not self.obs_manager.is_capture_ready():
+                if api is not None:
+                    api.frame(False)
                 return
 
-            self.obs_manager.screenshot()
+            track_spout = api is not None and self.obs_manager.is_spout_capture()
+            capture_started = monotonic() if api is not None and not track_spout else None
+            if track_spout:
+                self.obs_manager.screenshot(track_sample=True)
+            else:
+                self.obs_manager.screenshot()
             if self.obs_manager.screen is None:
+                if api is not None:
+                    token = self.obs_manager.capture_sample if track_spout else None
+                    api.frame(False, token)
                 return
+
+            if api is not None:
+                token = self.obs_manager.capture_sample if track_spout else None
+                sampled_at = self.obs_manager.capture_sample_at if track_spout else capture_started
+                api.frame(True, token, sampled_at=sampled_at)
 
             self.screen_reader.update_screen(self.obs_manager.screen)
 
@@ -802,6 +904,8 @@ class MainWindow(MainWindowUI):
             if new_mode != self.current_mode:
                 self._on_mode_changed(self.current_mode, new_mode)
                 self.current_mode = new_mode
+            if api is not None:
+                api.transition(new_mode.name, handled=self._result_registered)
 
             # 各モード処理
             if self.current_mode == detect_mode.select:
@@ -881,7 +985,10 @@ class MainWindow(MainWindowUI):
         DB への登録はスコアビューワの「自動登録」モード有効時のみ行う。
         """
         data = self.screen_reader.read_from_select()
+        api = self.__dict__.get("_developer_api_state")
         if not data:
+            if api is not None:
+                api.selection()
             return
 
         title   = data.get('title')
@@ -897,11 +1004,15 @@ class MainWindow(MainWindowUI):
             )
 
         if not title or diff is None:
+            if api is not None:
+                api.selection()
             return
 
         # OBSテキストに曲情報を書く
         info = self.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
+        if api is not None:
+            api.selection(title, diff, level)
         lv_str = f"Lv.{level}" if level else ""
         self._write_obs_text(f"{title}\n{diff} {lv_str}")
 
@@ -959,6 +1070,9 @@ class MainWindow(MainWindowUI):
         # OBSテキストに曲情報を書く
         info = self.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.selection(title, diff, level, source="detect")
         lv_str = f"Lv.{level}" if level else ""
         self._write_obs_text(f"{title}\n{diff} {lv_str}")
 
@@ -1153,6 +1267,14 @@ class MainWindow(MainWindowUI):
 
         added = self.result_database.add(result)
         self._result_registered = True
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.settled_result(
+                result, added=added,
+                score_display="ex_score" if result.detect_mode == detect_mode.result_exscore else "score",
+                full_recognition=bool(recognized_title and data.get("difficulty") is not None),
+                previous=(pre_score, pre_exscore, pre_lamp), updated=is_result_updated,
+            )
         if added:
             self.result_database.save()
             self.play_count += 1
@@ -1510,6 +1632,7 @@ class MainWindow(MainWindowUI):
     def closeEvent(self, event):
         """アプリ終了時の処理"""
         logger.info("アプリ終了処理開始")
+        self._stop_developer_api()
         try:
             self.config.load_config()
             self.obs_manager.set_config(self.config)
@@ -1555,6 +1678,9 @@ class MainWindow(MainWindowUI):
 
         self.main_timer.stop()
         self.display_timer.stop()
+        self._stop_developer_api(timeout=4.0)
+        if self._developer_api_server is not None:
+            logger.warning("Developer API listener did not finish during application shutdown")
 
         logger.info("アプリケーション終了")
         event.accept()
