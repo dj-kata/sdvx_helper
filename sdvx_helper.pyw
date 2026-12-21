@@ -23,6 +23,7 @@ try:
 except ImportError:
     KEYBOARD_AVAILABLE = False
 
+from src.capture_identity import capture_input_key
 from src.config import Config, DEVELOPER_API_CONFIG_KEYS
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
@@ -165,6 +166,7 @@ class MainWindow(MainWindowUI):
         self.current_title: str | None = None  # detect/selectで確定した曲タイトル
         self.current_diff = None               # detect/selectで確定した難易度
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
+        self._result_capture_input_key = capture_input_key(self.config)
         self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
@@ -782,10 +784,8 @@ class MainWindow(MainWindowUI):
         if api is not None:
             api.sync_capture_input(self.config, previous_config)
         self.obs_manager.set_config(self.config)
-        self.screen_reader = ScreenReader(
-            song_db=self.song_database,
-            orientation=self._parse_orientation(self.config.screen_orientation_override),
-        )
+        if not self._sync_result_capture_input(previous_config):
+            self._reset_capture_reader()
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
         self.show()
         if not self.config.result_image_cache_enabled:
@@ -802,6 +802,33 @@ class MainWindow(MainWindowUI):
         elif not self.obs_manager.is_connected:
             self.obs_manager.connect()
         self._refresh_autoload_offset_dependent_state()
+        return True
+
+    def _reset_capture_reader(self):
+        self.screen_reader = ScreenReader(
+            song_db=self.song_database,
+            orientation=self._parse_orientation(self.config.screen_orientation_override),
+        )
+
+    def _sync_result_capture_input(self, previous_config=None):
+        """Do not use one capture source's chart or result state for another."""
+        import time
+        current = capture_input_key(self.config)
+        prior = self.__dict__.get("_result_capture_input_key")
+        if prior is None and previous_config is not None:
+            prior = capture_input_key(previous_config)
+        self._result_capture_input_key = current
+        if prior is None or prior == current:
+            return False
+
+        self.current_title = self.current_diff = None
+        self.detect_read_done = False
+        # The replacement source may already be on the same detect/result mode.
+        self.detect_enter_time = time.time() if self.current_mode == detect_mode.detect else 0.0
+        self._last_select_cursong_key = None
+        self._reset_result_capture()
+        self.obs_manager.screen = None
+        self._reset_capture_reader()
         return True
 
     def _sync_developer_api(self):
@@ -920,6 +947,7 @@ class MainWindow(MainWindowUI):
         try:
             # OBS controls can change the shared capture config in a modal
             # dialog while Qt timers still run. Notice it before reading pixels.
+            self._sync_result_capture_input()
             if api is not None:
                 api.sync_capture_input(self.config)
             if not self.obs_manager.is_capture_ready():

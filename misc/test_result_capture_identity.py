@@ -1,0 +1,253 @@
+"""Input-bound result settlement with the real SQLite and session-image store."""
+from contextlib import chdir
+from functools import partial
+from pathlib import Path
+import runpy
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from src.capture_identity import capture_input_key
+from src.classes import clear_lamp, detect_mode as Mode, difficulty
+from src.define import DETECT_CAPTURE_DELAY
+from src.developer_api_state import DeveloperApiState
+from src.funcs import calc_chart_id
+from src.result_database import ResultDatabase
+
+
+class Sink:
+    def __init__(self):
+        self.events = []
+
+    def play_generation(self):
+        return None
+
+    def submit(self, topic, event, **kwargs):
+        self.events.append(event)
+        return True
+
+    def last_play(self):
+        return next(e for e in reversed(self.events) if e["type"] == "play" and e["data"]["active"])
+
+    def confirmed(self):
+        return [e for e in self.events if e["type"] == "result" and e["data"]["status"] == "confirmed"]
+
+
+class ResultCaptureIdentityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).resolve().parents[1] / "sdvx_helper.pyw"
+        cls.window = runpy.run_path(str(source), run_name="test_result_capture_identity")["MainWindow"]
+
+    def start(self, *, obs=False, api_on=True):
+        self.cfg = cfg = NS(capture_method="obs_websocket" if obs else "direct_window",
+                            direct_capture_title="Game A", monitor_source_name="View A",
+                            developer_api_enabled=api_on, developer_api_port=8770,
+                            screen_orientation_override=None, game_overlay_enabled=False,
+                            result_image_cache_enabled=True, keep_on_top=False, autosave_image=False,
+                            autosave_result_info_area_only=False, save_result_rivals=False, player_name="ME",
+                            load_config=Mock())
+        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
+        songs = Mock(_songs={})
+        songs.get_song_info.return_value.get_level.return_value = 18
+        with patch("src.result_database.SongDatabase", return_value=songs):
+            self.db = ResultDatabase()
+        self.addCleanup(self.db.shutdown)
+        # Assign after startup so the real DB has no active servers or listeners.
+        self.db.config = cfg
+        self.sink = Sink()
+        self.reader = Mock(current_image=Image.new("RGB", (64, 32), "red"))
+        logger = Mock()
+        self.logger = logger
+        self.globals = self.window.main_loop.__globals__
+        self.enterContext(patch.dict(self.globals, logger=logger,
+                                     ScreenReader=Mock(return_value=self.reader),
+                                     generate_summary=Mock(), post_unknown_result_jacket=Mock()))
+        self.app = app = Mock(config=cfg, song_database=songs, screen_reader=self.reader,
+                              result_database=self.db, _developer_api_state=DeveloperApiState(self.sink) if api_on else None,
+                              _developer_api_closing=False, _developer_api_port=8770 if api_on else None,
+                              current_mode=Mode.init, current_title=None, current_diff=None,
+                              detect_read_done=False, _result_capture_input_key=capture_input_key(cfg),
+                              start_time_with_offset=0, play_count=0, _portal_pending_results=[],
+                              _text_summary_results=[], score_viewer=None)
+        methods = (
+            "_apply_config_changes", "_sync_result_capture_input", "_reset_capture_reader",
+            "_sync_developer_api", "open_obs_dialog", "main_loop", "_on_mode_changed",
+            "_reset_result_capture", "_process_detect", "_process_result", "_result_rival_rows",
+            "_should_include_summary_result",
+        )
+        for name in methods:
+            setattr(app, name, partial(getattr(self.window, name), app))
+        app._result_data_key = self.window._result_data_key
+        app._is_result_updated = self.window._is_result_updated
+        app._reset_result_capture()
+        app.obs_manager.is_spout_capture.return_value = False
+        app.obs_manager.is_capture_ready.return_value = True
+
+        def screenshot(**_kwargs):
+            app.obs_manager.screen = self.reader.current_image
+
+        app.obs_manager.screenshot.side_effect = screenshot
+        self.decide("Chart A")
+        self.tick(Mode.init)
+
+    def tick(self, mode):
+        self.reader.detect_screen.return_value = mode
+        self.app.main_loop()
+        self.assertFalse(self.logger.error.called, self.logger.error.call_args)
+
+    def decide(self, title):
+        self.reader.read_detect_images.return_value = None
+        self.reader.read_from_detect.return_value = dict(title=title, difficulty=difficulty.maximum)
+        self.tick(Mode.detect)
+        self.app.detect_enter_time -= DETECT_CAPTURE_DELAY + 1
+        self.tick(Mode.detect)
+        self.assertEqual(self.app.current_title, title)
+
+    def result(self, title, *, diff=difficulty.maximum, mode=Mode.result):
+        self.reader.read_from_result.return_value = dict(
+            title=title, difficulty=diff, score=9123456, exscore=2345,
+            lamp=clear_lamp.clear, detect_mode=mode, jacket_img=self.reader.current_image,
+        )
+        self.tick(mode)
+
+    def rows(self):
+        return [tuple(row) for row in self.db.db.execute(
+            "SELECT title, difficulty, score FROM personal_results ORDER BY id"
+        ).fetchall()]
+
+    def change(self, **settings):
+        prior = vars(self.cfg).copy()
+        vars(self.cfg).update(settings)
+        self.app._apply_config_changes(prior)
+
+    def assert_changed_input_without_chart(self, *, mid_play=False, api_on=True):
+        self.start(api_on=api_on)
+        old_play = None
+        if mid_play:
+            self.tick(Mode.play)
+            if api_on:
+                old_play = self.sink.last_play()["play_id"]
+        self.change(capture_method="obs_websocket")
+        self.assertIsNone(self.app.current_diff)
+        self.assertFalse(self.app.detect_read_done)
+        self.tick(Mode.play)
+        if api_on:
+            event = self.sink.last_play()
+            self.assertIsNone(event["data"]["music"])
+            self.assertNotEqual(event["play_id"], old_play)
+        self.result(None)
+        self.result(None)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.sink.confirmed(), [])
+        self.assertFalse(self.db._jacket_file_exists(calc_chart_id("Chart A", difficulty.maximum)))
+        self.assertEqual(self.db._session_images[self.app._session_result_image_id].title,
+                         "Unknown result")
+
+    def test_load_switch_with_api(self):
+        self.assert_changed_input_without_chart()
+
+    def test_midplay_switch_with_api(self):
+        self.assert_changed_input_without_chart(mid_play=True)
+
+    def test_load_switch_without_api(self):
+        self.assert_changed_input_without_chart(api_on=False)
+
+    def test_midplay_switch_without_api(self):
+        self.assert_changed_input_without_chart(mid_play=True, api_on=False)
+
+    def test_unchanged_input_fallback_and_display_changes_keep_result_and_dedup(self):
+        self.start()
+        self.tick(Mode.play)
+        expected_id = self.sink.last_play()["play_id"]
+        self.result(None)
+        old_image_id = self.app._session_result_image_id
+        self.assertEqual(self.rows(), [])
+        self.change(keep_on_top=True)
+        self.result(None)
+        self.result(None)
+        self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+        self.assertEqual(self.app._session_result_image_id, old_image_id)
+        self.assertEqual(len(self.sink.confirmed()), 1)
+        self.assertEqual(self.sink.confirmed()[0]["play_id"], expected_id)
+        self.assertTrue(self.db._jacket_file_exists(calc_chart_id("Chart A", difficulty.maximum)))
+
+    def test_obs_dialog_switch_before_acceptance_resets_candidate_and_image_binding(self):
+        self.start(obs=True)
+        self.tick(Mode.play)
+        self.result("Chart B")  # A-frame; the first B-frame has the same recognized values.
+        a_image_id = self.app._session_result_image_id
+        a_image = self.db.get_mobile_result_image_path(a_image_id)
+        before = a_image.read_bytes()
+
+        def modal_exec():
+            self.cfg.monitor_source_name = "View B"
+            # The real OBS dialog may update the monitor while the Qt timer is running.
+            self.reader.current_image = Image.new("RGB", (64, 32), "blue")
+            self.assertEqual(self.app.current_mode, Mode.result)
+            self.result("Chart B")
+            self.assertEqual(self.rows(), [])  # A's observation cannot count as B's first.
+            self.assertNotEqual(self.app._session_result_image_id, a_image_id)
+            self.assertEqual(a_image.read_bytes(), before)
+            return True
+
+        modal = Mock()
+        modal.exec.side_effect = modal_exec
+        with patch.dict(self.globals, OBSControlDialog=Mock(return_value=modal)):
+            self.app.open_obs_dialog()
+        b_image_id = self.app._session_result_image_id
+        self.result("Chart B")
+        self.result("Chart B")
+        self.assertEqual(self.rows(), [("Chart B", difficulty.maximum.value, 9123456)])
+        self.assertEqual(len(self.sink.confirmed()), 1)
+        self.assertEqual(self.sink.confirmed()[0]["data"]["music"]["title"], "Chart B")
+        self.assertEqual(self.db.results[0].session_image_id, b_image_id)
+        self.assertEqual(a_image.read_bytes(), before)
+        self.assertFalse(self.db._jacket_file_exists(calc_chart_id("Chart A", difficulty.maximum)))
+        self.assertTrue(self.db._jacket_file_exists(calc_chart_id("Chart B", difficulty.maximum)))
+
+    def test_switch_on_detect_restarts_read_and_uses_only_new_fallback(self):
+        self.start(obs=True)
+        self.decide("Chart A")
+        self.app._last_select_cursong_key = ("Chart A", difficulty.maximum)
+        self.assertTrue(self.app.detect_read_done)
+        calls = self.reader.read_from_detect.call_count
+        with patch("time.time", return_value=1000):
+            self.change(monitor_source_name="View B")
+            self.assertIsNone(self.app._last_select_cursong_key)
+            self.reader.read_from_detect.return_value = dict(title="Chart B", difficulty=difficulty.exhaust)
+            # No mode transition: B is already on detect. It must still get a fresh read window.
+            self.tick(Mode.detect)
+            self.assertIsNone(self.app.current_title)
+            self.assertEqual(self.reader.read_from_detect.call_count, calls)
+            self.app.detect_enter_time -= DETECT_CAPTURE_DELAY + 1
+            self.tick(Mode.detect)
+        self.tick(Mode.init)
+        self.tick(Mode.play)
+        self.assertEqual(self.sink.last_play()["data"]["music"]["title"], "Chart B")
+        self.result(None, diff=None)
+        self.result(None, diff=None)
+        self.assertEqual(self.rows(), [("Chart B", difficulty.exhaust.value, 9123456)])
+
+    def test_registered_flag_and_difficulty_do_not_cross_sources(self):
+        self.start(obs=True)
+        self.tick(Mode.play)
+        self.result(None)
+        self.result(None)
+        self.assertTrue(self.app._result_registered)
+        self.change(monitor_source_name="View B")
+        self.result("Chart B", diff=None)
+        self.result("Chart B", diff=None)
+        self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+        self.assertFalse(self.app._result_registered)
+        self.result("Chart B", diff=difficulty.exhaust, mode=Mode.result_exscore)
+        self.assertEqual(len(self.rows()), 1)
+        self.result("Chart B", diff=difficulty.exhaust, mode=Mode.result_exscore)
+        self.result("Chart B", diff=difficulty.exhaust, mode=Mode.result_exscore)
+        self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456),
+                                       ("Chart B", difficulty.exhaust.value, 9123456)])
+        self.assertEqual([e["data"]["music"]["title"] for e in self.sink.confirmed()],
+                         ["Chart A", "Chart B"])

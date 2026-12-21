@@ -120,6 +120,7 @@ build_exe_options = {
         *spout_package,
     ],
     "includes": [
+        "src.capture_identity",
         "src.classes",
         "src.config",
         "src.config_dialog",
