@@ -36,8 +36,18 @@ def add_if_exists(include_files: list[tuple[str, str]], src: str, dst: str) -> N
 
 def assert_private_files_absent(directory: Path) -> None:
     """Reject contaminated output without reading values or deleting user data."""
-    if directory.is_dir() and any(
-        member.name.casefold() in PRIVATE_OUTPUT_NAMES for member in directory.rglob("*")
+    if directory.is_symlink() or directory.is_junction() or directory.is_dir() and any(
+        member.is_symlink()
+        or member.is_junction()
+        or member.name.casefold() in PRIVATE_OUTPUT_NAMES
+        or member.name.casefold().startswith(".env.")
+        or member.name.casefold() in {"log", "logs", "sdvx-captures"}
+        or member.name.casefold().endswith(
+            (".log", ".jsonl", ".db", ".db-wal", ".db-shm", ".db-journal",
+             ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm",
+             ".sqlite3-wal", ".sqlite3-shm")
+        )
+        for member in directory.rglob("*")
     ):
         raise RuntimeError(
             f"Private files found under {directory}. Use a fresh output directory; "
@@ -181,15 +191,16 @@ base = "gui" if sys.platform == "win32" else None
 
 
 class build_exe(cx_build_exe):
-    """Build in a clean staging directory, then copy into sdvx_helper/."""
+    """Keep the direct build destination but allow a separate make package stage."""
 
     def run(self) -> None:
-        src = Path(FREEZE_BUILD_DIR)
-        dst = Path(BUILD_DIR)
+        src = Path(self.build_exe)
+        dst = Path(BUILD_DIR) if src.resolve() == Path(FREEZE_BUILD_DIR).resolve() else None
         # Previously a build could put a portal key in both trees. Do not
         # copy or erase anything if the caller points us at an old output.
         assert_private_files_absent(src)
-        assert_private_files_absent(dst)
+        if dst is not None:
+            assert_private_files_absent(dst)
         for resource_dir in ("resources", "template"):
             assert_private_files_absent(Path(resource_dir))
         super().run()
@@ -198,8 +209,9 @@ class build_exe(cx_build_exe):
             package = src / "lib" / "SpoutGL"
             if not (package / "Spout.dll").is_file() or not any(package.glob("_spoutgl*.pyd")):
                 raise RuntimeError("ビルド出力に SpoutGL の DLL または拡張モジュールがありません。")
-        dst.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        if dst is not None:
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
 
 
 executables = [

@@ -1,0 +1,123 @@
+"""Exercise the GNU make packaging boundary on Linux/WSL using dummy files.
+
+No SDK, credentials, Windows executable, or network access is used.
+Run explicitly: python3 -B misc/verify_make_packaging.py
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from zipfile import ZipFile
+
+
+MAKEFILE = Path(__file__).resolve().parents[1] / "Makefile"
+
+
+class MakePackaging(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        shutil.copyfile(MAKEFILE, self.root / "Makefile")
+        self.runtime = self.root / "sdvx_helper"
+        self.dest = self.root / "local" / "sdvx_helper"
+        self.old_zip = self.root / "sdvx_helper.zip"
+        self.runtime.mkdir()
+        self.dest.mkdir(parents=True)
+        (self.runtime / ".built").touch()
+        (self.runtime / "sdvx_helper.db").write_bytes(b"old-dummy-db")
+        (self.runtime / "config.json").write_text('{"demo": true}', encoding="utf-8")
+        (self.runtime / "log").mkdir()
+        (self.runtime / "log" / "local.log").write_bytes(b"old-dummy-log")
+        (self.dest / "sdvx_helper.db").write_bytes(b"sync-dummy-db")
+        (self.dest / "jacket_webhooks.env").write_bytes(b"dummy-runtime-sidecar")
+        self.stubs = self.root / "stubs"
+        self.stubs.mkdir()
+        self.stub("uv", """import os, sys
+from pathlib import Path
+expected = ["run", "setup.py", "build_exe"]
+if sys.argv[1:4] != expected or len(sys.argv) != 5:
+    raise SystemExit(8)
+Path("freeze-was-called").touch()
+if os.getenv("STUB_FAILURE") == "build":
+    raise SystemExit(17)
+stage = Path(sys.argv[4].removeprefix("--build-exe="))
+assert len(stage.parts) == 2 and stage.parent.name.startswith(".sdvx-package.")
+stage.mkdir()
+(stage / "sdvx_helper.exe").write_bytes(b"new-dummy-exe")
+""")
+        self.stub("archive", """import os, sys
+from pathlib import Path
+from zipfile import ZipFile
+with ZipFile(sys.argv[1], "w") as output:
+    for path in Path(sys.argv[2]).rglob("*"):
+        if path.is_file():
+            output.write(path)
+if os.getenv("STUB_FAILURE") == "archive":
+    raise SystemExit(18)
+""")
+        self.stub("sync", """import os, shutil, sys
+if sys.argv[1:3] != ["-av", "--"] or len(sys.argv) != 5:
+    raise SystemExit(9)
+if os.getenv("STUB_FAILURE") == "sync":
+    raise SystemExit(19)
+shutil.copytree(sys.argv[3], sys.argv[4], dirs_exist_ok=True)
+""")
+
+    def stub(self, name, body):
+        path = self.stubs / name
+        path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        path.chmod(0o700)
+
+    def make(self, goal, fail=""):
+        result = subprocess.run(
+            ["make", goal, f"WUV={self.stubs / 'uv'}", f"ZIP={self.stubs / 'archive'}",
+             f"RSYNC={self.stubs / 'sync'}", "SYNC_DEST=local"],
+            env={"PATH": os.environ["PATH"], "STUB_FAILURE": fail},
+            cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertTrue((self.root / "freeze-was-called").is_file(), result.stderr)
+        self.assertEqual((self.runtime / "sdvx_helper.db").read_bytes(), b"old-dummy-db")
+        self.assertEqual((self.runtime / "log" / "local.log").read_bytes(), b"old-dummy-log")
+        self.assertEqual((self.dest / "sdvx_helper.db").read_bytes(), b"sync-dummy-db")
+        self.assertEqual((self.dest / "jacket_webhooks.env").read_bytes(), b"dummy-runtime-sidecar")
+        self.assertEqual(list(self.root.glob(".sdvx-package.*")), [])
+        return result
+
+    def assert_clean_zip(self):
+        with ZipFile(self.old_zip) as archive:
+            self.assertEqual(archive.namelist(), ["sdvx_helper/sdvx_helper.exe"])
+            self.assertEqual(archive.read("sdvx_helper/sdvx_helper.exe"), b"new-dummy-exe")
+
+    def test_zip_only_regeneration_uses_clean_stage_without_copying_old_runtime(self):
+        result = self.make("sdvx_helper.zip")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_clean_zip()
+
+    def test_normal_build_keeps_previous_zip_on_freeze_or_archive_failure(self):
+        for fail in ("build", "archive"):
+            with self.subTest(fail=fail):
+                self.old_zip.write_bytes(b"old-public-zip")
+                result = self.make("all", fail)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.old_zip.read_bytes(), b"old-public-zip")
+
+    def test_build_sync_copies_only_clean_payload_and_keeps_destination_data(self):
+        result = self.make("build-sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_clean_zip()
+        self.assertEqual((self.dest / "sdvx_helper.exe").read_bytes(), b"new-dummy-exe")
+        self.assertFalse((self.dest / "config.json").exists())
+        self.assertFalse((self.dest / "log").exists())
+
+    def test_sync_failure_does_not_replace_previous_public_zip(self):
+        self.old_zip.write_bytes(b"old-public-zip")
+        result = self.make("build-sync", "sync")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.old_zip.read_bytes(), b"old-public-zip")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
