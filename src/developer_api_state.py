@@ -91,7 +91,8 @@ class DeveloperApiState:
         self._live_observed = self._live_sample_at = self._live_deadline = None
         self._reset_score_history()
 
-    def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None, live_deadline=None):
+    def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None, live_deadline=None,
+              snapshot_only=False):
         # The intervening play number is reserved for transport-side invalidation.
         sequence = self.sequences[topic] + (2 if topic == "play" else 1)
         self.sequences[topic] = sequence
@@ -102,6 +103,9 @@ class DeveloperApiState:
         else:
             if live_generation is None:
                 self.transport.submit(topic, envelope, ordered=ordered)
+            elif snapshot_only:
+                self.transport.submit(topic, envelope, live_generation=live_generation,
+                                      live_deadline=live_deadline, snapshot_only=True)
             else:
                 self.transport.submit(topic, envelope, ordered=ordered, live_generation=live_generation,
                                       live_deadline=live_deadline)
@@ -124,8 +128,9 @@ class DeveloperApiState:
             self._emit("screen", dict(mode=key[0], capture_ready=key[1], score_display=key[2]),
                        key[3], ordered=True)
 
-    def _play(self, now, *, ordered=False):
-        self._last_play_publish = now
+    def _play(self, now, *, ordered=False, snapshot_only=False):
+        if not snapshot_only:
+            self._last_play_publish = now
         score, ex_score = self._live_values
         payload = dict(active=self._active, music=self._play_music, score_display=self._live_display,
                        score=score, ex_score=ex_score, score_valid=score is not None,
@@ -133,7 +138,7 @@ class DeveloperApiState:
                        observed_at_ms=self._live_observed)
         self._emit("play", payload, self._play_id, ordered=ordered,
                    live_generation=self._live_generation if self._live_display is not None else None,
-                   live_deadline=self._live_deadline)
+                   live_deadline=self._live_deadline, snapshot_only=snapshot_only)
 
     def _clear_live(self):
         self._live_generation = self._live_display = self._live_observed = None
@@ -270,6 +275,10 @@ class DeveloperApiState:
         if previous != (mode, self._live_values) or new_subscription and mode is not None:
             self._play(now, ordered=previous[0] != mode or tuple(v is None for v in previous[1])
                        != tuple(v is None for v in self._live_values))
+        elif self._live_sample_at is not None:
+            # A new observation of the same values refreshes snapshot state,
+            # but not the broadcast cadence or any already-issued envelope.
+            self._play(now, snapshot_only=True)
 
     def _clear_identity(self, now):
         self._reset_score_history()
