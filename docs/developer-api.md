@@ -6,6 +6,8 @@ sdvx_helper の画面状態、選曲した譜面、プレー状態、保存済�
 
 評価者が用意した両モードの校正JSONで検証する場合は、SDVX Helperを起動する端末で環境変数 `SDVX_PLAY_SCORE_CALIBRATION` にそのローカルファイルを指定してからAPIを起動してください。両モードのラベル・座標・数字参照値を実画面で別々に校正します。未指定・不正な設定ではライブ読取をしません。合成画像の成功は実機対応を意味しません。画像比較は `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json` で実行できます。
 
+固定の[検証用校正JSON](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json)をローカルに保存できます（SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`）。通常配布版でも、保存したファイルの絶対パスを環境変数 `SDVX_PLAY_SCORE_CALIBRATION` に指定して起動したときだけ読み取りが有効になります。APIをONにするだけでは無校正のままです。
+
 ## 設定と接続
 
 設定画面の「開発者向けAPI」を有効にし、ポート（1〜65535）を指定して保存します。初期状態では無効、既定ポートは8770です。無効化・ポート変更で既存接続が切断されます。ポート競合時はAPIだけ起動せず、別ポートやLANへ自動で切り替わることはありません。
@@ -59,6 +61,8 @@ play の sequence には欠番があり得ます。最後の購読が切れた�
 `mode` は `init`（画面未判定）、`select`、`detect`（曲決定後の情報画面）、`play`、`result`。取得できない場合は `capture_ready=false` です。通常・EXリザルトは同じ `result` 画面として扱い、`score_display` で `score`、`ex_score`、不明・対象外の `null` を区別します。
 
 `music` の `title` は曲名、`difficulty` は `NOV / ADV / EXH / MXM`。MXMは第4枠の総称で、元の譜面種別は推測しません。`level` は整数または不明の `null`、`source` は `select / detect / result / fallback` のいずれかです。曲名または難易度が特定できなければ `music=null`。選曲・曲決定の読取失敗や画面離脱時は、前曲を返し続けません。照合には曲名・難易度・レベルを使い、曲名と難易度だけのIDで一意とは仮定しません。
+
+画面離脱時に公開の `select.music` は消えます。プレー開始につなぐ候補だけは、取得が継続している間、曲決定（`detect`）なら8秒未満、通常の選曲なら2秒未満保持します。取得が2秒以上途切れたり、取得入力を変更したりすると、前の譜面候補やプレーIDは引き継ぎません。表示設定だけの変更は同じプレーを維持します。
 
 ### `play`
 

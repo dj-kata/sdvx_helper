@@ -17,10 +17,11 @@ FIXTURE = "synthetic-test-data-not-a-credential"
 
 class FakeFreezeCommand:
     called = False
+    build_exe = "build/sdvx_helper_freeze"
 
     def run(self):
         self.called = True
-        stage = Path("build/sdvx_helper_freeze")
+        stage = Path(self.build_exe)
         stage.mkdir(parents=True)
         (stage / "public-file.txt").write_text("built", encoding="utf-8")
 
@@ -83,6 +84,36 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
                     command.run()
                 self.assertFalse(command.called)
                 self.assertEqual(private.read_text(encoding="utf-8"), FIXTURE)
+
+    def test_custom_package_stage_does_not_read_or_write_old_runtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module, _ = self.setup_module(root)
+            old = root / "sdvx_helper"
+            old.mkdir()
+            (old / "sdvx_helper.db").write_text(FIXTURE, encoding="utf-8")
+            command = module["build_exe"]()
+            command.build_exe = "build/new-stage/sdvx_helper"
+            with chdir(root):
+                command.run()
+            self.assertTrue((root / command.build_exe / "public-file.txt").is_file())
+            self.assertEqual((old / "sdvx_helper.db").read_text(encoding="utf-8"), FIXTURE)
+            self.assertFalse((old / "public-file.txt").exists())
+
+    def test_packaging_rejects_runtime_logs_and_custom_database_names(self):
+        for relative in ("log/session.log", "state/results.sqlite3", "capture/events.jsonl"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                module, _ = self.setup_module(root)
+                command = module["build_exe"]()
+                command.build_exe = "build/new-stage/sdvx_helper"
+                bad = root / command.build_exe / relative
+                bad.parent.mkdir(parents=True)
+                bad.write_text(FIXTURE, encoding="utf-8")
+                with chdir(root), self.assertRaisesRegex(RuntimeError, "Private files found"):
+                    command.run()
+                self.assertFalse(command.called)
+                self.assertEqual(bad.read_text(encoding="utf-8"), FIXTURE)
 
     def test_private_freezer_output_not_copied(self):
         with tempfile.TemporaryDirectory() as directory:

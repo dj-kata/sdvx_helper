@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from concurrent.futures import Future
-from time import time_ns
+from time import monotonic, time_ns
 from dataclasses import dataclass, field
 import json
 import logging
@@ -52,6 +52,11 @@ class _Frame:
     event_only: bool = False
     wire: str | None = None
     live_generation: int | None = None
+    live_deadline: float | None = None
+    invalidated: _Frame | None = None
+
+    def expired(self):
+        return self.live_deadline is not None and monotonic() >= self.live_deadline
 
     def encoded(self):
         if self.wire is None:
@@ -173,10 +178,11 @@ class DeveloperApiServer:
         with self._lock:
             return self._play_generation if self._accepting and "play" in self._active_topics else None
 
-    def submit(self, topic, envelope, *, ordered=False, event_only=False, live_generation=None):
+    def submit(self, topic, envelope, *, ordered=False, event_only=False, live_generation=None, live_deadline=None):
         if topic not in TOPICS:
             raise ValueError('Unknown developer API topic')
-        frame = _Frame(topic, envelope, ordered or event_only, event_only, live_generation=live_generation)
+        frame = _Frame(topic, envelope, ordered or event_only, event_only,
+                       live_generation=live_generation, live_deadline=live_deadline)
         with self._lock:
             if not self._accepting:
                 return False
@@ -308,17 +314,23 @@ class DeveloperApiServer:
             if self._clients.get(peer) is not client:
                 break
             frame = self._latest.get(topic)
-            if frame is not None and frame.live_generation is not None and frame.live_generation != self.play_generation():
-                # Invalidate the last observation, not the earlier baseline.
-                # The producer reserves the next play sequence for this event.
-                value = frame.value
-                data = dict(value["data"], score_display=None, score=None, ex_score=None,
-                            score_valid=False, ex_score_valid=False, valid=False, observed_at_ms=None)
-                frame = _Frame("play", dict(value, data=data, sequence=value["sequence"] + 1,
-                                            timestamp_ms=time_ns() // 1_000_000))
-                self._retain(frame)
             if frame is not None:
+                if frame.expired() or (frame.live_generation is not None
+                                       and frame.live_generation != self.play_generation()):
+                    frame = self._invalidate_play_frame(frame)
                 self._offer(peer, client, frame)
+
+    def _invalidate_play_frame(self, frame):
+        # Reuse one invalidation per observation, including across slow
+        # subscribers. The producer reserves the intervening sequence.
+        if frame.invalidated is None:
+            value = frame.value
+            data = dict(value["data"], score_display=None, score=None, ex_score=None,
+                        score_valid=False, ex_score_valid=False, valid=False, observed_at_ms=None)
+            frame.invalidated = _Frame("play", dict(value, data=data, sequence=value["sequence"] + 1,
+                                                     timestamp_ms=time_ns() // 1_000_000))
+            self._retain(frame.invalidated)
+        return frame.invalidated
 
     async def _request(self, peer, message):
         client = self._clients.get(peer)
@@ -348,6 +360,8 @@ class DeveloperApiServer:
                 client.ready.clear()
                 while client.queue and self._is_current(client.epoch):
                     _, frame = client.queue.popitem(last=False)
+                    if frame.expired():
+                        frame = self._invalidate_play_frame(frame)
                     wire = frame.encoded()
                     if not self._is_current(client.epoch):
                         return

@@ -295,6 +295,17 @@ class GitHubUpdater:
         download_verified_asset(url, filepath, asset.digest, on_progress=progress)
         self._check_cancelled(cancelled)
 
+    def validate_staged_version(self, release_tag):
+        """A valid digest identifies the asset, not the version it contains."""
+        staged = self.temp_dir / self.zipfile_basename / "version.txt"
+        try:
+            archive_version = self.parse_version(staged.read_text(encoding="utf-8").strip())
+            release_version = self.parse_version(release_tag)
+        except (OSError, UnicodeError, version.InvalidVersion) as exc:
+            raise GitHubUpdateError("更新用ZIP内の version.txt がないか、形式が不正です。") from exc
+        if archive_version != release_version:
+            raise GitHubUpdateError("更新用ZIP内のバージョンがリリースタグと一致しません。")
+
     def create_restart_script(self):
         """終了後に全ファイルを更新する。失敗時は再起動せず展開元を残す。"""
         if not sys.platform.startswith('win'):
@@ -387,12 +398,12 @@ exit /b 1
             if sys.platform != 'win32':
                 messagebox.showerror("アップデート確認", "自動更新はWindowsでのみ利用できます。", parent=self.root)
                 return False
-            return self.prepare_update(download_url)
+            return self.prepare_update(download_url, latest)
         finally:
             self.root.destroy()
             self.root = None
 
-    def prepare_update(self, download_url):
+    def prepare_update(self, download_url, release_tag):
         events = queue.SimpleQueue()
         self.cancelled = threading.Event()
         self.status_var.set("最新版をダウンロード中...")
@@ -404,6 +415,8 @@ exit /b 1
                 self._check_cancelled(self.cancelled)
                 events.put(('status', '更新用ファイルを展開中...'))
                 shutil.unpack_archive(zip_path, self.temp_dir)
+                self._check_cancelled(self.cancelled)
+                self.validate_staged_version(release_tag)
             except UpdateCancelled:
                 pass
             except requests.RequestException as exc:

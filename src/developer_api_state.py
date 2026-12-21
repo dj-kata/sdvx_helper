@@ -85,12 +85,13 @@ class DeveloperApiState:
         self._play_gap = self._result_gap = None
         self._result = None
         self._last_frame_at = self._token = None
+        self._capture_input_key = None
         self._live_generation = self._live_display = None
         self._live_values = (None, None)
-        self._live_observed = None
+        self._live_observed = self._live_sample_at = self._live_deadline = None
         self._reset_score_history()
 
-    def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None):
+    def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None, live_deadline=None):
         # The intervening play number is reserved for transport-side invalidation.
         sequence = self.sequences[topic] + (2 if topic == "play" else 1)
         self.sequences[topic] = sequence
@@ -102,7 +103,8 @@ class DeveloperApiState:
             if live_generation is None:
                 self.transport.submit(topic, envelope, ordered=ordered)
             else:
-                self.transport.submit(topic, envelope, ordered=ordered, live_generation=live_generation)
+                self.transport.submit(topic, envelope, ordered=ordered, live_generation=live_generation,
+                                      live_deadline=live_deadline)
 
     def initial(self):
         messages = self._initial = []
@@ -130,10 +132,12 @@ class DeveloperApiState:
                        ex_score_valid=ex_score is not None, valid=score is not None and ex_score is not None,
                        observed_at_ms=self._live_observed)
         self._emit("play", payload, self._play_id, ordered=ordered,
-                   live_generation=self._live_generation if self._live_display is not None else None)
+                   live_generation=self._live_generation if self._live_display is not None else None,
+                   live_deadline=self._live_deadline)
 
     def _clear_live(self):
         self._live_generation = self._live_display = self._live_observed = None
+        self._live_sample_at = self._live_deadline = None
         self._live_values = (None, None)
         for idx in range(2):
             self._break_score_streak(idx)
@@ -235,12 +239,16 @@ class DeveloperApiState:
         return value
 
     @_guard
-    def observe_live(self, reading, observed_ms, generation, *, now=None):
+    def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None):
         if not self._active or self.mode != "play" or not self.capture_ready:
             return
         if generation is None or generation != self.transport.play_generation():
             return
-        now = monotonic() if now is None else now
+        wall_now = monotonic()
+        now = wall_now if now is None else now
+        sample = now if sampled_at is None else sampled_at
+        if not sample <= now < sample + FRAME_TIMEOUT:
+            reading = None
         mode = getattr(reading, "score_display", None)
         if mode not in ("score", "ex_score"):
             mode = None
@@ -254,6 +262,11 @@ class DeveloperApiState:
             self._live_values = (self._validated_score(0, reading.score, now),
                                  self._validated_score(1, reading.ex_score, now))
         self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
+        self._live_sample_at = sample if self._live_observed is not None else None
+        # The transport uses the process clock even when an offline replay
+        # drives this state with simulated times. Only OCR renews this deadline.
+        self._live_deadline = (wall_now + (sample + FRAME_TIMEOUT - now)
+                               if self._live_sample_at is not None else None)
         if previous != (mode, self._live_values) or new_subscription and mode is not None:
             self._play(now, ordered=previous[0] != mode or tuple(v is None for v in previous[1])
                        != tuple(v is None for v in self._live_values))
@@ -269,6 +282,47 @@ class DeveloperApiState:
         if self._result is not None:
             self._result = None
             self._emit("result", _outcome("unavailable"), ordered=True)
+
+    @staticmethod
+    def _capture_key(config):
+        """Settings that select the pixels, not display or OBS control options."""
+        if isinstance(config, dict):
+            read = config.get
+        else:
+            def read(name, default=None):
+                return getattr(config, name, default)
+
+        def setting(name, default=""):
+            return str(read(name, default) or default).strip()
+
+        mode = read("capture_method", "direct_window")
+        if mode == "direct_window":
+            return mode, setting("direct_capture_exe").casefold(), setting("direct_capture_title").casefold()
+        if mode == "spout":
+            return mode, setting("spout_sender_name", "Spout_OBS_Filter") or "Spout_OBS_Filter"
+        return (mode, setting("websocket_host", "localhost").casefold(),
+                read("websocket_port", 4444), read("obs_scene_collection", ""),
+                read("monitor_source_name", ""))
+
+    @_guard
+    def sync_capture_input(self, config, previous_config=None, *, now=None):
+        current = self._capture_key(config)
+        prior = self._capture_input_key
+        if prior is None and previous_config is not None:
+            prior = self._capture_key(previous_config)
+        self._capture_input_key = current
+        if prior is None or prior == current:
+            return
+        now = monotonic() if now is None else now
+        old_play_snapshot = not self._active and self._play_id is not None
+        self._play_id = self._play_music = None
+        self._clear_identity(now)
+        if old_play_snapshot:
+            self._play(now, ordered=True)
+        self._set_selection(None)
+        self._last_frame_at = self._token = None
+        self.mode, self.capture_ready, self.score_display = "init", False, None
+        self._screen()
 
     @_guard
     def frame(self, ready, token=None, *, sampled_at=None, now=None):
@@ -295,6 +349,8 @@ class DeveloperApiState:
         reused = not new_token and last is not None and 0 <= now - last < FRAME_TIMEOUT
         available = bool(ready and within_timeout and (fresh or reused))
         if self._live_generation is not None and self.transport.play_generation() != self._live_generation:
+            self._invalid_live(now)
+        if self._live_sample_at is not None and now >= self._live_sample_at + FRAME_TIMEOUT:
             self._invalid_live(now)
         if not available:
             if self._selection is not None:

@@ -676,16 +676,18 @@ class MainWindow(MainWindowUI):
 
     def open_obs_dialog(self):
         """OBS制御設定ダイアログを開く"""
+        previous_config = deepcopy(vars(self.config))
         dialog = OBSControlDialog(self.config, self.obs_manager, parent=self)
         if dialog.exec():
-            self._apply_config_changes()
+            self._apply_config_changes(previous_config)
             self.statusBar().showMessage("OBS制御設定を更新しました", 3000)
 
     def open_discord_config_dialog(self):
         """Discord連携設定ダイアログを開く"""
+        previous_config = deepcopy(vars(self.config))
         dialog = DiscordConfigDialog(self.config, parent=self)
         if dialog.exec():
-            self._apply_config_changes()
+            self._apply_config_changes(previous_config)
             self.statusBar().showMessage("Discord連携設定を更新しました", 3000)
 
     def open_score_viewer(self):
@@ -769,12 +771,16 @@ class MainWindow(MainWindowUI):
         """設定変更を全モジュールに反映。APIのみの変更は配信し直さない。"""
         self.config.load_config()
         self._sync_developer_api()
+        changed = set()
         if previous_config is not None:
             current = vars(self.config)
             changed = {key for key in current.keys() | previous_config.keys()
                        if not key.startswith('_') and current.get(key) != previous_config.get(key)}
             if changed and changed <= DEVELOPER_API_CONFIG_KEYS:
                 return False
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.sync_capture_input(self.config, previous_config)
         self.obs_manager.set_config(self.config)
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
@@ -790,6 +796,9 @@ class MainWindow(MainWindowUI):
         self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         if not self.obs_manager.uses_obs_websocket():
             self.obs_manager.disconnect()
+        elif changed & {"websocket_host", "websocket_port", "websocket_password", "obs_scene_collection"}:
+            self.obs_manager.disconnect()
+            self.obs_manager.connect()
         elif not self.obs_manager.is_connected:
             self.obs_manager.connect()
         self._refresh_autoload_offset_dependent_state()
@@ -872,7 +881,7 @@ class MainWindow(MainWindowUI):
         finished = monotonic()
         if finished - sampled_at >= 1.0:
             value = None
-        api.observe_live(value, observed, generation, now=finished)
+        api.observe_live(value, observed, generation, sampled_at=sampled_at)
 
     def _schedule_developer_api_poll(self):
         # Use one coalescing timer, and only while an API bind/stop is pending.
@@ -909,6 +918,10 @@ class MainWindow(MainWindowUI):
         """メインループ - 100ms毎に呼ばれる"""
         api = self.__dict__.get("_developer_api_state")
         try:
+            # OBS controls can change the shared capture config in a modal
+            # dialog while Qt timers still run. Notice it before reading pixels.
+            if api is not None:
+                api.sync_capture_input(self.config)
             if not self.obs_manager.is_capture_ready():
                 if api is not None:
                     api.frame(False)
