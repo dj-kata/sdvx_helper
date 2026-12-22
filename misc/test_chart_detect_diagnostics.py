@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 
 from src.chart_detect_diagnostics import ChartDetectDiagnostics, MAX_DECISIONS
-from src.classes import clear_lamp, difficulty
+from src.classes import clear_lamp, difficulty, screen_orientation
 from src.define import HASH_DETECT_EXHAUST_FULL, HASH_DIFFICULTY, RECT_INFO_DIFF, RECT_INFO_LV
 from src.developer_api_state import DeveloperApiState
 from src.screen_reader import ScreenReader
@@ -229,6 +229,103 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
                 second.record({"i": -1}, {"diff_img": image})
             self.assertFalse(second.enabled)
             self.assertEqual(file.read_bytes(), before)
+
+    def test_capture_environment_has_precedence_and_labels_all_sources(self):
+        with patch.dict(os.environ, SDVX_CAPTURE_DIAGNOSTICS="new",
+                        SDVX_PLAY_SCORE_DIAGNOSTICS="legacy"):
+            diag = ChartDetectDiagnostics.from_environment()
+        self.assertTrue(diag.extended)
+        self.assertEqual(diag.path, Path("new"))
+        for spout, direct, expected in ((True, False, "spout"), (False, True, "direct_window"),
+                                        (False, False, "obs_websocket")):
+            with self.subTest(source=expected):
+                manager = NS(is_spout_capture=lambda: spout, is_direct_capture=lambda: direct,
+                             capture_sample=(1, 2), capture_sample_at=10.5)
+                evidence = diag.capture_context(manager, NS(normalization_evidence={"rotation_degrees": 90}))
+                self.assertEqual(evidence["capture_method"], expected)
+                self.assertEqual(evidence["frame_token"], (1, 2) if spout else None)
+                self.assertEqual(evidence["normalization"]["rotation_degrees"], 90)
+
+    def test_rotation_preserves_same_result_markers_and_records_actual_transforms(self):
+        from src.define import RECT_ONRESULT_VAL0, RECT_ONRESULT_VAL1
+        portrait = Image.new("RGB", (1080, 1920), (80, 80, 80))
+        for filename, box in (("onresult.png", RECT_ONRESULT_VAL0), ("onresult2.png", RECT_ONRESULT_VAL1)):
+            with Image.open(ROOT / "resources" / filename) as anchor:
+                self.assertEqual(anchor.size, (box[2] - box[0], box[3] - box[1]))
+                portrait.paste(anchor, box[:2])
+        readers = []
+        for input_image, orientation in ((portrait, screen_orientation.top_up),
+                                         (portrait.rotate(270, expand=True), screen_orientation.top_right)):
+            reader = ScreenReader(Mock(), orientation)
+            reader.update_screen(input_image, diagnostics=True)
+            self.assertTrue(reader.detect_screen().is_result_screen())
+            self.assertEqual(reader.normalization_evidence["input_size"], input_image.size)
+            self.assertEqual(reader.normalization_evidence["rotation_degrees"], orientation.rotate_angle())
+            self.assertEqual(reader.normalization_evidence["normalized_size"], (1080, 1920))
+            readers.append(reader)
+        for reader in readers:
+            self.assertEqual(reader.corrected_screen.tobytes(), portrait.tobytes())
+        self.assertEqual(readers[0].capture_diagnostic_regions(result=True)[0],
+                         readers[1].capture_diagnostic_regions(result=True)[0])
+        with TemporaryDirectory() as tmp:
+            diag = ChartDetectDiagnostics(Path(tmp), extended=True)
+            diag.record_result({"new_mode": readers[1].detect_screen().name}, readers[1])
+            result = Path(tmp) / "result-detect"
+            line = json.loads((result / "frames.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(line["val0_distance"], 0)
+            self.assertEqual(line["val1_distance"], 0)
+            self.assertEqual(set(line["images"]), {"val0", "val1", "score_mode"})
+            for name in line["images"].values():
+                with Image.open(result / name) as saved:
+                    self.assertLess(saved.width, 500)
+                    self.assertLess(saved.height, 100)
+
+    def test_terminal_wait_captures_before_and_after_without_renewal(self):
+        from src.chart_detect_diagnostics import MAX_TERMINAL_FRAMES
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            diag = ChartDetectDiagnostics(path, extended=True)
+            reader = ScreenReader(Mock(), screen_orientation.top_up)
+            img = Image.new("RGB", (1080, 1920), (12, 34, 56))
+            reader.update_screen(img, diagnostics=True)
+            manager = NS(is_spout_capture=lambda: True, is_direct_capture=lambda: False,
+                         capture_sample=None, capture_sample_at=None)
+            def event(t, old, new, token=None):
+                manager.capture_sample = (1, round(t*1000)) if token is None else token
+                manager.capture_sample_at = t
+                diag.observe_terminal(manager, reader, old, new, t)
+            event(0, "detect", "play")
+            event(.4, "play", "play")
+            self.assertFalse((path / "terminal-detect").exists())
+            event(.644, "play", "init")
+            event(1.0, "init", "init")
+            event(1.01, "init", "init", token=(1, 1000))
+            event(3.276, "init", "play")
+            event(5.0, "play", "play")
+            event(9.945, "play", "result_exscore")
+            rows = [json.loads(line) for line in (path / "terminal-detect/frames.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["monotonic"] for row in rows], [.4, .644, 1.0, 3.276, 5.0, 9.945])
+            self.assertEqual(rows[0]["phase"], "before_departure")
+            self.assertEqual(rows[-1]["phase"], "terminal_wait")
+            self.assertEqual(rows[-1]["new_mode"], "result_exscore")
+            for row in rows:
+                self.assertEqual(set(row["images"]), {"play0", "play1", "lane"})
+                with Image.open(path / "terminal-detect" / row["images"]["lane"]) as crop:
+                    self.assertEqual(crop.size, (380, 530))
+            self.assertLess(diag.terminal_count, MAX_TERMINAL_FRAMES)
+
+    def test_terminal_sampling_stops_on_original_deadline_without_result(self):
+        with TemporaryDirectory() as tmp:
+            diag = ChartDetectDiagnostics(Path(tmp), extended=True)
+            reader = Mock(normalization_evidence={})
+            reader.terminal_diagnostic_regions.return_value = ({}, {})
+            manager = NS(is_spout_capture=lambda: False, is_direct_capture=lambda: True)
+            diag.observe_terminal(manager, reader, "play", "init", 0)
+            diag.observe_terminal(manager, reader, "init", "play", 3)
+            diag.observe_terminal(manager, reader, "play", "init", 8)
+            diag.observe_terminal(manager, reader, "init", "init", 10.01)
+            self.assertEqual(diag.terminal_count, 3)
+            self.assertIsNone(diag._terminal_at)
 
     def test_disabled_unless_explicit_environment(self):
         with patch.dict(os.environ, {}, clear=True):
