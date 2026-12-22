@@ -171,6 +171,71 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.assertEqual(self.db._session_images[self.app._session_result_image_id].title,
                          "Unknown result")
 
+    def check_decision_retry_isolation(self, *, api_on, first, title, diff, expected):
+        self.start(api_on=api_on)
+        self.tick(Mode.detect)
+        self.app.detect_enter_time -= DETECT_CAPTURE_DELAY + 1
+        self.app._write_obs_text.reset_mock()
+        self.app._broadcast_nowplaying.reset_mock()
+        self.app._send_discord_result.reset_mock()
+        self.app._send_unknown_discord_result_once.reset_mock()
+        self.reader.read_from_detect.reset_mock()
+        self.reader.read_from_detect.side_effect = [
+            first, dict(title="Chart X", difficulty=difficulty.exhaust,
+                        difficulty_hash_matched=True)]
+        self.tick(Mode.detect)
+        self.tick(Mode.detect)
+        self.assertEqual(self.reader.read_from_detect.call_count, 2 if api_on else 1)
+        self.tick(Mode.init)
+        self.tick(Mode.play)
+        if api_on:
+            self.assertEqual(self.sink.last_play()["data"]["music"]["title"], "Chart X")
+        for _ in range(2):
+            self.result(title, diff=diff)
+        # The actual SQLite row and normal notification must be independent
+        # of optional API-only recognition attempts.
+        self.assertEqual(self.rows(), expected)
+        self.assertEqual([tuple(row) for row in self.db.db.execute(
+            "SELECT title, difficulty, score, exscore, lamp, level FROM personal_results ORDER BY id"
+        ).fetchall()], [(t, d, score, 2345, clear_lamp.clear.value, 18) for t, d, score in expected])
+        self.assertEqual(self.app._send_discord_result.call_count, len(expected))
+        self.assertEqual(len(self.sink.confirmed()), len(expected) if api_on else 0)
+        self.assertEqual(self.app._broadcast_nowplaying.call_count, int(first is not None))
+        self.assertEqual(self.app._write_obs_text.call_count, int(first is not None))
+        if first:
+            self.assertEqual(self.app._broadcast_nowplaying.call_args.args[1:3],
+                             (first["title"], first["difficulty"]))
+        if not expected:
+            self.assertTrue(self.app._send_unknown_discord_result_once.called)
+
+    def test_failed_decision_retry_does_not_change_database_api_on(self):
+        self.check_decision_retry_isolation(api_on=True, first=None, title=None,
+                                            diff=difficulty.exhaust, expected=[])
+
+    def test_failed_decision_retry_does_not_change_database_api_off(self):
+        self.check_decision_retry_isolation(api_on=False, first=None, title=None,
+                                            diff=difficulty.exhaust, expected=[])
+
+    def test_unmatched_first_chart_keeps_legacy_save_api_on(self):
+        first = dict(title="Chart A", difficulty=difficulty.maximum, difficulty_hash_matched=False)
+        self.check_decision_retry_isolation(api_on=True, first=first, title=None, diff=None,
+                                            expected=[("Chart A", difficulty.maximum.value, 9123456)])
+
+    def test_unmatched_first_chart_keeps_legacy_save_api_off(self):
+        first = dict(title="Chart A", difficulty=difficulty.maximum, difficulty_hash_matched=False)
+        self.check_decision_retry_isolation(api_on=False, first=first, title=None, diff=None,
+                                            expected=[("Chart A", difficulty.maximum.value, 9123456)])
+
+    def test_result_recognized_chart_has_priority_api_on(self):
+        self.check_decision_retry_isolation(api_on=True, first=None, title="Chart Y",
+                                            diff=difficulty.advanced,
+                                            expected=[("Chart Y", difficulty.advanced.value, 9123456)])
+
+    def test_result_recognized_chart_has_priority_api_off(self):
+        self.check_decision_retry_isolation(api_on=False, first=None, title="Chart Y",
+                                            diff=difficulty.advanced,
+                                            expected=[("Chart Y", difficulty.advanced.value, 9123456)])
+
     def test_load_switch_with_api(self):
         self.assert_changed_input_without_chart()
 

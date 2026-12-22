@@ -72,6 +72,8 @@ Leaving the screen clears the public `select.music`. When capture remains contin
 
 When capture remains continuous and a play screen returns after at least two seconds of unclassified frames near the end, a new ID is deferred while the return is ambiguous. `screen.mode=play` can coexist with `play.active=false`. A result entered within ten seconds of the original departure retains the original ID. A new selection or decision screen, capture source change or capture loss of at least two seconds still establishes a separate episode. This deferral requires continuous capture. A visually indistinguishable retry may remain unassigned until the original deadline.
 
+Decision-screen retries for the API do not change legacy result fallback, OBS display or notifications. With the API disabled, only the original first read runs. The ten-second deadline starts at the first departure and is not extended by a transient return. A result beyond that deadline may still be saved and confirmed, but with play_id=null.
+
 
 ### `result`
 

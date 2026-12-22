@@ -324,7 +324,25 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
             diag.observe_terminal(manager, reader, "init", "play", 3)
             diag.observe_terminal(manager, reader, "play", "init", 8)
             diag.observe_terminal(manager, reader, "init", "init", 10.01)
-            self.assertEqual(diag.terminal_count, 3)
+            self.assertEqual(diag.terminal_count, 4)
+            diag.observe_terminal(manager, reader, "init", "init", 15.01)
+            self.assertEqual(diag.terminal_count, 4)
+            self.assertIsNone(diag._terminal_at)
+
+    def test_capture_diagnostic_includes_direct_result_after_api_bridge_expiry(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            diag = ChartDetectDiagnostics(path, extended=True)
+            reader = Mock(normalization_evidence={})
+            reader.terminal_diagnostic_regions.return_value = ({}, {})
+            manager = NS(is_spout_capture=lambda: False, is_direct_capture=lambda: True)
+            for t, old, new in ((0, "play", "play"), (1.078, "play", "init"),
+                                (3.714, "init", "play"), (8.861, "play", "init"),
+                                (11.377, "init", "result_exscore")):
+                diag.observe_terminal(manager, reader, old, new, t)
+            rows = [json.loads(line) for line in (path / "terminal-detect/frames.jsonl").read_text().splitlines()]
+            self.assertEqual(rows[-1]["new_mode"], "result_exscore")
+            self.assertEqual(rows[-1]["departure_elapsed_ms"], 10299)
             self.assertIsNone(diag._terminal_at)
 
     def test_disabled_unless_explicit_environment(self):

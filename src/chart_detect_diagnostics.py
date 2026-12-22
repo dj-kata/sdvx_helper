@@ -12,7 +12,7 @@ MAX_DECISIONS = 32
 MAX_RESULT_FRAMES = 24
 MAX_TERMINAL_FRAMES = 64
 TERMINAL_INTERVAL = 0.35
-TERMINAL_WINDOW = 10.0
+TERMINAL_WINDOW = 15.0  # diagnostic-only; API correlation remains 10 seconds
 
 
 class ChartDetectDiagnostics:
@@ -90,6 +90,8 @@ class ChartDetectDiagnostics:
         metrics, crops = reader.terminal_diagnostic_regions()
         evidence = dict(context, **metrics, old_mode=old_mode, new_mode=new_mode,
                         monotonic=now, recorded_at_ms=time_ns() // 1_000_000,
+                        departure_elapsed_ms=(round((now - self._terminal_at) * 1000)
+                                              if self._terminal_at is not None else None),
                         phase="terminal_wait" if self._terminal_at is not None else "before_departure")
         if self._terminal_at is None:
             self._terminal_before = (evidence, crops)
