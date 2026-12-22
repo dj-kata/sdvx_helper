@@ -16,6 +16,9 @@ CAPTURE_GAP = 2.0
 DETECT_HANDOFF = 8.0
 FRAME_TIMEOUT = 1.0
 RESULT_BRIDGE = 10.0
+# R34: a separate, confirmation-only deadline for a narrowly observed
+# completion-like sequence. It never extends the normal pending/live bridge.
+LATE_COMPLETION_WINDOW = 15.0
 RESULT_RESUME = 1.0
 HEARTBEAT = 2.0
 DIFFICULTIES = {"novice": "NOV", "advanced": "ADV", "exhaust": "EXH", "maximum": "MXM"}
@@ -61,6 +64,20 @@ def _outcome(status):
 
 
 @dataclass
+class _Completion:
+    play_id: str
+    chart: dict
+    departure: float
+    generation: int
+    display: str
+    values: tuple
+    return_at: float | None = None
+    first_blank: float | None = None
+    last_blank: float | None = None
+    returned: bool = False
+
+
+@dataclass
 class _Result:
     play_id: str | None
     provisional: dict | None
@@ -69,6 +86,7 @@ class _Result:
     bridge_until: float | None = None
     needs_title_check: bool = False
     recognized_key: tuple | None = None
+    late_completion: _Completion | None = None
 
 
 class DeveloperApiState:
@@ -171,6 +189,7 @@ class DeveloperApiState:
 
     def _reset_score_history(self):
         self._retry_evidence = self._resume_evidence = self._return_observation = None
+        self._completion = self._completion_live = self._completion_chart = None
         self._accepted = [None, None]
         self._score_floor = [None, None]
         self._rejoin_ceiling = [None, None]
@@ -295,7 +314,12 @@ class DeveloperApiState:
                       * (500_000 if idx == 0 else 1000)
                   and all(v is None or p is None or v < p for v, p in zip(values, prior))):
                 if old[5] == 2:
-                    self._start_play(now)
+                    # A proven same-input retry can carry the last decided
+                    # chart privately for later exact result verification.
+                    # Never publish it as the new play's music without a
+                    # fresh decision, and never reuse the old play ID.
+                    retry_chart = self._completion_chart
+                    self._start_play(now, retry_chart=retry_chart)
                     self._screen()
                     return tuple(self._validated_score(i, v, now) for i, v in enumerate(values))
                 self._retry_evidence = (mode, generation, idx, sample, value, old[5] + 1)
@@ -343,6 +367,86 @@ class DeveloperApiState:
         self._screen()
         return accepted
 
+    def _observe_completion_return(self, reading, mode, generation, sample, now):
+        candidate = self._completion
+        if candidate is None:
+            return
+        # Only positively observed, fresh *unreadable mode* samples count.
+        # A stalled reader (None), a known HUD, zero, a held high value, or
+        # a changed subscription is not evidence of the completion pattern.
+        if (candidate.return_at is None or candidate.returned
+                or generation != candidate.generation
+                or reading is None or mode is not None
+                or reading.score is not None or reading.ex_score is not None):
+            self._completion = None
+            return
+        previous = candidate.last_blank
+        if previous is not None and sample <= previous:
+            return
+        if ((previous is None and now - candidate.return_at >= FRAME_TIMEOUT)
+                or (previous is not None and sample - previous >= FRAME_TIMEOUT)):
+            self._completion = None
+            return
+        if previous is None:
+            candidate.first_blank = sample
+        candidate.last_blank = sample
+
+    def _record_completion_live(self, mode, generation, sample, reading):
+        if mode is None:
+            # A vanished HUD often precedes the first screen departure.
+            # Keep the last valid evidence, never republish it.
+            if (reading is None or reading.score is not None or reading.ex_score is not None
+                    or (self._completion_live is not None
+                        and self._completion_live[1] != generation)):
+                self._completion_live = None
+            return
+        fields = (0, 1) if mode == "score" else (1,)
+        if (self._completion_chart is not None
+                and all(self._live_values[i] is not None and self._live_values[i] > 0
+                        and self._rejoin_ceiling[i] is None and self._suspect[i] is None
+                        and self._recovery[i] is None for i in fields)):
+            self._completion_live = mode, generation, sample, self._live_values
+        else:
+            self._completion_live = None
+
+    def _completion_transition(self, old, mode, now):
+        if self._active:
+            self._completion = None
+            last = self._completion_live
+            chart = self._completion_chart
+            if (old == "play" and mode == "init" and last is not None
+                    and _identity(chart) is not None
+                    and last[1] == self.transport.play_generation()
+                    and 0 <= now-last[2] < CAPTURE_GAP):
+                self._completion = _Completion(self._play_id, chart, now, last[1], last[0], last[3])
+            self._completion_live = None
+            return
+        candidate = self._completion
+        if candidate is None:
+            return
+        elapsed = now - candidate.departure
+        if (old == "init" and mode == "play" and candidate.return_at is None
+                and 0 <= elapsed < CAPTURE_GAP):
+            candidate.return_at = now
+        elif (old == "play" and mode == "init" and candidate.return_at is not None
+                and not candidate.returned and candidate.first_blank is not None
+                and candidate.last_blank - candidate.first_blank >= FRAME_TIMEOUT
+                and 0 <= now - candidate.last_blank < FRAME_TIMEOUT
+                and now <= candidate.departure + RESULT_BRIDGE):
+            candidate.returned = True
+        elif (old == "init" and mode == "result" and candidate.returned
+                and candidate.departure + RESULT_BRIDGE < now
+                <= candidate.departure + LATE_COMPLETION_WINDOW):
+            # Move into the result context below. Pending still has null ID.
+            pass
+        else:
+            self._completion = None
+
+    def _invalidate_completion(self):
+        self._completion = self._completion_live = None
+        if self._result is not None:
+            self._result.late_completion = None
+
     @_guard
     def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None,
                      diagnostic=None):
@@ -362,6 +466,7 @@ class DeveloperApiState:
         if not self._active:
             if not self._defer_play_return(now):
                 return
+            self._observe_completion_return(reading, mode, generation, sample, now)
             resumed_values = self._resolve_play_return(reading, mode, generation, sample, now)
             if resumed_values is None:
                 if diagnostic is not None:
@@ -380,6 +485,7 @@ class DeveloperApiState:
         elif mode is not None:
             self._live_values = (self._validated_score(0, reading.score, now),
                                  self._validated_score(1, reading.ex_score, now))
+        self._record_completion_live(mode, generation, sample, reading)
         self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
         self._live_sample_at = sample if self._live_observed is not None else None
         # The transport uses the process clock even when an offline replay
@@ -461,7 +567,12 @@ class DeveloperApiState:
             self._invalid_live(now)
         if self._live_sample_at is not None and now >= self._live_sample_at + FRAME_TIMEOUT:
             self._invalid_live(now)
+        completion = self._completion or (self._result.late_completion if self._result else None)
+        if completion is not None and (now > completion.departure + LATE_COMPLETION_WINDOW
+                                      or self.transport.play_generation() != completion.generation):
+            self._invalidate_completion()
         if not available:
+            self._invalidate_completion()
             if self._play_gap is not None:
                 self._play_gap_interrupted = True
             if self._selection is not None:
@@ -516,7 +627,7 @@ class DeveloperApiState:
                 and 0 <= now - gap[2] <= RESULT_BRIDGE
                 and (now - gap[2] >= CAPTURE_GAP or any(a is not None for a in self._accepted)))
 
-    def _start_play(self, now, *, resumed=False, preserve_score_streak=False):
+    def _start_play(self, now, *, resumed=False, preserve_score_streak=False, retry_chart=None):
         self._play_gap = self._result_gap = None
         self._play_gap_interrupted = False
         if not resumed:
@@ -524,6 +635,9 @@ class DeveloperApiState:
             self._play_number += 1
             self._play_id = f"{self.session_id}-{self._play_number}"
             self._play_music = self._candidate
+            decided = self._candidate if self._candidate and self._candidate["source"] == "detect" else retry_chart
+            self._completion_chart = decided
+        self._completion = self._completion_live = None
         self._candidate = self._candidate_until = None
         self._active = True
         self._clear_live(preserve_score_streak=preserve_score_streak)
@@ -572,6 +686,7 @@ class DeveloperApiState:
             self._screen()
             return
 
+        self._completion_transition(old, mode, now)
         if self._active:
             self._active = False
             self._clear_live()
@@ -579,6 +694,8 @@ class DeveloperApiState:
             self._play_gap = (self._play_id, self._play_music, now)
             self._play_gap_interrupted = False
         if old == "result":
+            if self._result is not None:
+                self._result.late_completion = None
             self._result_gap = (self._result, now) if mode == "init" and self._result is not None else None
             self._result = None
             self._emit("result", _outcome("inactive"), ordered=True)
@@ -622,7 +739,9 @@ class DeveloperApiState:
                 linked = deadline is not None and now <= deadline
                 play_id, provisional = gap[:2] if linked else (None, None)
                 self._result = _Result(play_id, provisional, handled=handled,
-                                       bridge_until=deadline if linked else None)
+                                       bridge_until=deadline if linked else None,
+                                       late_completion=self._completion if not linked and not handled else None)
+            self._completion = None
             self._result_status()
         self._screen()
 
@@ -660,6 +779,27 @@ class DeveloperApiState:
                 or context.recognized_key is not None and context.recognized_key != (
                     row.title, row.difficulty, row.score, row.lamp)):
             context.play_id = context.provisional = None
+        candidate = context.late_completion
+        context.late_completion = None
+        if candidate is not None:
+            # A delayed result becomes linked only on independently recognized,
+            # successful settlement. Exact chart and final values are necessary
+            # but not sufficient: the bounded screen/observation evidence above
+            # must also have survived. A failed/aborted chart cannot rescue ID.
+            expected = candidate.values
+            matched_scores = (_number(row.exscore) == expected[1]
+                              and (candidate.display == "ex_score"
+                                   or _number(row.score) == expected[0]))
+            if (full_recognition and self.capture_ready
+                    and candidate.departure + RESULT_BRIDGE < monotonic()
+                    <= candidate.departure + LATE_COMPLETION_WINDOW
+                    and self.transport.play_generation() == candidate.generation
+                    and _identity(music) == _identity(candidate.chart)
+                    and (context.recognized_key is None or context.recognized_key == (
+                        row.title, row.difficulty, row.score, row.lamp))
+                    and _lamp(row.lamp) in ("clear", "exc", "maxxive", "uc", "puc")
+                    and matched_scores):
+                context.play_id, context.provisional = candidate.play_id, candidate.chart
         before = _identity(context.provisional)
         after = _identity(music)
         if not full_recognition and before and before == after:
