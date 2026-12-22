@@ -53,8 +53,8 @@ Either score display is supported; by default one play is recorded. If no result
 confirms, leave it visible briefly and then use Ctrl+C. The local
 `capture-diagnostics.zip` contains the revision, API events, separate handoff
 and identity checks, bounded chart/result anchor crops, normalization metadata,
-bounded terminal transition anchor/lane crops for the ten seconds after the
-original departure (to investigate the completion animation), and bounded live
+bounded terminal transition anchor/lane crops for 15 seconds after the
+original departure (the API correlation deadline remains ten seconds), and bounded live
 score diagnostics. No credentials, app configuration, database
 or full screenshots are included. Nothing is uploaded automatically.
 

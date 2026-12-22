@@ -317,7 +317,16 @@ class DeveloperApiState:
         accepted = [self._validated_score(i, v, now) for i, v in enumerate(values)]
         (self._accepted, self._score_floor, self._rejoin_ceiling,
          self._suspect, self._recovery) = history
-        if not any(v is not None for v in accepted):
+        if any(p is not None for p in prior):
+            # The *same* channel must have a comparable baseline, actually
+            # increase, and pass the guard. A valid plateau (or a previously
+            # unreadable channel) cannot validate the other channel's jump.
+            if not any(v is not None and p is not None and v > p
+                       for v, p in zip(accepted, prior)):
+                return False
+        elif accepted[idx] is None:
+            # No baseline: the two-sample evidence above must be accepted
+            # in its own channel, rather than by the other score.
             return False
         self._start_play(now, resumed=True)
         self._screen()

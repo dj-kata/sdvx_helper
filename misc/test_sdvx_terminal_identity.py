@@ -7,10 +7,11 @@ from src.developer_api_state import DeveloperApiState
 
 
 class TerminalIdentityTests(unittest.TestCase):
-    def start(self, *, chart=False):
+    def start(self, *, chart=False, direct=False):
         self.sink = Sink()
         self.api = DeveloperApiState(self.sink)
         self.ms, self.mode, self.gen = -1000, "init", 1
+        self.direct = direct
         if chart:
             self.go(-500, "detect")
             self.api.selection("Test", NS(name="exhaust"), 17, "detect")
@@ -19,7 +20,8 @@ class TerminalIdentityTests(unittest.TestCase):
 
     def go(self, ms, mode, *, outage=False, changed=False):
         def frame(at, mode):
-            self.api.frame(True, (self.gen, at), sampled_at=at/1000, now=at/1000)
+            token = None if getattr(self, "direct", False) else (self.gen, at)
+            self.api.frame(True, token, sampled_at=at/1000, now=at/1000)
             self.api.transition(mode, now=at/1000)
         if not outage:
             for at in range(self.ms+100, ms, 100):
@@ -36,7 +38,7 @@ class TerminalIdentityTests(unittest.TestCase):
         self.start()
         self.go(644, "init")
         self.go(3276, "play")
-        self.go(8634, "play")
+        self.go(8634, "init")
         self.assertEqual(self.ids(), {self.pid})
         self.go(9945, "result_exscore")
         self.assertEqual(self.sink.last("result")["play_id"], self.pid)
@@ -44,6 +46,33 @@ class TerminalIdentityTests(unittest.TestCase):
         saved(self.api)
         saved(self.api)
         self.assertEqual([e["play_id"] for e in self.sink.confirms()], [self.pid])
+
+    def test_direct_full_timeline_exceeds_original_bridge(self):
+        self.start(chart=True, direct=True)
+        self.go(1078, "init")
+        self.go(3714, "play")
+        self.go(8861, "init")
+        self.go(11377, "result_exscore")
+        self.assertEqual(self.ids(), {self.pid})
+        self.assertIsNone(self.sink.last("result")["play_id"])
+        self.assertEqual(self.sink.last("result")["data"]["status"], "pending")
+        # A real database settlement can still be confirmed, but a result
+        # beyond the correlation window must not claim the old play ID.
+        saved(self.api)
+        self.assertEqual(len(self.sink.confirms()), 1)
+        self.assertIsNone(self.sink.confirms()[0]["play_id"])
+
+    def test_result_bridge_exact_boundary_not_renewed_by_return(self):
+        for elapsed in (9999, 10000, 10001):
+            with self.subTest(elapsed=elapsed):
+                self.start(direct=True)
+                self.go(1078, "init")
+                self.go(3714, "play")
+                self.go(8861, "init")
+                self.go(1078 + elapsed, "result")
+                self.assertEqual(self.ids(), {self.pid})
+                self.assertEqual(self.sink.last("result")["play_id"],
+                                 self.pid if elapsed <= 10000 else None)
 
     def test_direct_terminal_and_short_controls(self):
         for gap in (321, 436, 2636):

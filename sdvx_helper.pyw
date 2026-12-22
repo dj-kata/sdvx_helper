@@ -1242,7 +1242,7 @@ class MainWindow(MainWindowUI):
         # The first frame after the delay can still be dim or animating.
         # Retry only on this decision screen, without inheriting select data.
         self.detect_read_done = bool(api_supported or api is None or attempt >= 3)
-        if available and (attempt == 1 or api_supported):
+        if available and attempt == 1:
             self.current_title = title
             self.current_diff = diff
         info = self.song_database.get_song_info(title) if available else None
@@ -1292,9 +1292,9 @@ class MainWindow(MainWindowUI):
             logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
             return
 
-        # Keep the existing legacy first-read display. Avoid repeating side
-        # effects for successive misses; a supported retry may correct it.
-        if attempt > 1 and not api_supported:
+        # Retry recognition is API-only. Never change the legacy result fallback,
+        # OBS text, status bar or nowplaying broadcast based on API enablement.
+        if attempt > 1:
             return
 
         # OBSテキストに曲情報を書く
