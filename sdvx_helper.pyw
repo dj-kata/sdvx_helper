@@ -1096,8 +1096,8 @@ class MainWindow(MainWindowUI):
         """選曲画面の処理: OBSテキスト更新 & スコアビューワ編集パネル更新。
         DB への登録はスコアビューワの「自動登録」モード有効時のみ行う。
         """
-        data = self.screen_reader.read_from_select()
         api = self.__dict__.get("_developer_api_state")
+        data = self.screen_reader.read_from_select()
         if not data:
             if api is not None:
                 api.selection()
