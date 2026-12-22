@@ -40,6 +40,33 @@ def setup_profile():
 
 
 class LocalFilesTests(unittest.TestCase):
+    def test_ex_gap_keeps_only_digits_and_links_context(self):
+        fixture, reader = setup_profile()
+        with TemporaryDirectory() as root:
+            recorder = LiveScoreDiagnostics(root, fixture.calibration)
+            for i, value in enumerate(("00000", "00179", "001 2", "00190"), 1):
+                image = fixture.frame("ex_score", ex=value).convert("RGB")
+                raw = reader.read(image)
+                recorder.capture(image, raw, dict(after=("ex_score", (None, raw.ex_score)), play_id="p"),
+                                 token=None, observed_ms=i, sampled_at=i, read_finished_at=i,
+                                 normalization={"rotation_degrees": 0})
+            recorder.close()
+            records = list(map(json.loads, (Path(root) / "live-score.jsonl").read_text().splitlines()))
+            rows = [r for r in records if r["kind"] == "frame"]
+            self.assertEqual([r["raw"]["ex_score"] for r in rows], [0, 179, None, 190])
+            self.assertTrue(all(r["raw"]["score"] is None for r in rows))
+            images = [r for r in records if r["kind"] == "hud"]
+            self.assertEqual([r["reason"] for r in images], ["control", "before", "missing", "after"])
+            self.assertEqual([r["frame"] for r in images], [1, 2, 3, 4])
+            for item in images:
+                with Image.open(Path(root) / item["file"]) as crop:
+                    self.assertLess(crop.width, HUD_SIZE[0])
+                    self.assertLess(crop.height, HUD_SIZE[1])
+            self.assertEqual(rows[2]["normalization"]["rotation_degrees"], 0)
+            self.assertEqual([d["index"] for d in rows[2]["ex_digits"]], list(range(5)))
+            self.assertEqual(len(rows[2]["ex_digits"][3]["top"]), 2)
+            self.assertEqual(rows[1]["ex_digits"][3]["top"][0]["digit"], 7)
+
     def test_all_low_digits_distinguish_6_and_8_and_save_bounded_lossless_regions(self):
         fixture, reader = setup_profile()
         with TemporaryDirectory() as root:
