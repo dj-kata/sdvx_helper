@@ -108,13 +108,14 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.decide("Chart A")
         self.tick(Mode.init)
 
-    def publish_spout(self, generation, *, missing=False):
+    def publish_spout(self, generation, *, missing=False, brightness=None):
         import numpy as np
         capture = self.spout_capture
+        light = generation * 60 if brightness is None else brightness
         with capture._lock:
             capture._generation = generation
             capture._sequence += 1
-            capture._latest_frame = None if missing else np.full((32, 64, 3), generation * 60, dtype=np.uint8)
+            capture._latest_frame = None if missing else np.full((32, 64, 3), light, dtype=np.uint8)
             capture._sample_at = monotonic()
 
     def tick(self, mode):
@@ -130,9 +131,9 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.tick(Mode.detect)
         self.assertEqual(self.app.current_title, title)
 
-    def result(self, title, *, diff=difficulty.maximum, mode=Mode.result, exscore=2345):
+    def result(self, title, *, diff=difficulty.maximum, mode=Mode.result, score=9123456, exscore=2345):
         self.reader.read_from_result.return_value = dict(
-            title=title, difficulty=diff, score=9123456, exscore=exscore,
+            title=title, difficulty=diff, score=score, exscore=exscore,
             lamp=clear_lamp.clear, detect_mode=mode, jacket_img=self.reader.current_image,
         )
         self.tick(mode)
@@ -510,3 +511,45 @@ class ResultCaptureIdentityTests(unittest.TestCase):
             self.assertEqual(len(self.sink.confirmed()), 1)
             self.assertEqual(self.app.play_count, 1)
             self.app._send_discord_result.assert_called_once()
+
+    def verify_repeated_spout_result(self, *, api_on):
+        self.start(spout=True, api_on=api_on)
+        self.publish_spout(1)
+        self.tick(Mode.play)
+        self.publish_spout(2, brightness=20)
+        self.result("Chart B", score=9923456)
+        image_id = self.app._session_result_image_id
+        image_path = self.db.get_mobile_result_image_path(image_id)
+        with Image.open(image_path) as preview:
+            self.assertEqual(preview.getpixel((0, 0)), (20, 20, 20))
+
+        token, sample_at = self.app.obs_manager.capture_sample, self.app.obs_manager.capture_sample_at
+        reads = self.reader.read_from_result.call_count
+        detections = self.reader.detect_screen.call_count
+        # No new pixels: MainWindow's next tick receives the same real cached sample.
+        self.result("Chart B", score=9923456)
+        self.assertEqual((self.app.obs_manager.capture_sample, self.app.obs_manager.capture_sample_at),
+                         (token, sample_at))
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.reader.read_from_result.call_count, reads)
+        self.assertEqual(self.reader.detect_screen.call_count, detections + 1)
+        self.assertEqual(self.sink.confirmed(), [])
+
+        for value in (120, 180):
+            self.publish_spout(2, brightness=value)
+            self.result("Chart B")
+        self.assertEqual(self.rows(), [("Chart B", difficulty.maximum.value, 9123456)])
+        self.assertEqual(list(self.db._session_images), [image_id])
+        self.assertEqual(self.db.results[0].session_image_id, image_id)
+        with Image.open(image_path) as confirmed:
+            self.assertEqual(confirmed.getpixel((0, 0)), (180, 180, 180))
+        self.assertEqual([event["data"]["score"] for event in self.sink.confirmed()],
+                         [9123456] if api_on else [])
+        self.assertEqual(self.app.play_count, 1)
+        self.app._send_discord_result.assert_called_once()
+
+    def test_spout_repeated_sample_cannot_confirm_or_leave_wrong_image(self):
+        self.verify_repeated_spout_result(api_on=True)
+
+    def test_spout_repeated_sample_with_api_off(self):
+        self.verify_repeated_spout_result(api_on=False)
