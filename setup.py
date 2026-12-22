@@ -121,6 +121,7 @@ build_exe_options = {
     ],
     "includes": [
         "src.capture_identity",
+        "src.chart_detect_diagnostics",
         "src.classes",
         "src.config",
         "src.config_dialog",

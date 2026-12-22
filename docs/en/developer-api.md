@@ -58,6 +58,8 @@ The play sequence can have gaps. After the last subscriber disconnects, invalida
 
 `music` contains the string `title` and `difficulty` (`NOV / ADV / EXH / MXM`). MXM identifies the fourth slot, not a guessed underlying chart type. `level` is an integer or `null`; `source` is `select / detect / result / fallback`. `music` is `null` if the title or difficulty could not be identified. Selection failures and leaving the screen clear the selection instead of keeping the previous chart. Match using title, difficulty and level; a key containing only title and difficulty does not distinguish all levels.
 
+If the chart information badge does not match a known template (NOV, ADV, or EXH), the local API reports `music=null`. This includes unverified fourth-slot badges: the API does not guess MXM or substitute the previous selection. Legacy display and saved result recognition are separate.
+
 Leaving the screen clears the public `select.music`. When capture remains continuous, the private handoff candidate is held for less than eight seconds after confirmed chart detection (`detect`) or less than two seconds after ordinary selection. A capture gap of at least two seconds or a change of capture input discards the previous chart candidate and play ID. Display-only settings changes preserve the current play.
 
 ### `play`

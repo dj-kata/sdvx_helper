@@ -24,6 +24,7 @@ except ImportError:
     KEYBOARD_AVAILABLE = False
 
 from src.capture_identity import capture_input_key
+from src.chart_detect_diagnostics import ChartDetectDiagnostics
 from src.config import Config, DEVELOPER_API_CONFIG_KEYS
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
@@ -162,6 +163,7 @@ class MainWindow(MainWindowUI):
         # 状態変数
         self.detect_enter_time: float = 0.0   # detect状態に入った時刻
         self.detect_read_done: bool = False    # detect読み取り済みフラグ
+        self._chart_detect_diagnostics = ChartDetectDiagnostics.from_environment()
         self.current_title: str | None = None  # detect/selectで確定した曲タイトル
         self.current_diff = None               # detect/selectで確定した難易度
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
@@ -1116,33 +1118,49 @@ class MainWindow(MainWindowUI):
             logger.warning("detect切り出し失敗: read_detect_images returned None")
 
         api = self.__dict__.get("_developer_api_state")
-        data = self.screen_reader.read_from_detect()
-        if not data:
-            logger.warning("detect認識失敗: read_from_detect returned None")
-            self.detect_read_done = True
-            if api is not None:
-                api.selection(source="detect")
-            return
-
-        title = data.get('title')
-        diff  = data.get('difficulty')
-        logger.info(f"detect認識結果: title={title!r}, difficulty={diff}")
-        if not title or diff is None:
-            logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
-            self.detect_read_done = True
-            if api is not None:
-                api.selection(source="detect")
-            return
-
-        self.current_title = title
-        self.current_diff  = diff
+        diagnostic = self.__dict__.get("_chart_detect_diagnostics")
+        evidence = {} if diagnostic is not None and diagnostic.enabled else None
+        data = (self.screen_reader.read_from_detect(diagnostics=evidence) if evidence is not None
+                else self.screen_reader.read_from_detect())
+        title = data.get('title') if data else None
+        diff = data.get('difficulty') if data else None
+        available = bool(title and diff is not None)
+        api_supported = available and data.get("difficulty_hash_matched") is not False
         self.detect_read_done = True
-
-        # OBSテキストに曲情報を書く
-        info = self.song_database.get_song_info(title)
+        if available:
+            self.current_title = title
+            self.current_diff = diff
+        info = self.song_database.get_song_info(title) if available else None
         level = info.get_level(diff) if info else None
         if api is not None:
-            api.selection(title, diff, level, source="detect")
+            if api_supported:
+                api.selection(title, diff, level, source="detect")
+            else:
+                api.selection(source="detect")
+        if evidence is not None:
+            try:
+                spout = self.obs_manager.is_spout_capture()
+                evidence.update(
+                    frame_token=self.obs_manager.capture_sample if spout else None,
+                    sampled_at=self.obs_manager.capture_sample_at if spout else None,
+                    recorded_at_ms=time_ns() // 1_000_000,
+                    detect_elapsed_ms=round(elapsed * 1000),
+                    detect_delay_ms=round(DETECT_CAPTURE_DELAY * 1000),
+                    title_identified=bool(title),
+                    legacy_difficulty=getattr(diff, "name", None),
+                    legacy_db_level=level,
+                    api_allowed=bool(api_supported),
+                    api_select_sequence=api.sequences["select"] if api is not None else None,
+                )
+                diagnostic.record(evidence, data or image_data)
+            except Exception:
+                logger.warning("Chart decision diagnostic metadata unavailable", exc_info=True)
+        logger.info(f"detect認識結果: title={title!r}, difficulty={diff}")
+        if not available:
+            logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
+            return
+
+        # OBSテキストに曲情報を書く
         lv_str = f"Lv.{level}" if level else ""
         self._write_obs_text(f"{title}\n{diff} {lv_str}")
 
