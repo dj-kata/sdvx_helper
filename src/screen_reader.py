@@ -124,6 +124,7 @@ class ScreenReader:
         self, song_db: SongDatabase, orientation: screen_orientation | None = None
     ):
         self._song_db = song_db
+        self._select_margin = 0
         self._orientation = orientation  # None = 自動検出
         self._img: Image.Image | None = None  # 回転補正済み画像
         self._fail_count = 0  # 連続認識失敗カウント
@@ -580,6 +581,8 @@ class ScreenReader:
         sum_exh = np.array(img.crop(RECT_SELECT_EXH)).sum()
         sum_append = np.array(img.crop(RECT_SELECT_APPEND)).sum()
         max_sum = max(sum_nov, sum_adv, sum_exh, sum_append)
+        runner_up = sorted((sum_nov, sum_adv, sum_exh, sum_append))[-2]
+        self._select_margin = int(max_sum - runner_up)
         if max_sum == sum_nov:
             return difficulty.novice
         elif max_sum == sum_adv:
@@ -651,7 +654,7 @@ class ScreenReader:
             img = self._img
             diff = self._read_difficulty_from_select(img)
             jacket_img = img.crop(RECT_SELECT_JACKET)
-            title = self._song_db.identify_jacket(jacket_img, diff)
+            title = self._song_db.identify_select(img, jacket_img, diff, self._select_margin)
             diff = self._normalize_detected_difficulty(title, diff)
             lamp = self._read_lamp_from_select(img)
             # 選曲画面は large/small ともに同一テンプレートを使用

@@ -1,0 +1,179 @@
+"""Read-only select comparison. Never supplies a title to the application."""
+
+import json
+import logging
+import os
+from collections import Counter, defaultdict
+from hashlib import sha256
+from heapq import nsmallest
+from pathlib import Path
+from time import perf_counter_ns
+
+from src.funcs import calc_chart_id
+from src.select_addon import catalog, exception_errors, parse, require, validate
+from src.select_ahash16 import ALGORITHM, select_hash
+
+# Diagnostic flags only. Neither defines a cutoff for accepting a song.
+CLOSE_GAP = 4
+EXCEPTION_RADIUS = 16
+
+
+def rank(scores):
+    """One entry per chart. Preserve insertion order for legacy ties."""
+    best = nsmallest(2, scores, key=lambda item: item[0])
+    distance, key = best[0] if best else (None, None)
+    gap = best[1][0] - distance if len(best) == 2 else None
+    return {
+        "key": key,
+        "distance": distance,
+        "gap": gap,
+        "tie": gap == 0,
+        "count": len(scores),
+        "leaders": [k for d, k in scores if d == distance],
+    }
+
+
+class Shadow:
+    def __init__(self, master, titles, path, condition):
+        payload = path.read_bytes()
+        data = parse(payload)
+        self.header = {
+            "master": master,
+            "screen": "select",
+            "algorithm": ALGORITHM,
+            "version": "1",
+        }
+        charts = catalog(titles)
+        validate(data, self.header, charts)
+        self.header["addon_sha256"] = sha256(payload).hexdigest()
+        groups = data["exceptions"]
+        require(not exception_errors("select", groups), "conflicting exceptions")
+        self.condition = condition
+        self.totals = Counter(chart["slot"] for chart in charts.values())
+        self.slots = defaultdict(dict)
+        self.groups = []
+        owners = {}
+        for key, value in data["normal"].items():
+            chart = charts[key]
+            require(
+                owners.setdefault(value, chart["song"]) == chart["song"],
+                "ambiguous normal",
+            )
+            self.slots[chart["slot"]][key] = int(value, 16)
+        for name, group in groups.items():
+            require(
+                owners.keys().isdisjoint(group["samples"]), "exception used as normal"
+            )
+            if condition and group["condition"] not in ("all", condition):
+                continue
+            self.groups.append((name, group, [int(h, 16) for h in group["samples"]]))
+        self.configure_log()
+
+    def configure_log(self):
+        self.log = (
+            Path("log/select_shadow.jsonl")
+            if os.getenv("SDVXH_SELECT_LOG") == "1"
+            else None
+        )
+        self.last = None
+        self.last_error = None
+        self._logged = None
+
+    def compare(self, image, diff, margin, title, legacy_scores, legacy_ns):
+        slot = diff.to_db_key()
+        candidates = self.slots.get(slot, {})
+        start = perf_counter_ns()
+        value = select_hash(image)
+        result = rank(
+            [((value ^ ref).bit_count(), key) for key, ref in candidates.items()]
+            if value
+            else []
+        )
+        reasons = []
+        if not value:
+            reasons.append("flat")
+        if not margin:
+            reasons.append("uncertain_slot")
+        if len(candidates) < self.totals[slot]:
+            reasons.append("incomplete")
+        if not candidates:
+            reasons.append("unregistered")
+        elif len(candidates) == 1:
+            reasons.append("single")
+        if result["tie"]:
+            reasons.append("tie")
+        elif result["gap"] is not None and result["gap"] <= CLOSE_GAP:
+            reasons.append("close")
+        exceptions = []
+        for name, group, samples in self.groups:
+            distance = min((value ^ ref).bit_count() for ref in samples)
+            if value and distance <= EXCEPTION_RADIUS:
+                reasons.append(group["kind"])
+                if group["incomplete"]:
+                    reasons.append("incomplete_group")
+                exceptions.append(
+                    {
+                        "group": name,
+                        "kind": group["kind"],
+                        "condition": group["condition"],
+                        "distance": distance,
+                        "songs": group["songs"],
+                        "incomplete": group["incomplete"],
+                    }
+                )
+        shadow_ns = perf_counter_ns() - start
+        legacy = rank([(int(d), name) for d, name in legacy_scores])
+        legacy["key"] = calc_chart_id(legacy["key"], diff)
+        legacy["leaders"] = [calc_chart_id(t, diff) for t in legacy["leaders"]]
+        legacy_key = calc_chart_id(title, diff)
+        legacy.update(
+            accepted_key=legacy_key,
+            candidate_registered=legacy["key"] in candidates if legacy["key"] else None,
+            registered=legacy_key in candidates if legacy_key else None,
+        )
+        record = {
+            **self.header,
+            "slot": slot,
+            "tab_margin": margin,
+            "level": None,
+            "level_source": "unavailable",
+            "slot_source": "tab_sum" if margin else "tab_tie",
+            "condition": self.condition,
+            "registered": len(candidates),
+            "total": self.totals[slot],
+            "legacy": legacy,
+            "legacy_reason": "match"
+            if title
+            else ("threshold" if legacy_scores else "empty"),
+            "shadow": result,
+            "exceptions": exceptions,
+            "reasons": reasons or ["rank_only"],
+        }
+        self.last = {**record, "legacy_ns": legacy_ns, "shadow_ns": shadow_ns}
+        if self.log and record != self._logged:
+            with self.log.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(self.last, ensure_ascii=False) + "\n")
+            self._logged = record
+        self.last_error = None
+
+
+def load_shadow(payload, titles, previous):
+    if os.getenv("SDVXH_SELECT_MODE") != "shadow":
+        return None
+    master = sha256(payload).hexdigest()
+    condition = os.getenv("SDVXH_SELECT_CONDITION", "")
+    try:
+        return Shadow(master, titles, Path(os.environ["SDVXH_SELECT_ADDON"]), condition)
+    except Exception as exc:  # noqa: BLE001 - isolate optional data from master reload
+        if os.getenv("SDVXH_SELECT_LOG") == "1":
+            logging.getLogger("src.songinfo").warning(
+                "select shadow: addon unavailable (%s)", type(exc).__name__
+            )
+        if (
+            previous
+            and previous.header["master"] == master
+            and previous.condition == condition
+        ):
+            previous.configure_log()
+            return previous
+        return None
