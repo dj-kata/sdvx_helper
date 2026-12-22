@@ -151,5 +151,56 @@ class HandoffCheckTests(unittest.TestCase):
         self.assertEqual(events[1]["outcome"]["verdict"], "inconclusive")
 
 
+class IdentityCheckTests(unittest.TestCase):
+    def terminal(self, gap, split=False, confirmed=True):
+        t = Timeline()
+        t.at(0, "screen", mode="select", capture_ready=True)
+        t.play(at=100, music=None, ex_score=4300, ex_score_valid=True)
+        t.at(744, "play", play_id="one", music=None, active=False)
+        t.at(744, "screen", mode="init", capture_ready=True)
+        t.play(at=744+gap, music=None, play_id="two" if split else "one")
+        t.at(744+gap, "screen", mode="play", capture_ready=True)
+        t.at(10045, "result", status="pending", play_id="two" if split else "one")
+        if confirmed:
+            t.at(10786, "result", status="confirmed", confirmation_sequence=1,
+                 play_id="two" if split else "one")
+        return t.check.identity_report(1)
+
+    def test_end_split_detected_even_without_chart_or_confirmation(self):
+        for gap in (2632, 2636):
+            for confirmed in (True, False):
+                with self.subTest(gap=gap, confirmed=confirmed):
+                    self.assertEqual(self.terminal(gap, True, confirmed)["verdict"], "fail")
+
+    def test_same_id_and_null_music_are_independent_of_r12(self):
+        for gap in (321, 436, 2632):
+            self.assertEqual(self.terminal(gap)["verdict"], "pass")
+
+    def test_new_valid_play_and_selection_not_inferred_as_split(self):
+        for boundary, valid in (("select", False), ("detect", False), (None, True)):
+            t = Timeline()
+            t.play(at=100, music=None, ex_score=4300, ex_score_valid=True)
+            if boundary:
+                t.at(200, "screen", mode=boundary, capture_ready=True)
+            t.play(at=500, play_id="two", music=None, ex_score=5 if valid else None,
+                   ex_score_valid=valid)
+            t.at(900, "result", status="confirmed", confirmation_sequence=1, play_id="two")
+            self.assertEqual(t.check.identity_report(1)["verdict"], "pass")
+
+    def test_startup_and_reconnect_do_not_prove_link(self):
+        t = Timeline()
+        t.at(0, "result", status="confirmed", confirmation_sequence=1, play_id=None)
+        t.play(at=100, music=None, snapshot=True)
+        t.at(600, "result", status="confirmed", confirmation_sequence=2, play_id="one")
+        self.assertEqual(t.check.identity_report(1)["verdict"], "inconclusive")
+
+    def test_duplicate_confirmation_distinct_sequence_is_failure(self):
+        t = Timeline()
+        t.play(at=100, music=None)
+        for seq in (1, 1, 2):
+            t.at(500 + seq, "result", status="confirmed", confirmation_sequence=seq, play_id="one")
+        self.assertEqual(t.check.identity_report(1)["verdict"], "fail")
+
+
 if __name__ == "__main__":
     unittest.main()

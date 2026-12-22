@@ -25,6 +25,10 @@ class HandoffCheck:
         self.confirmations = {}
         self.chart_checks = []
         self._seen_confirmed = set()
+        self._identity_seen = set()
+        self._identity_confirmed = set()
+        self._identity_errors = []
+        self._identity_linked = set()
         self.new_connection()
 
     def new_connection(self):
@@ -34,6 +38,60 @@ class HandoffCheck:
         self.mode = self.candidate = self.exit_at = self.capture_gap = None
         self.witnessed_detect = False
         self.sequences = {}
+        self._identity_episode = {}
+        self._identity_last_scored = None
+        self._identity_snapshot_play = None
+
+    def _identity_event(self, event, snapshot):
+        kind, data = event["type"], event["data"]
+        key = event["session_id"], event.get("play_id")
+        if snapshot:
+            if kind == "play" and data["active"]:
+                self._identity_snapshot_play = key
+            return
+        if kind == "screen" and (not data["capture_ready"] or data["mode"] in ("select", "detect")):
+            self._identity_episode = {}
+            self._identity_last_scored = None
+        elif (kind == "play" and key[1] is not None and data["active"]
+              and key != self._identity_snapshot_play):
+            self._identity_episode.setdefault(key, False)
+            if any(data.get(field + "_valid") is True and data.get(field) is not None
+                   for field in ("score", "ex_score")):
+                self._identity_episode[key] = True
+                self._identity_last_scored = key
+        elif kind == "result" and data["status"] in ("pending", "confirmed"):
+            if (key in self._identity_episode and not self._identity_episode[key]
+                    and self._identity_last_scored is not None
+                    and self._identity_last_scored != key):
+                problem = ("empty_terminal_id", self._identity_last_scored[1], key[1], key[0])
+                if problem not in self._identity_errors:
+                    self._identity_errors.append(problem)
+            if data["status"] != "confirmed" or data.get("confirmation_sequence") is None:
+                return
+            confirmation = (key[0], data["confirmation_sequence"])
+            if confirmation in self._identity_seen:
+                return
+            self._identity_seen.add(confirmation)
+            if self._identity_last_scored is not None and key not in self._identity_episode:
+                self._identity_errors.append(("unlinked_result", self._identity_last_scored[1], key[1], key[0]))
+            if key[1] is not None and key in self._identity_confirmed:
+                self._identity_errors.append(("duplicate_confirmation", key[1], key[1], key[0]))
+            if key[1] is not None:
+                self._identity_confirmed.add(key)
+            if key in self._identity_episode:
+                self._identity_linked.add(key)
+            # An actual result settlement, unlike a pending event, ends this
+            # episode. Unlinked startup results are not counted.
+            self._identity_episode = {}
+            self._identity_last_scored = None
+
+    def identity_report(self, minimum):
+        linked = len(self._identity_linked)
+        verdict = ("fail" if self._identity_errors else
+                   "pass" if linked >= minimum else "inconclusive")
+        return dict(verdict=verdict, linked_confirmations=linked,
+                    problems=[dict(reason=r, live_id=a, result_id=b, session_id=session)
+                              for r, a, b, session in self._identity_errors])
 
     def observe(self, event, *, snapshot=False):
         kind = event["type"]
@@ -46,6 +104,7 @@ class HandoffCheck:
             return None
         self.sequences[kind] = seq
         data, at = event["data"], event["timestamp_ms"]
+        self._identity_event(event, snapshot)
         if kind == "screen":
             mode = data["mode"]
             if not data["capture_ready"]:
@@ -167,7 +226,7 @@ async def record(args, output, check):
                         raise ValueError("unexpected API event")
                     consume(output, check, event)
                     if (args.stop_after_confirmed and len(check.results) >= args.expected_plays
-                            and len(check.chart_checks) >= args.expected_plays):
+                            and check.identity_report(args.expected_plays)["linked_confirmations"] >= args.expected_plays):
                         return
         except (OSError, TimeoutError, WebSocketException, ValueError, KeyError) as exc:
             write_event(output, "connection_error", error=type(exc).__name__)
@@ -208,12 +267,16 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            report = dict(passed=check.passed(args.expected_plays), expected_plays=args.expected_plays,
+            identity = check.identity_report(args.expected_plays)
+            handoff_passed = check.passed(args.expected_plays)
+            report = dict(passed=handoff_passed and identity["verdict"] == "pass",
+                          handoff_passed=handoff_passed, play_identity=identity, expected_plays=args.expected_plays,
                           results=check.results, expected_difficulty=args.expected_difficulty,
                           chart_checks=check.chart_report(args.expected_difficulty))
             json.dump(report, summary, ensure_ascii=False, indent=2)
             summary.write("\n")
-            print(f"R12 {'PASS' if report['passed'] else 'NOT VERIFIED'}: {args.summary}", flush=True)
+            print(f"R12 {'PASS' if handoff_passed else 'NOT VERIFIED'} / "
+                  f"play ID {identity['verdict'].upper()}: {args.summary}", flush=True)
     return 0 if report["passed"] else 2
 
 
