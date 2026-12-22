@@ -69,19 +69,14 @@ def write(path, data, check=None):
 
 def scan(root, work):
     rows = []
-    html = ['<meta charset="utf-8"><title>Select review</title><table>']
     for folder in sorted(root.rglob("chart_*")):
         if not folder.is_dir():
             continue
         files = sorted(folder.glob("*.png"))
         digest = sha256()
-        images = []
         for path in files:
             digest.update(
                 path.name.encode() + b"\\0" + sha256(path.read_bytes()).digest()
-            )
-            images.append(
-                f'<figure><img height="96" src="{escape(path.resolve().as_uri())}"><figcaption>{escape(path.name)}</figcaption></figure>'
             )
         source = folder.relative_to(root).as_posix()
         row = {
@@ -115,15 +110,37 @@ def scan(root, work):
             row["error"] = str(exc)
             row.pop("hash", None)
         rows.append(row)
+    return rows
+
+
+def render_review(root, work, rows, errors, counts):
+    summary = "出力停止：" + " / ".join(errors) if errors else "競合なし"
+    html = [
+        '<meta charset="utf-8"><title>Select review</title>',
+        (
+            "<style>body{font:16px sans-serif}td{vertical-align:top;border-top:1px solid #aaa}"
+            "td:first-child{max-width:32em;overflow-wrap:anywhere}figure{margin:8px}</style>"
+        ),
+        "<h1>今回の確認結果</h1><p>addon.json は最終正常版です。</p>",
+        f"<p>{escape(summary)}</p>",
+        "<details><summary>枠別集計</summary><pre>",
+        escape(json.dumps(counts, indent=2)),
+        "</pre></details><table>",
+    ]
+    for row in rows:
+        images = []
+        for path in sorted((root / row["source"]).glob("*.png")):
+            images.append(
+                f'<figure><img height="96" src="{escape(path.resolve().as_uri())}"><figcaption>{escape(path.name)}</figcaption></figure>'
+            )
         html.append(
             "<tr><td>"
-            + escape(str(row))
+            + "<br>".join(escape(f"{key} = {value}") for key, value in row.items())
             + "</td><td>"
             + "</td><td>".join(images)
             + "</td></tr>"
         )
     (work / "review.html").write_text("".join(html) + "</table>", encoding="utf8")
-    return rows
 
 
 def require(condition, message):
@@ -194,6 +211,48 @@ def approved(rows, decisions, charts):
             require(d["status"] in ("pending", "rejected", "example"), "unknown status")
 
 
+def exception_errors(screen, groups):
+    owners = {}
+    errors = {}
+    for name, group in groups.items():
+        for sample in group["samples"]:
+            key = (screen, group["condition"], sample)
+            owner = owners.setdefault(key, name)
+            fields = different_fields(groups[owner], group)
+            if fields:
+                reason = f"{screen}/{group['condition']} {owner} / {name}: {', '.join(fields)}"
+                for label in (owner, name):
+                    errors.setdefault(label, []).append(reason)
+    return errors
+
+
+def different_fields(left, right):
+    fields = [k for k in ("kind", "condition", "incomplete") if left[k] != right[k]]
+    if set(left["songs"]) != set(right["songs"]):
+        fields.append("songs")
+    return fields
+
+
+def check_history(history, rows, decisions):
+    """Only explicit decisions change a source. Missing rows never retract approvals."""
+    errors = []
+    for row in rows:
+        source = row["source"]
+        digest = row["digest"]
+        old = history.get(source, {}).get(digest)
+        explicit = source in decisions or row.get("exceptions")
+        if old and explicit and (row["status"] != "approved" or row.get("key") != old):
+            reason = (
+                f"{source}: 承認済み {old} の変更。旧作業先を保存し、"
+                "新規作業先で承認を再確認して外部提出物と再統合してください"
+            )
+            row.update(reason=reason, previous_key=old)
+            errors.append(reason)
+        if row["status"] == "approved":
+            history.setdefault(source, {})[digest] = row["key"]
+    return errors
+
+
 def merge(values, groups, charts):
     candidates = defaultdict(set)
     reverse = defaultdict(set)
@@ -219,7 +278,9 @@ def merge(values, groups, charts):
     return {k: sorted(v) for k, v in candidates.items()}, conflicts, sorted(near)
 
 
-def reports(work, charts, rows, candidates, conflicts, groups, near, assign):
+def reports(
+    root, work, charts, rows, candidates, conflicts, groups, near, assign, errors
+):
     pending = {r["key"] for r in rows if "key" in r and r.get("status") == "pending"}
     counts = defaultdict(Counter)
     listing = {}
@@ -243,14 +304,32 @@ def reports(work, charts, rows, candidates, conflicts, groups, near, assign):
                 approved=int(state == "approved"),
                 remaining=int(state != "approved"),
             )
+    for row in rows:
+        if "key" in row:
+            chart = listing[row["key"]]
+            row.update(
+                title=chart["title"], slot=chart["slot"], merged_status=chart["status"]
+            )
+            if row["key"] in conflicts:
+                row.setdefault(
+                    "reason",
+                    "同じ譜面に異なる値"
+                    if len(candidates.get(row["key"], [])) > 1
+                    else "異曲または例外と同一値",
+                )
+        elif row["status"] == "pending":
+            row["reason"] = row.get("error", "未割当")
+    render_review(root, work, rows, errors, counts)
     write(work / "charts.json", listing)
     write(work / "missing.json", missing)
     write(
         work / "review.json",
         {
             "captures": rows,
+            "errors": errors,
+            "scope": "current_attempt",
             "exceptions": groups,
-            "conflicts": {k: candidates[k] for k in conflicts},
+            "conflicts": {k: candidates.get(k, []) for k in conflicts},
             "near": near,
             "counts": counts,
         },
@@ -261,21 +340,15 @@ def reports(work, charts, rows, candidates, conflicts, groups, near, assign):
     print(
         Counter(c["status"] for c in listing.values()),
         "pending captures",
-        sum(
-            r.get("status", "pending") == "pending" and "exception" not in r
-            for r in rows
-        ),
+        sum(r["status"] == "pending" for r in rows),
     )
 
 
 def add_group(groups, name, group):
     """Keep compression variants together when the reviewed membership agrees."""
     old = groups.setdefault(name, group)
-    require(
-        all(old[k] == group[k] for k in ("kind", "condition", "incomplete"))
-        and set(old["songs"]) == set(group["songs"]),
-        f"group conflict {name}",
-    )
+    fields = different_fields(old, group)
+    require(not fields, f"group conflict {name}: {fields}")
     old["samples"] = sorted(set(old["samples"]) | set(group["samples"]))
 
 
@@ -292,8 +365,13 @@ def run(root, work, inputs=(), assign=None):
     }
     output = work / "addon.json"
     rows = scan(root, work)
-    decisions = work / "decisions.json"
-    values = list(approved(rows, read(decisions) if decisions.exists() else {}, charts))
+    decision_file = work / "decisions.json"
+    decisions = read(decision_file) if decision_file.exists() else {}
+    values = list(approved(rows, decisions, charts))
+    ledger = work / "local_approvals.json"
+    history = read(ledger) if ledger.exists() else {}
+    if output.exists() and not ledger.exists() and read(output)["normal"]:
+        history = None
     groups = {}
     for path in ([output] if output.exists() else []) + list(inputs):
         data = read(path)
@@ -314,16 +392,51 @@ def run(root, work, inputs=(), assign=None):
                     capture["digest"] == digest and "hash" in capture,
                     "invalid exception capture",
                 )
-                capture.update(exception=name, status="exception")
+                capture.setdefault("exceptions", []).append(name)
+                capture["status"] = "exception"
                 samples.add(capture["hash"])
             group["samples"] = sorted(samples)
             validate(dict(header, normal={}, exceptions={name: group}), header, charts)
             add_group(groups, name, group)
+    group_errors = exception_errors(header["screen"], groups)
+    errors = list(
+        dict.fromkeys(msg for messages in group_errors.values() for msg in messages)
+    )
+    for row in rows:
+        reasons = [
+            msg
+            for name in row.get("exceptions", [])
+            for msg in group_errors.get(name, ())
+        ]
+        if reasons:
+            row["reason"] = " / ".join(dict.fromkeys(reasons))
+    if history is not None:
+        errors.extend(check_history(history, rows, decisions))
+    elif decisions or local.exists():
+        errors.append(
+            "以前の承認元が不明です。旧作業先を保存し、新規作業先で再構築してください"
+        )
     candidates, conflicts, near = merge(values, groups, charts)
-    reports(work, charts, rows, candidates, conflicts, groups, near, assign)
-    require(not conflicts, "resolve conflicts in review.json")
+    for row in rows:
+        if "previous_key" in row:
+            conflicts.add(row["previous_key"])
+            if row.get("key") in candidates:
+                conflicts.add(row["key"])
+    if conflicts:
+        errors.append("譜面の競合あり。review.json の conflicts を確認してください")
+    reports(
+        root, work, charts, rows, candidates, conflicts, groups, near, assign, errors
+    )
+    require(not errors, " / ".join(errors))
     data = dict(header, normal=dict(values), exceptions=groups)
-    write(output, data, lambda obj: validate(obj, header, charts))
+
+    def verify_before_replace(staged):
+        validate(staged, header, charts)
+        # Fail closed if local provenance cannot be persisted.
+        if history is not None:
+            write(ledger, history)
+
+    write(output, data, verify_before_replace)
 
 
 if __name__ == "__main__":
