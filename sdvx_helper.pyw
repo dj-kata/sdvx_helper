@@ -167,6 +167,7 @@ class MainWindow(MainWindowUI):
         self.current_diff = None               # detect/selectで確定した難易度
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
         self._result_capture_input_key = capture_input_key(self.config)
+        self._last_handled_result_key: tuple | None = None
         self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
@@ -1039,6 +1040,10 @@ class MainWindow(MainWindowUI):
             self.current_diff = None
             logger.info(f"detect切り出し短期待機開始: delay={DETECT_CAPTURE_DELAY:.3f}s")
 
+        # A positively identified different screen ends the result episode.
+        # An init miss alone cannot tell whether the same result is still visible.
+        if new in (detect_mode.select, detect_mode.detect, detect_mode.play):
+            self._last_handled_result_key = None
         if new == detect_mode.play:
             self._reset_result_capture()
         elif old.is_result_screen() and not new.is_result_screen():
@@ -1226,10 +1231,24 @@ class MainWindow(MainWindowUI):
         if self.result_timestamp is None:
             self.result_timestamp = int(datetime.datetime.now().timestamp())
         data = self.screen_reader.read_from_result()
-        if self.config.result_image_cache_enabled and self._session_result_image_id is None:
+        detected = data or {}
+        observed_key = self._result_data_key(detected)
+        stable = (detected.get('score') is not None and detected.get('lamp') is not None
+                  and observed_key == self.result_data_pre)
+        # Preserve only the identity of the already handled result, not its
+        # candidate, timestamp or image links. After an input change the new
+        # input must independently recognize the same chart on two frames.
+        handled_key = self.__dict__.get('_last_handled_result_key')
+        if stable and handled_key == observed_key[:5]:
+            self._result_registered = True
+            return
+
+        # Do not create another image before deciding if the changed source
+        # is only looking at the already handled result.
+        if ((handled_key is None or stable) and self.config.result_image_cache_enabled
+                and self._session_result_image_id is None):
             screen = self.screen_reader.current_image
             if screen is not None:
-                detected = data or {}
                 snapshot = OneResult(
                     title=detected.get('title') or self.current_title or "Unknown result",
                     difficulty=detected.get('difficulty') or self.current_diff,
@@ -1265,10 +1284,9 @@ class MainWindow(MainWindowUI):
             )
             return
 
-        result_data_key = self._result_data_key(data)
         # 同一内容を2回連続で読み取ったら確定。
-        if result_data_key != self.result_data_pre:
-            self.result_data_pre = result_data_key
+        if not stable:
+            self.result_data_pre = observed_key
             return
 
         # 調査用Webhookには、リザルト内容が連続して安定したフレームだけを送る。
@@ -1348,6 +1366,7 @@ class MainWindow(MainWindowUI):
         should_include_summary = self._should_include_summary_result(is_result_updated)
 
         added = self.result_database.add(result)
+        self._last_handled_result_key = (title, diff, score, exscore, lamp)
         self._result_registered = True
         api = self.__dict__.get("_developer_api_state")
         if api is not None:

@@ -1,5 +1,6 @@
 """Input-bound result settlement with the real SQLite and session-image store."""
 from contextlib import chdir
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 import runpy
@@ -231,6 +232,77 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.result(None, diff=None)
         self.result(None, diff=None)
         self.assertEqual(self.rows(), [("Chart B", difficulty.exhaust.value, 9123456)])
+
+    def verify_no_mirrored_duplicate(self, *, api_on=True, obs=False):
+        self.start(api_on=api_on, obs=obs)
+        stamp = 1700000000
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(stamp, tz)
+
+        with patch.dict(self.globals, datetime=NS(datetime=Clock)):
+            self.tick(Mode.play)
+            self.result("Chart A")
+            self.result("Chart A")
+            original_images = list(self.db._session_images)
+            self.assertEqual(len(original_images), 1)
+            image_id = original_images[0]
+            self.assertEqual(self.db.results[0].session_image_id, image_id)
+            self.assertEqual(self.db.results[0].timestamp, stamp)
+
+            stamp += 3
+            self.change(**({"monitor_source_name": "View B"} if obs
+                           else {"capture_method": "obs_websocket"}))
+            self.result("Chart A")
+            self.assertFalse(self.app._result_registered)  # B needs two independent reads.
+            self.result("Chart A")
+            self.assertTrue(self.app._result_registered)
+            self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+            self.assertEqual(list(self.db._session_images), original_images)
+            self.assertEqual(self.app.play_count, 1)
+            self.app._send_discord_result.assert_called_once()
+            self.assertEqual(len(self.sink.confirmed()), int(api_on))
+
+            # A positively observed new play can legitimately achieve the same result.
+            stamp += 120
+            self.tick(Mode.play)
+            self.result("Chart A")
+            self.result("Chart A")
+            self.assertEqual([r.timestamp for r in self.db.results],
+                             [1700000000, stamp])
+            self.assertEqual(len(self.db._session_images), 2)
+            self.assertEqual(self.app.play_count, 2)
+            self.assertEqual(self.app._send_discord_result.call_count, 2)
+            self.assertEqual(len(self.sink.confirmed()), 2 * int(api_on))
+
+    def test_mirrored_result_direct_to_obs_is_not_saved_twice(self):
+        self.verify_no_mirrored_duplicate()
+
+    def test_mirrored_result_without_api_is_not_saved_twice(self):
+        self.verify_no_mirrored_duplicate(api_on=False)
+
+    def test_mirrored_result_different_obs_monitor_is_not_saved_twice(self):
+        self.verify_no_mirrored_duplicate(obs=True)
+
+    def test_different_result_after_source_switch_keeps_second_image_and_notice(self):
+        self.start(obs=True)
+        self.tick(Mode.play)
+        self.result("Chart A")
+        self.result("Chart A")
+        first_id = self.app._session_result_image_id
+        self.change(monitor_source_name="View B")
+        self.result("Chart B")
+        self.assertEqual(len(self.rows()), 1)
+        self.result("Chart B")
+        self.assertEqual([row[0] for row in self.rows()], ["Chart A", "Chart B"])
+        self.assertEqual([event["data"]["music"]["title"] for event in self.sink.confirmed()],
+                         ["Chart A", "Chart B"])
+        self.assertEqual(self.app.play_count, 2)
+        self.assertEqual(self.app._send_discord_result.call_count, 2)
+        self.assertEqual(len(self.db._session_images), 2)
+        self.assertNotEqual(first_id, self.app._session_result_image_id)
 
     def test_registered_flag_and_difficulty_do_not_cross_sources(self):
         self.start(obs=True)
