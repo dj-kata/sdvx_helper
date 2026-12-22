@@ -6,7 +6,7 @@ sdvx_helper の画面状態、選曲した譜面、プレー状態、保存済�
 
 評価者が用意した両モードの校正JSONで検証する場合は、SDVX Helperを起動する端末で環境変数 `SDVX_PLAY_SCORE_CALIBRATION` にそのローカルファイルを指定してからAPIを起動してください。両モードのラベル・座標・数字参照値を実画面で別々に校正します。未指定・不正な設定ではライブ読取をしません。合成画像の成功は実機対応を意味しません。画像比較は `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json` で実行できます。
 
-固定の[検証用校正JSON](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json)をローカルに保存できます（SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`）。通常配布版でも、保存したファイルの絶対パスを環境変数 `SDVX_PLAY_SCORE_CALIBRATION` に指定して起動したときだけ読み取りが有効になります。APIをONにするだけでは無校正のままです。
+桁別の補正を含む最新版の校正には、Windows統合検証Artifactの `validation-profile.json` を使ってください。固定の[旧R9校正JSON](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json)をローカルに保存できます（SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`）。通常配布版でも、保存したファイルの絶対パスを環境変数 `SDVX_PLAY_SCORE_CALIBRATION` に指定して起動したときだけ読み取りが有効になります。APIをONにするだけでは無校正のままです。
 
 ## 設定と接続
 

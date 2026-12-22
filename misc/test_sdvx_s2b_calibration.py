@@ -1,14 +1,16 @@
 """Synthetic recognition contracts; does not measure real-play accuracy."""
 
 from dataclasses import replace
+import json
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest
 
 from PIL import Image
 
-from misc.test_play_score_reader import _bits_tile, _glyph, synthetic_calibration
+from misc.test_play_score_reader import _bits_tile, _glyph, synthetic_calibration, synthetic_frame
 from src.play_score_reader import (
-    FRAME_SIZE, HUD_ORIGIN, HUD_SIZE, PlayScoreCalibration, PlayScoreReader, digit_hash64,
+    FRAME_SIZE, HUD_ORIGIN, HUD_SIZE, PlayScoreCalibration, PlayScoreReader, digit_distances, digit_hash64,
 )
 
 
@@ -101,6 +103,66 @@ class TrialProfileTests(unittest.TestCase):
                 self.assertGreaterEqual(top, HUD_ORIGIN[1])
                 self.assertLessEqual(right, HUD_ORIGIN[0] + HUD_SIZE[0])
                 self.assertLessEqual(bottom, HUD_ORIGIN[1] + HUD_SIZE[1])
+
+
+class SlotAlternateTests(unittest.TestCase):
+    root = Path(__file__).parent / "calibration"
+
+    def test_new_profile_only_adds_the_four_small_eight_variants(self):
+        old = json.loads((self.root / "s2b-r9.json").read_bytes())
+        new = json.loads((self.root / "s2b-r26.json").read_bytes())
+        variants = new["modes"]["score"]["score"]["groups"][1].pop("alternate_eights")
+        self.assertEqual(len(variants), 4)
+        self.assertEqual(new, old)
+        old_profile = PlayScoreCalibration.from_json(self.root / "s2b-r9.json")
+        profile = PlayScoreCalibration.from_json(self.root / "s2b-r26.json")
+        before = old_profile.score.score.groups[1]
+        after = profile.score.score.groups[1]
+        for slot, signature in enumerate(after.alternate_eights):
+            with self.subTest(slot=slot):
+                self.assertGreater(digit_distances(signature, before, slot)[8], 0)
+                distances = digit_distances(signature, after, slot)
+                self.assertEqual(distances[8], 0)
+                self.assertGreaterEqual(min(distances[:8] + distances[9:]), after.min_margin)
+        # The hundreds variant is not considered for the thousands glyph,
+        # and never changes any non-eight distance.
+        signature = after.alternate_eights[1]
+        self.assertNotEqual(digit_distances(signature, after, 0)[8], 0)
+        self.assertEqual(digit_distances(signature, after, 0)[:8],
+                         digit_distances(signature, before, 0)[:8])
+
+    def test_config_rejects_invalid_or_cross_digit_alternates(self):
+        for values in ([], ["bad"] * 4, ["0000000000000000"] * 4,
+                       ["007c407c7e437e1c"] * 4):
+            with self.subTest(values=values), TemporaryDirectory() as tmp:
+                profile = json.loads((self.root / "s2b-r26.json").read_bytes())
+                group = profile["modes"]["score"]["score"]["groups"][1]
+                group["alternate_eights"] = values
+                path = Path(tmp) / "profile.json"
+                path.write_text(json.dumps(profile), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "alternate_eights"):
+                    PlayScoreCalibration.from_json(path)
+
+    def test_nearest_template_is_per_distinct_digit_and_a_real_tie_stays_ambiguous(self):
+        cal = synthetic_calibration()
+        field = cal.score.score
+        large, small = field.groups
+        target = small.references[8]
+        # Basic glyph is exactly 8; a nearby alternate of the same digit
+        # must not compete against 8 when determining the runner-up.
+        alternate = target ^ 1
+        small = replace(small, min_margin=2, alternate_eights=(alternate, None, None, None))
+        new = replace(cal, score=replace(cal.score, score=replace(field, groups=(large, small))))
+        frame = synthetic_frame(new, "score", "01238401", "12345")
+        self.assertEqual(PlayScoreReader(new).read(frame).score, 1_238_401)
+        # Equal distances to distinct digits must still be rejected.
+        ambiguous = replace(small, alternate_eights=(small.references[6] ^ 3, None, None, None))
+        strict = replace(cal, score=replace(cal.score, score=replace(field, groups=(large, ambiguous))))
+        frame.paste(_bits_tile(small.references[6] ^ 1), ambiguous.rects[0].box[:2])
+        reading = PlayScoreReader(strict).read(frame)
+        self.assertIsNone(reading.score)
+        self.assertEqual((reading.digit_issues[0].index, reading.digit_issues[0].reason),
+                         (4, "ambiguous-digit"))
 
 
 if __name__ == "__main__":

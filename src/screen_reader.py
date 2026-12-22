@@ -72,6 +72,7 @@ from src.define import (
     HASH_LAMP,
     HASH_GAUGE,
     HASH_DIFFICULTY,
+    HASH_DETECT_EXHAUST_FULL,
     HASH_SELECT_LAMP,
     HASH_HAS_EXSCORE,
     HASH_RESULT_MODE_SCORE,
@@ -497,7 +498,7 @@ class ScreenReader:
                 continue
             d = abs(tmpl - h)
             if distances is not None:
-                distances[val.name] = int(d)
+                distances[val] = int(d)
             if d < min_dist:
                 min_dist = d
                 result = val
@@ -593,18 +594,23 @@ class ScreenReader:
 
     def _read_difficulty_from_detect(self, img: Image.Image) -> difficulty:
         """detect画面（楽曲情報）の難易度バッジから難易度を判定する。
-        NOV/ADV/EXH は HASH_DIFFICULTY と比較。一致しなければ MXM (APPEND) とみなす。
+        NOV/ADV/EXH のバッジと比較。曲決定の EXHAUST 表記も照合する。
+        旧経路では未照合を MXM と扱うが、開発者APIは照合結果を別に確認する。
         """
         match = self._match_detect_difficulty(img)
         return match if match is not None else difficulty.maximum
 
     def _match_detect_difficulty(self, img: Image.Image, *, distances=None) -> difficulty | None:
         candidates = [
-            (HASH_DIFFICULTY.get("nov"), difficulty.novice),
-            (HASH_DIFFICULTY.get("adv"), difficulty.advanced),
-            (HASH_DIFFICULTY.get("exh"), difficulty.exhaust),
+            (HASH_DIFFICULTY.get("nov"), "novice"),
+            (HASH_DIFFICULTY.get("adv"), "advanced"),
+            (HASH_DIFFICULTY.get("exh"), "exhaust"),
+            (HASH_DETECT_EXHAUST_FULL, "exhaust_full"),
         ]
-        return self._match_hash(img, RECT_INFO_DIFF, candidates, distances=distances)
+        variant = self._match_hash(img, RECT_INFO_DIFF, candidates, distances=distances)
+        if variant is None:
+            return None
+        return difficulty.exhaust if variant == "exhaust_full" else difficulty[variant]
 
     def _read_difficulty_from_result(self, img: Image.Image) -> difficulty:
         """リザルト画面の難易度バッジからRGB合計値で難易度を判定する。

@@ -50,7 +50,7 @@ jobs:
           } | Select-Object -First 1
           if ($private) { throw 'Unexpected private data in the build output; nothing was uploaded.' }
           if (-not (Test-Path (Join-Path $env:APP_PATH 'validation-profile.json') -PathType Leaf)) {
-              throw 'The unchanged validation profile is missing.'
+              throw 'The pinned validation profile is missing.'
           }
           $zip = Join-Path $env:RUNNER_TEMP 'sdvx_helper_win64_validation.zip'
           Compress-Archive -LiteralPath $env:APP_PATH -DestinationPath $zip

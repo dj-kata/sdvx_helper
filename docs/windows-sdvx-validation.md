@@ -50,6 +50,11 @@ Windows 版 uv が必要です。PATHにない場合は `-Uv C:\...\uv.exe` を�
 再購読後の表示は併せて確認してください。対象は検証用exeで、正式配布や自動更新の
 対象にはしません。
 
+検証版・CI Artifactは `s2b-r26.json` を `validation-profile.json` として同梱します。
+従来の `s2b-r9.json` も、旧プロファイルでの再現用に変更せず保持しています。
+R26適用後のプロファイルで既存の素材を再生する場合は、
+`replay_s2b_calibration` の `--calibration misc/calibration/s2b-r26.json` を指定します。
+
 ## Spout 通常表示の診断（R26・R27）
 
 検証用ワークツリーを更新し、普段のHelperを閉じて次を実行します。

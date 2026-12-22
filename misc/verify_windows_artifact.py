@@ -55,7 +55,7 @@ with ZipFile(io.BytesIO(data) if data is not None else outer) as app:
     rev = app.read(byname["validation-revision.txt"]).decode("ascii").strip()
     assert rev == sha, "artifact revision mismatch"
     profile = app.read(byname["validation-profile.json"])
-    assert sha256(profile).hexdigest() == "80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350"
+    assert sha256(profile).hexdigest() == "9936ec5f19980678a23a88e955e67536316a9f53080b6c992faf60e0116b2eb0"
     with app.open(byname["sdvx_helper.exe"]) as exe:
         header = exe.read(64)
         assert header[:2] == b"MZ"

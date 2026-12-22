@@ -7,7 +7,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
-from src.play_score_reader import FRAME_SIZE, HUD_ORIGIN, HUD_SIZE, digit_hash64
+from src.play_score_reader import FRAME_SIZE, HUD_ORIGIN, HUD_SIZE, digit_distances, digit_hash64
 
 log = logging.getLogger(__name__)
 _MAX_ROWS = 12_000
@@ -22,10 +22,10 @@ def _lower_digits(hud, calibration):
     field = calibration.score.score
     if field is None:
         return []
-    slots = chain.from_iterable(((group, rect) for rect in group.rects)
+    slots = chain.from_iterable(((group, slot, rect) for slot, rect in enumerate(group.rects))
                                 for group in field.groups)
     result = []
-    for idx, (group, rect) in enumerate(slots):
+    for idx, (group, slot, rect) in enumerate(slots):
         if not 4 <= idx <= 7:
             continue
         left, top, right, bottom = rect.box
@@ -33,13 +33,13 @@ def _lower_digits(hud, calibration):
             continue
         digit = hud.crop((left-x, top-y, right-x, bottom-y)).convert("L")
         signature = digit_hash64(digit, group.luminance_threshold)
-        ranked = sorted(((signature ^ ref).bit_count(), n)
-                        for n, ref in enumerate(group.references))
+        distances = digit_distances(signature, group, slot)
+        ranked = sorted((distance, n) for n, distance in enumerate(distances))
         low, high = digit.getextrema()
         result.append(dict(index=idx,
                            top=[dict(digit=n, distance=d) for d, n in ranked[:2]],
-                           distance_6=dict((n, d) for d, n in ranked)[6],
-                           distance_8=dict((n, d) for d, n in ranked)[8],
+                           distance_6=distances[6],
+                           distance_8=distances[8],
                            luminance_min=low, luminance_max=high,
                            luminance_mean=round(sum(digit.tobytes()) / (digit.width * digit.height), 3)))
     return result

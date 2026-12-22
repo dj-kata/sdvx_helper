@@ -58,8 +58,8 @@ finally { Pop-Location }
 Expand-Archive -LiteralPath $Archive -DestinationPath $Source
 Remove-Item -LiteralPath $Archive
 [IO.File]::WriteAllText((Join-Path $RunDir 'revision.txt'), "$Revision`n")
-$Profile = Join-Path $Source 'misc\calibration\s2b-r9.json'
-$ExpectedProfile = '80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350'
+$Profile = Join-Path $Source 'misc\calibration\s2b-r26.json'
+$ExpectedProfile = '9936ec5f19980678a23a88e955e67536316a9f53080b6c992faf60e0116b2eb0'
 if ((Get-FileHash -LiteralPath $Profile -Algorithm SHA256).Hash -ne $ExpectedProfile) {
     throw 'Unexpected OCR calibration profile.'
 }
