@@ -73,6 +73,8 @@ from src.define import (
     HASH_GAUGE,
     HASH_DIFFICULTY,
     HASH_DETECT_EXHAUST_FULL,
+    HASH_DETECT_SHARP_BADGES,
+    DETECT_SHARP_BADGE_MIN_LUMA_STD,
     HASH_SELECT_LAMP,
     HASH_HAS_EXSCORE,
     HASH_RESULT_MODE_SCORE,
@@ -689,9 +691,32 @@ class ScreenReader:
             (HASH_DETECT_EXHAUST_FULL, "exhaust_full"),
         ]
         variant = self._match_hash(img, RECT_INFO_DIFF, candidates, distances=distances)
-        if variant is None:
-            return None
-        return difficulty.exhaust if variant == "exhaust_full" else difficulty[variant]
+        # The existing abbreviated/Spout recognizer keeps priority. The
+        # additional native badges require two exact signatures, never a
+        # relaxed distance or a default to the fourth slot.
+        if variant is not None and distances is None:
+            return difficulty.exhaust if variant == "exhaust_full" else difficulty[variant]
+        badge = img.crop(RECT_INFO_DIFF).convert("L")
+        observed = imagehash.average_hash(badge)
+        possibilities = []
+        for name, (label, expected, edges) in HASH_DETECT_SHARP_BADGES.items():
+            distance = int(expected - observed)
+            if distances is not None:
+                distances[name] = distance
+            if distance == 0:
+                possibilities.append((label, edges))
+        if distances is not None or possibilities:
+            observed_edges = imagehash.dhash(badge)
+            if distances is not None:
+                for name, (_, _, edges) in HASH_DETECT_SHARP_BADGES.items():
+                    distances[f"{name}_edges"] = int(edges - observed_edges)
+        if variant is not None:
+            return difficulty.exhaust if variant == "exhaust_full" else difficulty[variant]
+        if possibilities and np.asarray(badge).std() >= DETECT_SHARP_BADGE_MIN_LUMA_STD:
+            matches = {label for label, edges in possibilities if edges == observed_edges}
+            if len(matches) == 1:
+                return difficulty[matches.pop()]
+        return None
 
     def _read_difficulty_from_result(self, img: Image.Image) -> difficulty:
         """リザルト画面の難易度バッジからRGB合計値で難易度を判定する。
@@ -830,7 +855,8 @@ class ScreenReader:
                 )
             jacket_img = data.get("jacket_img") or img.crop(RECT_INFO_JACKET)
             title = self._song_db.identify_jacket(jacket_img, diff)
-            diff = self._normalize_detected_difficulty(title, diff)
+            if match is None:
+                diff = self._normalize_detected_difficulty(title, diff)
             logger.info(f"read_from_detect: difficulty={diff}, title={title!r}")
             data.update(
                 {

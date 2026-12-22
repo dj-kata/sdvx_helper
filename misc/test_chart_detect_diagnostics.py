@@ -1,5 +1,6 @@
 """Check R27 with the committed badge template and anonymized synthetic pixels."""
 import ast
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -8,11 +9,11 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 
 from src.chart_detect_diagnostics import ChartDetectDiagnostics, MAX_DECISIONS
 from src.classes import clear_lamp, difficulty, screen_orientation
-from src.define import HASH_DETECT_EXHAUST_FULL, HASH_DIFFICULTY, RECT_INFO_DIFF, RECT_INFO_LV
+from src.define import HASH_DETECT_EXHAUST_FULL, HASH_DETECT_SHARP_BADGES, HASH_DIFFICULTY, RECT_INFO_DIFF, RECT_INFO_LV
 from src.developer_api_state import DeveloperApiState
 from src.screen_reader import ScreenReader
 
@@ -132,6 +133,102 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["data"]["status"], "confirmed")
         self.assertEqual(result["data"]["music"], {**expected, "source": "result"})
         self.assertIs(result["data"]["chart_changed"], False)
+
+    def test_supplemental_badge_requires_both_signatures_and_clear_contrast(self):
+        _, _, reader = self.fixture()
+        # Pixels generated here are arbitrary; private images are checked separately.
+        badge = Image.new("RGB", (73, 12), "black")
+        ImageDraw.Draw(badge).rectangle((36, 0, 72, 11), fill="white")
+        for name, (label, average, edges) in HASH_DETECT_SHARP_BADGES.items():
+            for control in ("positive", "wrong-edges", "dim", "blank"):
+                with self.subTest(variant=name, control=control):
+                    if control == "blank":
+                        pixels = Image.new("RGB", badge.size, "white")
+                    else:
+                        pixels = ImageEnhance.Brightness(badge).enhance(.1) if control == "dim" else badge
+                    reader._img.paste(pixels, RECT_INFO_DIFF[:2])
+                    distances = {}
+                    edge_sign = HASH_DIFFICULTY["nov"] if control == "wrong-edges" else edges
+                    with patch("src.screen_reader.imagehash.average_hash", return_value=average), \
+                         patch("src.screen_reader.imagehash.dhash", return_value=edge_sign):
+                        found = reader._match_detect_difficulty(reader._img, distances=distances)
+                    self.assertIs(found, difficulty[label] if control == "positive" else None)
+                    self.assertEqual(distances[name], 0)
+                    self.assertEqual(distances[f"{name}_edges"] == 0, control != "wrong-edges")
+
+    def test_supplemental_badge_handoffs_preserve_selection_lifecycle(self):
+        for name, expected_diff, label, level, with_result_flash in (
+            ("exhaust_variant_a", difficulty.exhaust, "EXH", 15, False),
+            ("maximum_full", difficulty.maximum, "MXM", 16, True),
+        ):
+            with self.subTest(badge=name):
+                app, _, reader = self.fixture()
+                app.song_database.get_song_info.return_value.get_level = (
+                    lambda diff: level if diff is expected_diff else None
+                )
+                transport = Mock()
+                timeline = deque()
+                transport.submit.side_effect = lambda topic, event, **_: timeline.append(event)
+                state = DeveloperApiState(transport)
+                app._developer_api_state = state
+                def frame(ms, mode, *, handled=False):
+                    now = ms / 1000
+                    self.assertTrue(state.frame(True, (1, ms), sampled_at=now, now=now))
+                    state.transition(mode, handled=handled, now=now)
+                frame(0, "select")
+                state.selection("Old synthetic track", difficulty.advanced, 10, source="select")
+                frame(100, "detect")
+                badge = Image.new("RGB", (73, 12), "black")
+                ImageDraw.Draw(badge).rectangle((37, 0, 72, 11), fill="white")
+                reader._img.paste(badge, RECT_INFO_DIFF[:2])
+                _, average, edges = HASH_DETECT_SHARP_BADGES[name]
+                with patch("src.screen_reader.imagehash.average_hash", return_value=average), \
+                     patch("src.screen_reader.imagehash.dhash", return_value=edges):
+                    app_detect()(app)
+                self.assertEqual(app.song_database.identify_jacket.call_args.args[1], expected_diff)
+                self.assertEqual(app.current_diff, expected_diff)
+                expected = dict(title="Synthetic", difficulty=label, level=level, source="detect")
+                self.assertTrue(any(e["type"] == "select" and e["data"]["music"] == expected for e in timeline))
+                frame(200, "init")
+                if with_result_flash:
+                    frame(1000, "result_exscore", handled=True)
+                    frame(1225, "init")
+                for ms in range(1300, 4400, 100):
+                    frame(ms, "init")
+                frame(4600, "play")
+                play = next(e for e in reversed(timeline) if e["type"] == "play" and e["data"]["active"])
+                self.assertEqual(play["data"]["music"], expected)
+                self.assertIsNotNone(play["play_id"])
+                if with_result_flash:
+                    self.assertTrue(any(e["type"] == "result" and e["data"]["status"] == "unavailable"
+                                        for e in timeline))
+                frame(4800, "result")
+                state.settled_result(NS(title="Synthetic", difficulty=expected_diff, level=level,
+                                        score=9_876_543, exscore=1234, lamp=clear_lamp.clear,
+                                        grade="AAA", detect_mode=NS(name="result")),
+                                     added=True, score_display="score", full_recognition=True,
+                                     previous=(None, None, None), updated=True)
+                [result] = [e for e in timeline if e["type"] == "result" and e["data"]["status"] == "confirmed"]
+                self.assertEqual(result["play_id"], play["play_id"])
+                self.assertIs(result["data"]["chart_changed"], False)
+
+    def test_positive_maximum_is_not_downgraded_when_catalog_level_is_missing(self):
+        app, _, reader = self.fixture(mxm=False)
+        pixels = Image.new("RGB", (73, 12), "black")
+        ImageDraw.Draw(pixels).rectangle((37, 0, 72, 11), fill="white")
+        reader._img.paste(pixels, RECT_INFO_DIFF[:2])
+        _, average, edges = HASH_DETECT_SHARP_BADGES["maximum_full"]
+        for api in (app._developer_api_state, None):
+            with self.subTest(api_on=api is not None):
+                app._developer_api_state = api
+                app.detect_read_done = False
+                app._detect_read_attempts = 0
+                with patch("src.screen_reader.imagehash.average_hash", return_value=average), \
+                     patch("src.screen_reader.imagehash.dhash", return_value=edges):
+                    app_detect()(app)
+                self.assertEqual(app.current_diff, difficulty.maximum)
+                if api is not None:
+                    api.selection.assert_called_once_with("Synthetic", difficulty.maximum, None, source="detect")
 
     def test_older_badges_remain_and_unrelated_shapes_are_not_exhaust(self):
         _, _, reader = self.fixture()
