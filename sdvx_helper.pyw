@@ -1203,7 +1203,7 @@ class MainWindow(MainWindowUI):
                 evidence.update(
                     frame_token=self.obs_manager.capture_sample if spout else None,
                     sampled_at=self.obs_manager.capture_sample_at if spout else None,
-                    recorded_at_ms=time_ns() // 1_000_000,
+                    recorded_at_ms=time.time_ns() // 1_000_000,
                     detect_elapsed_ms=round(elapsed * 1000),
                     detect_delay_ms=round(DETECT_CAPTURE_DELAY * 1000),
                     title_identified=bool(title),

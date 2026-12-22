@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import time_ns
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -22,11 +21,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def app_detect():
     source = ROOT / "sdvx_helper.pyw"
-    method = next(n for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    method = next(n for n in ast.walk(tree)
                   if isinstance(n, ast.FunctionDef) and n.name == "_process_detect")
-    scope = dict(DETECT_CAPTURE_DELAY=0.2, logger=Mock(), get_title_with_chart=Mock(),
-                 time_ns=time_ns)
-    exec(compile(ast.Module([method], type_ignores=[]), str(source), "exec"), scope)
+    # Execute the production clock imports, not aliases supplied by this test.
+    # #57 and #60 deliberately have different imports at module scope.
+    clock_imports = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "time":
+            clock_imports.append(node)
+        elif isinstance(node, ast.Import):
+            aliases = [alias for alias in node.names if alias.name == "time"]
+            if aliases:
+                clock_imports.append(ast.copy_location(ast.Import(names=aliases), node))
+    scope = dict(DETECT_CAPTURE_DELAY=0.2, logger=Mock(), get_title_with_chart=Mock())
+    exec(compile(ast.Module([*clock_imports, method], type_ignores=[]),
+                 str(source), "exec"), scope)
     return scope[method.name]
 
 
@@ -156,6 +166,33 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
                     self.assertEqual(crop.tobytes(), reader._img.crop(box).tobytes())
             self.assertEqual(len(list(output.iterdir())), 3)
             api.selection.assert_called_once_with(source="detect")
+
+    def test_detection_diagnostic_on_and_off_preserve_api_selection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for matched in (False, True):
+                for enabled in (False, True):
+                    with self.subTest(enabled=enabled, matched=matched):
+                        path = root / f"{matched}-{enabled}"
+                        app, api, _ = self.fixture(matched=matched)
+                        env = {"SDVX_PLAY_SCORE_DIAGNOSTICS": str(path)} if enabled else {}
+                        with patch.dict(os.environ, env, clear=True):
+                            app._chart_detect_diagnostics = ChartDetectDiagnostics.from_environment()
+                        with patch("time.time_ns", return_value=1_234_567_890):
+                            app_detect()(app)
+                        if matched:
+                            api.selection.assert_called_once_with(
+                                "Synthetic", difficulty.exhaust, 15, source="detect")
+                        else:
+                            api.selection.assert_called_once_with(source="detect")
+                        if enabled:
+                            log = path / "chart-detect" / "decisions.jsonl"
+                            [row] = map(json.loads, log.read_text(encoding="utf-8").splitlines())
+                            self.assertEqual(row["recorded_at_ms"], 1234)
+                            self.assertIs(row["api_allowed"], matched)
+                            self.assertEqual(row["hash_match"], "exhaust" if matched else None)
+                        else:
+                            self.assertFalse(path.exists())
 
     def test_bounds_and_relaunch_preserve_existing_files(self):
         with TemporaryDirectory() as tmp:
