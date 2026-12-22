@@ -50,7 +50,7 @@ class HandoffEdges(unittest.TestCase):
         self.assertIsNone(fixture.sink.last("select")["data"]["music"])
         self.assertIsNone(fixture.begin(fixture.loading(4699)))
 
-    def test_app_detect_hook_reads_once_and_reports_explicit_misses(self):
+    def test_app_detect_hook_reads_once_per_frame_and_reports_explicit_misses(self):
         source = Path(__file__).resolve().parents[1] / "sdvx_helper.pyw"
         node = next(n for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
                     if isinstance(n, ast.FunctionDef) and n.name == "_process_detect")
@@ -70,9 +70,18 @@ class HandoffEdges(unittest.TestCase):
                 hook(app)
                 app.screen_reader.read_from_detect.assert_not_called()
                 app.detect_enter_time = 0
+                app._detect_frame_token = (1, 1)
                 hook(app)
                 hook(app)
                 app.screen_reader.read_from_detect.assert_called_once_with()
+                # Preserve the one-successful-read rule and explicit miss
+                # behavior. Only new distinct frames can retry, at most 3.
+                for token in ((1, 2), (1, 3), (1, 4)):
+                    app._detect_frame_token = token
+                    hook(app)
+                self.assertEqual(app.screen_reader.read_from_detect.call_count,
+                                 1 if decision and decision.get("difficulty") else 3)
+                self.assertTrue(app.detect_read_done)
                 public = fixture.sink.last("select")["data"]["music"]
                 expected = "NEW" if decision and decision.get("difficulty") else None
                 self.assertEqual(public and public["title"], expected)
