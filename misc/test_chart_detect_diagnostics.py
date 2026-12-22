@@ -9,11 +9,12 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from src.chart_detect_diagnostics import ChartDetectDiagnostics, MAX_DECISIONS
-from src.classes import difficulty
-from src.define import RECT_INFO_DIFF, RECT_INFO_LV
+from src.classes import clear_lamp, difficulty
+from src.define import HASH_DETECT_EXHAUST_FULL, HASH_DIFFICULTY, RECT_INFO_DIFF, RECT_INFO_LV
+from src.developer_api_state import DeveloperApiState
 from src.screen_reader import ScreenReader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +65,67 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
         app, api, _ = self.fixture(matched=True)
         app_detect()(app)
         api.selection.assert_called_once_with("Synthetic", difficulty.exhaust, 15, source="detect")
+
+    def test_title_and_level_lookup_use_full_exhaust_before_api_handoff(self):
+        app, _, reader = self.fixture()
+        transport = Mock()
+        state = DeveloperApiState(transport)
+        app._developer_api_state = state
+
+        def event(topic):
+            return next(call.args[1] for call in reversed(transport.submit.call_args_list)
+                        if call.args[0] == topic)
+
+        def frame(t, mode):
+            self.assertTrue(state.frame(True, (1, round(t * 1000)), sampled_at=t, now=t))
+            state.transition(mode, now=t)
+
+        # Only the scalar aHash fixture is used here; no private capture is shipped.
+        frame(0, "detect")
+        with patch("src.screen_reader.imagehash.average_hash", return_value=HASH_DETECT_EXHAUST_FULL):
+            app_detect()(app)
+        self.assertEqual(app.song_database.identify_jacket.call_args.args[1], difficulty.exhaust)
+        app.song_database.get_song_info.assert_called_once_with("Synthetic")
+        expected = dict(title="Synthetic", difficulty="EXH", level=15, source="detect")
+        self.assertEqual(event("select")["data"]["music"], expected)
+        for t in range(1, 46):
+            frame(t / 10, "init")
+        self.assertIsNone(event("select")["data"]["music"])
+        frame(4.6, "play")
+        play = event("play")
+        self.assertEqual(play["data"]["music"], expected)
+        frame(4.7, "result")
+        state.settled_result(NS(title="Synthetic", difficulty=difficulty.exhaust, level=15,
+                                score=9_876_543, exscore=1234, lamp=clear_lamp.clear,
+                                grade="AAA", detect_mode=NS(name="result")),
+                             added=True, score_display="score", full_recognition=True,
+                             previous=(None, None, None), updated=True)
+        result = event("result")
+        self.assertEqual(result["play_id"], play["play_id"])
+        self.assertEqual(result["data"]["status"], "confirmed")
+        self.assertEqual(result["data"]["music"], {**expected, "source": "result"})
+        self.assertIs(result["data"]["chart_changed"], False)
+
+    def test_older_badges_remain_and_unrelated_shapes_are_not_exhaust(self):
+        _, _, reader = self.fixture()
+        screen = reader._img
+        for name, expected in (("nov", difficulty.novice), ("adv", difficulty.advanced),
+                               ("exh", difficulty.exhaust)):
+            with self.subTest(name=name):
+                # Compare original legacy hashes, not 70×30 images stretched
+                # into a 73×12 region (ADV was not matched by that transform).
+                with patch("src.screen_reader.imagehash.average_hash", return_value=HASH_DIFFICULTY[name]):
+                    self.assertIs(reader._match_detect_difficulty(screen), expected)
+        for dark in (True, False):
+            with self.subTest(dark=dark):
+                badge = Image.new("RGB", (73, 12), "black")
+                if not dark:
+                    draw = ImageDraw.Draw(badge)
+                    draw.polygon([(1, 1), (71, 1), (36, 10)], fill="yellow")
+                screen.paste(badge, RECT_INFO_DIFF[:2])
+                distances = {}
+                self.assertIsNone(reader._match_detect_difficulty(screen, distances=distances))
+                self.assertGreaterEqual(distances["exhaust_full"], 10)
 
     def test_same_frame_badge_level_and_negative_evidence_written_locally(self):
         with TemporaryDirectory() as tmp:

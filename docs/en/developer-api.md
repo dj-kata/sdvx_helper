@@ -6,7 +6,7 @@ Other processes on the same PC can subscribe to the screen state, selected chart
 
 For evaluation with your own verified two-mode JSON calibration, set the local file path in `SDVX_PLAY_SCORE_CALIBRATION` in the terminal that launches SDVX Helper before starting the API. Calibrate the markers, score locations and digit references independently for each display mode. Missing or invalid calibration disables live reading. Synthetic success is not game coverage. To compare images, run `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json`.
 
-Download the fixed [validation profile](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json) to a local file (SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`). In a regular packaged build, set `SDVX_PLAY_SCORE_CALIBRATION` to its absolute path before launching the app. Enabling the API alone does not enable live recognition.
+Use `validation-profile.json` from the Windows integration validation Artifact for the current slot-specific calibration. The older fixed [R9 profile](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json) can still be downloaded (SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`). In a regular packaged build, set `SDVX_PLAY_SCORE_CALIBRATION` to its absolute path before launching the app. Enabling the API alone does not enable live recognition.
 
 ## Setup and connection
 

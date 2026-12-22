@@ -82,6 +82,7 @@ class DigitGroup:
     min_margin: int
     dim_zero_threshold: int | None = None
     dim_zero_reference: int | None = None
+    alternate_eights: tuple[int | None, ...] = ()  # local slot order; empty on legacy profiles
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +223,7 @@ def _group(value, context):
         "rects", "references", "luminance_threshold", "blank_max_luminance",
         "max_distance", "min_margin",
     )
-    raw = _object(value, keys, context, optional=("dim_zero",))
+    raw = _object(value, keys, context, optional=("dim_zero", "alternate_eights"))
     if not isinstance(raw["rects"], list) or not raw["rects"]:
         raise ValueError(f"{context}.rects must be non-empty")
     if not isinstance(raw["references"], list) or len(raw["references"]) != 10:
@@ -241,6 +242,17 @@ def _group(value, context):
         dim_reference = _hash_value(dim["reference"], f"{context}.dim_zero.reference")
         if dim_reference in (0, _ALL_HASH_BITS):
             raise ValueError(f"{context}.dim_zero.reference must have glyph contrast")
+    alternates = ()
+    if "alternate_eights" in raw:
+        values = raw["alternate_eights"]
+        if not isinstance(values, list) or len(values) != len(raw["rects"]):
+            raise ValueError(f"{context}.alternate_eights must match its slot count")
+        alternates = tuple(
+            None if value is None else _hash_value(value, f"{context}.alternate_eights[{index}]")
+            for index, value in enumerate(values)
+        )
+        if any(value in (0, _ALL_HASH_BITS) or value in references for value in alternates):
+            raise ValueError(f"{context}.alternate_eights must add distinct, nonblank glyphs")
     return DigitGroup(
         tuple(_rect(rect, f"{context}.rects[{index}]") for index, rect in enumerate(raw["rects"])),
         references,
@@ -248,7 +260,7 @@ def _group(value, context):
         _integer(raw["blank_max_luminance"], 0, threshold, f"{context}.blank_max_luminance"),
         _integer(raw["max_distance"], 0, 63, f"{context}.max_distance"),
         _integer(raw["min_margin"], 1, 64, f"{context}.min_margin"),
-        dim_threshold, dim_reference,
+        dim_threshold, dim_reference, alternates,
     )
 
 
@@ -270,6 +282,16 @@ def _threshold_table(threshold: int) -> tuple[int, ...]:
 def digit_hash64(image: Image.Image, luminance_threshold: int) -> int:
     """Hash one small slot after the same binary threshold used at runtime."""
     return average_hash64(image.convert("L").point(_threshold_table(luminance_threshold)))
+
+
+def digit_distances(signature: int, group: DigitGroup, slot: int) -> list[int]:
+    """One distance per distinct digit, restricted to the given slot."""
+    distances = [(signature ^ ref).bit_count() for ref in group.references]
+    if group.alternate_eights:
+        alternate = group.alternate_eights[slot]
+        if alternate is not None:
+            distances[8] = min(distances[8], (signature ^ alternate).bit_count())
+    return distances
 
 
 class PlayScoreReader:
@@ -359,7 +381,7 @@ def _read_field(get_crop, name: ScoreDisplay, field: ScoreField, upper_limit=Non
     index = 0
     bright_seen = False
     for group in field.groups:
-        for rect in group.rects:
+        for slot, rect in enumerate(group.rects):
             crop = get_crop(rect)
             if crop is None:
                 issues.append(DigitIssue(name, index, "slot-outside-frame"))
@@ -388,8 +410,8 @@ def _read_field(get_crop, name: ScoreDisplay, field: ScoreField, upper_limit=Non
                 bright_seen = True
                 signature = digit_hash64(crop, group.luminance_threshold)
                 (distance, digit), (next_distance, _) = sorted(
-                    ((signature ^ ref).bit_count(), value)
-                    for value, ref in enumerate(group.references)
+                    (distance, value)
+                    for value, distance in enumerate(digit_distances(signature, group, slot))
                 )[:2]
                 if distance > group.max_distance:
                     issues.append(DigitIssue(name, index, "low-match", distance, next_distance))

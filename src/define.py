@@ -136,6 +136,10 @@ HASH_DIFFICULTY = {
     "exh": _hash("difficulty_exh.png"),
 }
 
+# 73×12 decision-screen EXHAUST badge, average_hash only (no capture
+# image is shipped). Keep the legacy/abbreviated badge templates above.
+HASH_DETECT_EXHAUST_FULL = imagehash.hex_to_hash("0243283cf239bdce")
+
 HASH_SELECT_LAMP = {
     "clear": _hash("select_lamp_clear.png"),
     "failed": _hash("select_lamp_failed.png"),
