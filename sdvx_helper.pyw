@@ -1010,6 +1010,10 @@ class MainWindow(MainWindowUI):
             # 各モード処理
             if self.current_mode == detect_mode.select:
                 self._process_select()
+                # A held selection on hybrid-capable readers must not leave
+                # the previous chart in the API snapshot or play candidate.
+                if api is not None and getattr(self.screen_reader, "select_held", False) is True:
+                    api.selection()
             elif self.current_mode == detect_mode.detect:
                 self._detect_frame_token = token
                 self._process_detect()
