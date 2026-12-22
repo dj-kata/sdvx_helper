@@ -1,0 +1,89 @@
+# 選曲ジャケットのローカル登録（PR 1）
+
+リポジトリ直下から実行する。収集元と作業先はリポジトリ外の別フォルダーに置く。
+作業先は一人ずつ分け、同時に書き込まない。信頼済みの同じ resources/musiclistv2.sdvxh を全員が使う。
+本体による読込や配布は行わない。
+
+## Windows PowerShell での合成デモ
+
+.env の WUV に Windows 版 uv のパスを指定する。毎回新しい一時フォルダーを使う。
+
+```powershell
+$uv = ((Get-Content .env | Where-Object { $_ -match '^WUV=' }) -split '=',2)[1].Trim().Trim('"').Trim("'")
+function Invoke-SelectPython { & $uv run --no-project --python 3.12 --with pillow==13.0.0 python @args
+  if ($LASTEXITCODE) { throw "registration failed" }
+}
+Invoke-SelectPython -m unittest discover -s tests
+$d = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+Invoke-SelectPython -m tests.test_select_register $d
+Get-Content "$d/a_work/missing.json" -Encoding UTF8 | Select-Object -First 10
+Invoke-SelectPython -m tools.select_register "$d/a" "$d/a_work" "$d/b_work/addon.json"
+$first = (Get-FileHash "$d/a_work/addon.json").Hash
+Invoke-SelectPython -m tools.select_register "$d/a" "$d/a_work" "$d/b_work/addon.json"
+$first -eq (Get-FileHash "$d/a_work/addon.json").Hash
+```
+
+合成デモだけは別々の合成画像を先頭2キーに自動で割り当てる。各1件から統合後2件、最後は True。
+DEMO ファイルでデータ版を demo に分離する。デモの作業先・画像を実登録に流用しない。
+
+## 自分の収集分
+
+```powershell
+$root = '..\captures'
+$work = '..\review'
+Invoke-SelectPython -m tools.select_register $root $work
+Invoke-Item "$work/review.html"
+```
+
+1. chart_* ごとの PNG を確認する。左右の曲名、アーティスト、難易度を目視し、切替中や不明な画像は保留する。meta.json の transition、switching、in_transition が真、または stable が偽なら除外する。静止画だけで切替中を自動判定できない。収集時の重複判定で抜けた曲は対象を合わせて --force-once で再撮影する。
+2. charts.json の song はマスタ辞書キー、title は正式名。第4枠は APPEND で詳細表示は null。レベルは参考情報。旧認識に依存せず、正しい譜面のキーを手で選ぶ。review.json の captures から source と画像一式の digest を転記し、作業先に decisions.json を UTF-8 で作る。
+
+```json
+{
+  "chart_001": {
+    "digest": "画像一式のdigest",
+    "key": "charts.jsonの譜面キー",
+    "status": "approved",
+    "stable_normal": true
+  }
+}
+```
+
+3. 安定した通常画像だけに approved と stable_normal を指定する。仮割当は pending、除外は rejected、同一譜面の追加撮影は example とする。未指定は確認待ちで、キー未定なら譜面数には含めない。画像変更時は再確認する。毎回同じコマンドを再実行する。
+4. review.json の missing_titles は曲名再撮影用、missing.json は通常見本の未収集分。例外は別管理で通常の承認数には入らない。counts は枠ごとの総数・承認数・残数、plan は計画用のレベル別内訳。near は異曲の距離と両キー。距離16以下を目視確認用に列挙する。認識の採用閾値ではない。
+
+## 共通画像と No Image
+
+作業先の exceptions.json に確認済みの安定した例外だけを記す。グループ名と表示条件には英数字、ハイフン、下線を使用する。個人情報を含めない。
+
+```json
+{
+  "shared01": {
+    "kind": "shared", "condition": "jp_v1",
+    "songs": ["マスタ曲キーA", "マスタ曲キーB"],
+    "incomplete": true,
+    "approved_sources": {"chart_002": "画像一式のdigest"}
+  }
+}
+```
+
+shared は2曲以上。未収集候補が残るなら incomplete を真にする。no_image は songs を空にでき、曲の証拠に使わない。
+複数見本を approved_sources に追加できる。同じグループで条件・対象曲・未収集フラグが一致すれば見本を統合する。
+通常画像とは別に管理できる。通常登録と例外見本の同値は競合になる。
+
+## 分担と統合
+
+missing.json から担当分のキーだけを一行ずつ keys.txt に保存する。
+
+```powershell
+Invoke-SelectPython -m tools.select_register $root $work --assign '..\keys.txt'
+# assignment.json だけを担当者に渡す。担当者は新規作業先で同じ確認手順を行う。
+Invoke-SelectPython -m tools.select_register $root $work '..\submission\addon.json'
+```
+
+提出物は確認済み addon.json のみ。提出者の目視承認自体は機械検証できないため信頼できる提出物に限る。
+UTF-8 JSON に画面、方式、マスタファイルの SHA-256、データ版 1、normal（譜面キーから64桁小文字16進値）、exceptions を保存する。
+画像、パス、確認履歴は共有しない。既存出力も毎回統合するため、承認行を消しても撤回されない。
+同一キー別値や異曲同値は review.json の conflicts を確認し、提出元で修正して再実行する。
+失敗時は addon.json の正常版が残る。確認表は途中更新され得るので終了コードを確認する。
+承認撤回、例外への再分類、マスタ更新時は旧作業先を保管し、新規作業先で必要な承認を再確認して再構築する。
