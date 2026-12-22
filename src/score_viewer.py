@@ -1407,6 +1407,7 @@ class ScoreViewer(QMainWindow):
         lamp: Optional[clear_lamp],
         jacket_img=None,
         held=False,
+        edit_token=None,
     ):
         """メインウィンドウから選曲画面の認識データを受け取り、編集パネルを更新する。
         編集モードが OFF の間も最後の認識値は保持する。
@@ -1420,10 +1421,21 @@ class ScoreViewer(QMainWindow):
             'lamp': lamp,
             'jacket_img': jacket_img,
         }
-        if new_data == self._edit_data:
-            return  # 変化なし: 10Hz 連呼による無駄な UI 更新を防ぐ
-
         was_held = self._edit_data.get('held', False)
+        if held and was_held and all(
+            new_data[k] == self._edit_data.get(k) for k in ('diff', 'score', 'exscore', 'lamp')
+        ):
+            # Pin the edit while titles scroll. Even if the display returns to
+            # the initial pixels, a different song may have been selected.
+            if edit_token != self._edit_data.get('edit_token'):
+                self._edit_data['confirm_edit'] = True
+            return
+        if held:
+            new_data['edit_token'] = edit_token
+            new_data['confirm_edit'] = edit_token is None
+        elif new_data == self._edit_data:
+            return
+
         prev_title = self._edit_data.get('title')
         self._edit_data = new_data
         if held or was_held:
@@ -1603,6 +1615,18 @@ class ScoreViewer(QMainWindow):
             if not self.result_database.song_database.has_chart(title, diff):
                 QMessageBox.warning(self, "エラー", "選択した曲にこの難易度がありません")
                 return
+            if data.get('confirm_edit'):
+                reply = QMessageBox.question(
+                    self, "保留中の手動登録",
+                    "曲名表示が変化しました。次の内容で登録しますか？\n"
+                    f"{title} [{diff}]\nスコア {score}  EX {exscore if exscore is not None else '—'}  ランプ {lamp}",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                # Qt continues dispatching capture events during this dialog.
+                if reply != QMessageBox.Yes or data is not self._edit_data:
+                    return
+                if title != self._get_effective_title() or lamp != self._edit_lamp_combo.currentData():
+                    return
             self._edit_candidate_list.clearSelection()
         added = self._do_register(title, diff, score, exscore, lamp)
         if not added:
