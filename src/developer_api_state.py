@@ -66,6 +66,9 @@ class _Result:
     provisional: dict | None
     confirmed: dict | None = None
     handled: bool = False
+    bridge_until: float | None = None
+    needs_title_check: bool = False
+    recognized_key: tuple | None = None
 
 
 class DeveloperApiState:
@@ -86,6 +89,7 @@ class DeveloperApiState:
         self._last_play_publish = 0.0
         self._play_gap = self._result_gap = None
         self._result = None
+        self._mode_observed_at = None
         self._last_frame_at = self._token = None
         self._capture_input_key = None
 
@@ -226,7 +230,8 @@ class DeveloperApiState:
         elif result.handled:
             self._emit("result", _outcome("unavailable"), ordered=True)
         else:
-            self._emit("result", _outcome("pending"), result.play_id, ordered=True)
+            self._emit("result", _outcome("pending"),
+                       None if result.needs_title_check else result.play_id, ordered=True)
 
     @_guard
     def transition(self, raw_mode, *, handled=False, now=None):
@@ -238,6 +243,7 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         self.mode, self.score_display = mode, display
+        self._mode_observed_at = now
         if self._candidate_until is not None and now >= self._candidate_until:
             self._candidate = self._candidate_until = None
         if mode == old:
@@ -280,19 +286,41 @@ class DeveloperApiState:
             resume = self._result_gap
             gap = self._play_gap
             self._play_gap = self._result_gap = None
+            previous = resume[0] if resume else None
             # A decided chart in an unplayed load can survive a false result
             # classification, but never renew its original deadline.
-            if (gap or (resume and resume[0].play_id) or old not in ("detect", "init")
+            if (gap or (previous and previous.play_id) or old not in ("detect", "init")
                     or self._candidate and self._candidate["source"] != "detect"):
                 self._candidate = self._candidate_until = None
-            if resume and now-resume[1] <= RESULT_RESUME:
-                self._result = resume[0]
+            within_bridge = bool(previous and previous.bridge_until is not None
+                                 and now <= previous.bridge_until)
+            short_resume = bool(resume and now - resume[1] <= RESULT_RESUME
+                                and (previous.handled or previous.bridge_until is None or within_bridge))
+            delayed_pending = bool(resume and not handled and not previous.handled
+                                   and previous.provisional and within_bridge
+                                   and RESULT_RESUME < now - resume[1] < CAPTURE_GAP)
+            if short_resume or delayed_pending:
+                self._result = previous
                 self._result.handled |= handled
+                self._result.needs_title_check |= delayed_pending
             else:
-                play_id, provisional = gap[:2] if gap and now-gap[2] <= RESULT_BRIDGE else (None, None)
-                self._result = _Result(play_id, provisional, handled=handled)
+                deadline = gap[2] + RESULT_BRIDGE if gap else None
+                linked = deadline is not None and now <= deadline
+                play_id, provisional = gap[:2] if linked else (None, None)
+                self._result = _Result(play_id, provisional, handled=handled,
+                                       bridge_until=deadline if linked else None)
             self._result_status()
         self._screen()
+
+    @_guard
+    def observe_result_identity(self, title, difficulty, score, lamp):
+        # An independently recognized result before a flicker supplies a
+        # stronger constraint than the provisional chart (which can misread).
+        context = self._result
+        if (self.mode == "result" and self.capture_ready and context is not None and not context.handled
+                and not context.needs_title_check and title and difficulty is not None
+                and score is not None and lamp is not None):
+            context.recognized_key = (title, difficulty, score, lamp)
 
     @_guard
     def settled_result(self, row, *, added, score_display, full_recognition, previous, updated):
@@ -312,6 +340,12 @@ class DeveloperApiState:
             self._result_status()
             return
         music = _music(row.title, row.difficulty, row.level, "result" if full_recognition else "fallback")
+        if context.needs_title_check and (
+                not full_recognition or music is None or music["title"] != context.provisional["title"]
+                or self._mode_observed_at > context.bridge_until
+                or context.recognized_key is not None and context.recognized_key != (
+                    row.title, row.difficulty, row.score, row.lamp)):
+            context.play_id = context.provisional = None
         before = _identity(context.provisional)
         after = _identity(music)
         if not full_recognition and before and before == after:

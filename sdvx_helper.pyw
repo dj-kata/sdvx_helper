@@ -1276,6 +1276,10 @@ class MainWindow(MainWindowUI):
             )
             return
 
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.observe_result_identity(recognized_title, data.get("difficulty"), score, lamp)
+
         # 同一内容を2回連続で読み取ったら確定。
         if not stable:
             self.result_data_pre = observed_key
@@ -1361,7 +1365,6 @@ class MainWindow(MainWindowUI):
         added = self.result_database.add(result)
         self._last_handled_result_key = (title, diff, score, exscore, lamp)
         self._result_registered = True
-        api = self.__dict__.get("_developer_api_state")
         if api is not None:
             api.settled_result(
                 result, added=added,
