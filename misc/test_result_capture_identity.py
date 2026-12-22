@@ -130,9 +130,9 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.tick(Mode.detect)
         self.assertEqual(self.app.current_title, title)
 
-    def result(self, title, *, diff=difficulty.maximum, mode=Mode.result):
+    def result(self, title, *, diff=difficulty.maximum, mode=Mode.result, exscore=2345):
         self.reader.read_from_result.return_value = dict(
-            title=title, difficulty=diff, score=9123456, exscore=2345,
+            title=title, difficulty=diff, score=9123456, exscore=exscore,
             lamp=clear_lamp.clear, detect_mode=mode, jacket_img=self.reader.current_image,
         )
         self.tick(mode)
@@ -404,6 +404,82 @@ class ResultCaptureIdentityTests(unittest.TestCase):
                 self.result(None)
             self.assertEqual(read.call_count, 2)
         self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+
+    def verify_partial_ex_result(self, first, second, *, api_on=True, spout=False, duplicate=True):
+        self.start(api_on=api_on, spout=spout)
+        stamp = 1700000000
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(stamp, tz)
+
+        with patch.dict(self.globals, datetime=NS(datetime=Clock)):
+            generation = 1
+
+            def read(exscore):
+                if spout:
+                    self.publish_spout(generation)
+                self.result("Chart A", exscore=exscore)
+
+            if spout:
+                self.publish_spout(generation)
+            self.tick(Mode.play)
+            read(first)
+            read(first)
+            image_id = self.app._session_result_image_id
+            stamp += 3
+            if spout:
+                generation += 1
+            else:
+                self.change(capture_method="obs_websocket")
+            read(second)
+            self.assertEqual(len(self.rows()), 1)
+            read(second)
+
+            expected = [first] if duplicate else [first, second]
+            ex_rows = self.db.db.execute(
+                "SELECT exscore FROM personal_results ORDER BY id"
+            ).fetchall()
+            self.assertEqual([r[0] for r in ex_rows], expected)
+            self.assertEqual(self.db.results[0].session_image_id, image_id)
+            self.assertEqual(len(self.db._session_images), len(expected))
+            self.assertEqual(self.app.play_count, len(expected))
+            self.assertEqual(self.app._send_discord_result.call_count, len(expected))
+            confirmations = [e["data"]["ex_score"] for e in self.sink.confirmed()]
+            self.assertEqual(confirmations, expected if api_on else [])
+
+    def test_ex_becomes_unreadable_after_switch_without_duplicate(self):
+        self.verify_partial_ex_result(2345, None)
+
+    def test_ex_becomes_unreadable_without_api(self):
+        self.verify_partial_ex_result(2345, None, api_on=False)
+
+    def test_ex_becomes_readable_after_switch_without_duplicate(self):
+        self.verify_partial_ex_result(None, 2345)
+
+    def test_zero_ex_becomes_unreadable_without_duplicate(self):
+        self.verify_partial_ex_result(0, None)
+
+    def test_ex_becomes_unreadable_after_spout_reconnect(self):
+        self.verify_partial_ex_result(2345, None, spout=True)
+
+    def test_different_known_ex_values_do_not_match(self):
+        self.verify_partial_ex_result(0, 2345, duplicate=False)
+
+    def test_ex_variation_does_not_count_as_stable_on_new_source(self):
+        self.start()
+        self.tick(Mode.play)
+        self.result("Chart A")
+        self.result("Chart A")
+        self.change(capture_method="obs_websocket")
+        self.result("Chart A", exscore=None)
+        self.result("Chart A", exscore=2345)
+        self.assertFalse(self.app._result_registered)
+        self.result("Chart A", exscore=2345)
+        self.assertTrue(self.app._result_registered)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(len(self.db._session_images), 1)
 
     def test_spout_reconnect_while_same_result_visible_does_not_duplicate(self):
         self.start(spout=True)

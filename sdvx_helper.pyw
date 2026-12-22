@@ -1217,9 +1217,16 @@ class MainWindow(MainWindowUI):
         # candidate, timestamp or image links. After an input change the new
         # input must independently recognize the same chart on two frames.
         handled_key = self.__dict__.get('_last_handled_result_key')
-        if stable and handled_key == observed_key[:5]:
-            self._result_registered = True
-            return
+        if stable and handled_key is not None:
+            title, diff, score, exscore, lamp, _ = observed_key
+            old_title, old_diff, old_score, old_exscore, old_lamp = handled_key
+            # Compare the settled result separately from the strict two-frame
+            # check above. Missing EX on either input doesn't identify a new
+            # result; two distinct known EX values (including zero) can.
+            if ((title, diff, score, lamp) == (old_title, old_diff, old_score, old_lamp)
+                    and (exscore == old_exscore or exscore is None or old_exscore is None)):
+                self._result_registered = True
+                return
 
         # Do not create another image before deciding if the changed source
         # is only looking at the already handled result.
