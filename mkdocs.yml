@@ -47,6 +47,7 @@ plugins:
             スマホからのスコア閲覧: Mobile score viewer
             スコアビューワ・CSV・ライバル: Score Viewer, CSV imports and rivals
             開発者向けローカルAPI: Local Developer API
+            ビルドと認証情報: Build and credentials
             更新情報: Updates
 
 markdown_extensions:
@@ -75,4 +76,5 @@ nav:
       - スマホからのスコア閲覧: mobile.md
       - スコアビューワ・CSV・ライバル: scores.md
   - 開発者向けローカルAPI: developer-api.md
+  - ビルドと認証情報: package-credentials.md
   - 更新情報: releases.md
