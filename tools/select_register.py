@@ -67,6 +67,58 @@ def write(path, data, check=None):
         temp.unlink(missing_ok=True)
 
 
+def fingerprint(path):
+    return sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def recover_update(output, ledger):
+    """An atomic rename consumes the staged file, even for byte-identical output."""
+    journal = output.with_suffix(".transaction")
+    staged = output.with_suffix(".next")
+    if not journal.exists():
+        return
+    update = read(journal)
+    pending = staged.exists()
+    expected = update["before"] if pending else update["after"]
+    require(fingerprint(output) == expected, "復旧中に addon.json の変更を検出しました")
+    if pending:
+        previous = update["ledger"]
+        if previous is None:
+            ledger.unlink(missing_ok=True)
+        elif fingerprint(ledger) != sha256(bytes.fromhex(previous)).hexdigest():
+            with NamedTemporaryFile(dir=ledger.parent, delete=False) as file:
+                backup = Path(file.name)
+            try:
+                backup.write_bytes(bytes.fromhex(previous))
+                os.replace(backup, ledger)
+            finally:
+                backup.unlink(missing_ok=True)
+    journal.unlink()
+    staged.unlink(missing_ok=True)
+
+
+def publish(output, data, ledger, history, header, charts):
+    staged = output.with_suffix(".next")
+    journal = output.with_suffix(".transaction")
+    write(staged, data, lambda obj: validate(obj, header, charts))
+    write(
+        journal,
+        {
+            "before": fingerprint(output),
+            "after": fingerprint(staged),
+            "ledger": ledger.read_bytes().hex() if ledger.exists() else None,
+        },
+    )
+    try:
+        if history is not None:
+            write(ledger, history)
+        os.replace(staged, output)
+    except OSError:
+        recover_update(output, ledger)
+        raise
+    journal.unlink()
+
+
 def scan(root, work):
     rows = []
     for folder in sorted(root.rglob("chart_*")):
@@ -233,23 +285,34 @@ def different_fields(left, right):
     return fields
 
 
-def check_history(history, rows, decisions):
+def check_history(history, rows, decisions, previous):
     """Only explicit decisions change a source. Missing rows never retract approvals."""
     errors = []
     for row in rows:
         source = row["source"]
         digest = row["digest"]
-        old = history.get(source, {}).get(digest)
-        explicit = source in decisions or row.get("exceptions")
-        if old and explicit and (row["status"] != "approved" or row.get("key") != old):
+        prior = history.get(source, {})
+        # A title reshoot changes the review digest, not the approved chart.
+        old_keys = set(prior.values())
+        if source not in decisions:
+            # Another collection can reuse a relative name for a different jacket.
+            old_keys = (
+                {k for k in old_keys if previous.get(k) == row.get("hash")}
+                if row.get("exceptions")
+                else set()
+            )
+        if row["status"] == "approved":
+            old_keys.discard(row["key"])
+        if old_keys:
             reason = (
-                f"{source}: 承認済み {old} の変更。旧作業先を保存し、"
+                f"{source}: 承認済み {', '.join(sorted(old_keys))} → "
+                f"{row['status']} {row.get('key', '')}。旧作業先を保存し、"
                 "新規作業先で承認を再確認して外部提出物と再統合してください"
             )
-            row.update(reason=reason, previous_key=old)
+            row.update(reason=reason, previous_keys=sorted(old_keys))
             errors.append(reason)
-        if row["status"] == "approved":
-            history.setdefault(source, {})[digest] = row["key"]
+        elif row["status"] == "approved":
+            history[source] = {digest: row["key"]}
     return errors
 
 
@@ -364,18 +427,22 @@ def run(root, work, inputs=(), assign=None):
         "screen": "select",
     }
     output = work / "addon.json"
+    ledger = work / "local_approvals.json"
+    recover_update(output, ledger)
     rows = scan(root, work)
     decision_file = work / "decisions.json"
     decisions = read(decision_file) if decision_file.exists() else {}
     values = list(approved(rows, decisions, charts))
-    ledger = work / "local_approvals.json"
     history = read(ledger) if ledger.exists() else {}
-    if output.exists() and not ledger.exists() and read(output)["normal"]:
-        history = None
+    previous = {}
     groups = {}
     for path in ([output] if output.exists() else []) + list(inputs):
         data = read(path)
         validate(data, header, charts)
+        if path == output:
+            previous = data["normal"]
+            if previous and not ledger.exists():
+                history = None
         values.extend(data["normal"].items())
         for name, group in data["exceptions"].items():
             add_group(groups, name, group)
@@ -411,15 +478,15 @@ def run(root, work, inputs=(), assign=None):
         if reasons:
             row["reason"] = " / ".join(dict.fromkeys(reasons))
     if history is not None:
-        errors.extend(check_history(history, rows, decisions))
+        errors.extend(check_history(history, rows, decisions, previous))
     elif decisions or local.exists():
         errors.append(
             "以前の承認元が不明です。旧作業先を保存し、新規作業先で再構築してください"
         )
     candidates, conflicts, near = merge(values, groups, charts)
     for row in rows:
-        if "previous_key" in row:
-            conflicts.add(row["previous_key"])
+        if "previous_keys" in row:
+            conflicts.update(row["previous_keys"])
             if row.get("key") in candidates:
                 conflicts.add(row["key"])
     if conflicts:
@@ -430,13 +497,7 @@ def run(root, work, inputs=(), assign=None):
     require(not errors, " / ".join(errors))
     data = dict(header, normal=dict(values), exceptions=groups)
 
-    def verify_before_replace(staged):
-        validate(staged, header, charts)
-        # Fail closed if local provenance cannot be persisted.
-        if history is not None:
-            write(ledger, history)
-
-    write(output, data, verify_before_replace)
+    publish(output, data, ledger, history, header, charts)
 
 
 if __name__ == "__main__":
