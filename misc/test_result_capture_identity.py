@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
+from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
@@ -43,8 +44,9 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "sdvx_helper.pyw"
         cls.window = runpy.run_path(str(source), run_name="test_result_capture_identity")["MainWindow"]
 
-    def start(self, *, obs=False, api_on=True):
-        self.cfg = cfg = NS(capture_method="obs_websocket" if obs else "direct_window",
+    def start(self, *, obs=False, api_on=True, spout=False):
+        capture_method = "spout" if spout else "obs_websocket" if obs else "direct_window"
+        self.cfg = cfg = NS(capture_method=capture_method,
                             direct_capture_title="Game A", monitor_source_name="View A",
                             developer_api_enabled=api_on, developer_api_port=8770,
                             screen_orientation_override=None, game_overlay_enabled=False,
@@ -76,6 +78,7 @@ class ResultCaptureIdentityTests(unittest.TestCase):
                               _text_summary_results=[], score_viewer=None)
         methods = (
             "_apply_config_changes", "_sync_result_capture_input", "_reset_capture_reader",
+            "_sync_result_spout_sample", "_reset_capture_input_state",
             "_sync_developer_api", "open_obs_dialog", "main_loop", "_on_mode_changed",
             "_reset_result_capture", "_process_detect", "_process_result", "_result_rival_rows",
             "_should_include_summary_result",
@@ -92,8 +95,27 @@ class ResultCaptureIdentityTests(unittest.TestCase):
             app.obs_manager.screen = self.reader.current_image
 
         app.obs_manager.screenshot.side_effect = screenshot
+        if spout:
+            from src.obs_websocket_manager import OBSWebSocketManager
+            from src.spout_capture import SpoutCapture
+
+            self.spout_capture = SpoutCapture()
+            app.obs_manager.spout_capture = self.spout_capture
+            app.obs_manager.is_spout_capture.return_value = True
+            app.obs_manager.screenshot.side_effect = partial(OBSWebSocketManager.screenshot, app.obs_manager)
+            self.reader.update_screen.side_effect = lambda image: setattr(self.reader, "current_image", image)
+            self.publish_spout(generation=1)
         self.decide("Chart A")
         self.tick(Mode.init)
+
+    def publish_spout(self, generation, *, missing=False):
+        import numpy as np
+        capture = self.spout_capture
+        with capture._lock:
+            capture._generation = generation
+            capture._sequence += 1
+            capture._latest_frame = None if missing else np.full((32, 64, 3), generation * 60, dtype=np.uint8)
+            capture._sample_at = monotonic()
 
     def tick(self, mode):
         self.reader.detect_screen.return_value = mode
@@ -323,3 +345,92 @@ class ResultCaptureIdentityTests(unittest.TestCase):
                                        ("Chart B", difficulty.exhaust.value, 9123456)])
         self.assertEqual([e["data"]["music"]["title"] for e in self.sink.confirmed()],
                          ["Chart A", "Chart B"])
+
+    def assert_spout_reconnect(self, *, api_on, title):
+        self.start(api_on=api_on, spout=True)
+        self.publish_spout(1)
+        self.tick(Mode.play)
+        old_play = self.sink.last_play() if api_on else None
+        self.assertEqual(self.app.current_title, "Chart A")
+        self.result(None)
+        old_image_id = self.app._session_result_image_id
+        old_image = self.db.get_mobile_result_image_path(old_image_id)
+        old_image_content = old_image.read_bytes()
+        self.assertEqual(self.rows(), [])
+
+        self.publish_spout(1, missing=True)
+        self.tick(Mode.result)
+        self.publish_spout(2)
+        self.tick(Mode.play)
+        self.assertIsNone(self.app.current_title)
+        self.assertIsNone(self.app.current_diff)
+        self.assertFalse(self.app.detect_read_done)
+        if old_play:
+            new_play = self.sink.last_play()
+            self.assertNotEqual(old_play["play_id"], new_play["play_id"])
+            self.assertIsNone(new_play["data"]["music"])
+        for _ in range(3):
+            self.publish_spout(2)
+            self.result(title)
+        rows = [("Chart B", difficulty.maximum.value, 9123456)] if title else []
+        self.assertEqual(self.rows(), rows)
+        self.assertEqual(len(self.sink.confirmed()), int(bool(title) and api_on))
+        self.assertFalse(self.db._jacket_file_exists(calc_chart_id("Chart A", difficulty.maximum)))
+        self.assertNotEqual(self.app._session_result_image_id, old_image_id)
+        self.assertEqual(old_image.read_bytes(), old_image_content)
+        if title:
+            self.assertTrue(self.db._jacket_file_exists(calc_chart_id(title, difficulty.maximum)))
+            self.assertEqual(self.db.results[0].session_image_id, self.app._session_result_image_id)
+
+    def test_same_spout_sender_reconnect_does_not_use_old_title_api_on(self):
+        self.assert_spout_reconnect(api_on=True, title=None)
+
+    def test_same_spout_sender_reconnect_does_not_use_old_title_api_off(self):
+        self.assert_spout_reconnect(api_on=False, title=None)
+
+    def test_same_spout_sender_reconnect_saves_new_recognized_title(self):
+        self.assert_spout_reconnect(api_on=True, title="Chart B")
+
+    def test_same_spout_generation_short_gap_preserves_chart_and_uses_one_sample(self):
+        self.start(spout=True, api_on=False)
+        self.publish_spout(1)
+        self.tick(Mode.play)
+        self.publish_spout(1, missing=True)
+        self.tick(Mode.play)
+        self.assertEqual(self.app.current_title, "Chart A")
+        with patch.object(self.spout_capture, "latest_sample", wraps=self.spout_capture.latest_sample) as read:
+            for _ in range(2):
+                self.publish_spout(1)
+                self.result(None)
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+
+    def test_spout_reconnect_while_same_result_visible_does_not_duplicate(self):
+        self.start(spout=True)
+        stamp = 1700000000
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(stamp, tz)
+
+        with patch.dict(self.globals, datetime=NS(datetime=Clock)):
+            self.publish_spout(1)
+            self.tick(Mode.play)
+            for _ in range(2):
+                self.publish_spout(1)
+                self.result("Chart A")
+            first_id = self.app._session_result_image_id
+
+            stamp += 3
+            self.publish_spout(1, missing=True)
+            self.tick(Mode.result)
+            for _ in range(2):
+                self.publish_spout(2)
+                self.result("Chart A")
+
+            self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+            self.assertEqual(list(self.db._session_images), [first_id])
+            self.assertEqual(len(self.sink.confirmed()), 1)
+            self.assertEqual(self.app.play_count, 1)
+            self.app._send_discord_result.assert_called_once()

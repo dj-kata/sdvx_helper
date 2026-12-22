@@ -168,6 +168,7 @@ class MainWindow(MainWindowUI):
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
         self._result_capture_input_key = capture_input_key(self.config)
         self._last_handled_result_key: tuple | None = None
+        self._result_spout_generation = None
         self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
@@ -813,7 +814,6 @@ class MainWindow(MainWindowUI):
 
     def _sync_result_capture_input(self, previous_config=None):
         """Do not use one capture source's chart or result state for another."""
-        import time
         current = capture_input_key(self.config)
         prior = self.__dict__.get("_result_capture_input_key")
         if prior is None and previous_config is not None:
@@ -822,15 +822,29 @@ class MainWindow(MainWindowUI):
         if prior is None or prior == current:
             return False
 
+        self._result_spout_generation = None
+        self.obs_manager.screen = None
+        self._reset_capture_input_state()
+        return True
+
+    def _sync_result_spout_sample(self, token):
+        # The generation belongs to the very same cached frame as the pixels.
+        # Advancing only the frame sequence is not an input change.
+        generation = token[0]
+        prior = self.__dict__.get("_result_spout_generation")
+        self._result_spout_generation = generation
+        if prior is not None and generation != prior:
+            self._reset_capture_input_state()
+
+    def _reset_capture_input_state(self):
+        import time
         self.current_title = self.current_diff = None
         self.detect_read_done = False
         # The replacement source may already be on the same detect/result mode.
         self.detect_enter_time = time.time() if self.current_mode == detect_mode.detect else 0.0
         self._last_select_cursong_key = None
         self._reset_result_capture()
-        self.obs_manager.screen = None
         self._reset_capture_reader()
-        return True
 
     def _sync_developer_api(self):
         """Only replace a listener when its own settings actually changed."""
@@ -956,20 +970,21 @@ class MainWindow(MainWindowUI):
                     api.frame(False)
                 return
 
-            track_spout = api is not None and self.obs_manager.is_spout_capture()
+            track_spout = self.obs_manager.is_spout_capture()
             capture_started = monotonic() if api is not None and not track_spout else None
+            token = None
             if track_spout:
                 self.obs_manager.screenshot(track_sample=True)
+                token = self.obs_manager.capture_sample
+                self._sync_result_spout_sample(token)
             else:
                 self.obs_manager.screenshot()
             if self.obs_manager.screen is None:
                 if api is not None:
-                    token = self.obs_manager.capture_sample if track_spout else None
                     api.frame(False, token)
                 return
 
             if api is not None:
-                token = self.obs_manager.capture_sample if track_spout else None
                 sampled_at = self.obs_manager.capture_sample_at if track_spout else capture_started
                 fresh = api.frame(True, token, sampled_at=sampled_at)
 
