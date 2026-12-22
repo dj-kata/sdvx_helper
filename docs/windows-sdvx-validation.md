@@ -148,3 +148,27 @@ $Summary = Join-Path $env:TEMP "sdvx-$RunId-summary.json"
 uv run --isolated --locked --python 3.12 python -X utf8 -B -m misc.verify_r12_live --port 8770 --log $Log --summary $Summary
 ```
 簡単にビルド・起動・収録まで行う場合は、上記の `Invoke-SdvxValidation.ps1` を使ってください。
+
+## ピボット縦画面での確認と任意の追加診断
+
+主対象は縦画面です。通常とEXで各1プレー、曲情報、プレーID、確定通知とDBの
+保存内容を照合します。API無効時も同じ内容が一度だけ保存されることを確認します。
+横画面・回転なしの低解像度での追加採取は任意です。
+
+```powershell
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod direct_window -DiagnosticDifficulty EXH
+```
+
+EX表示で1プレーし、結果画面を維持します。未確定時はCtrl+Cで記録を終了します。
+回収先は既定で `%LOCALAPPDATA%\SDVX-Helper-Validation\<実行フォルダ>\capture-diagnostics.zip`。
+個人情報を含むためローカルに保管し、公開しないでください。
+
+- `diagnostics/result-detect/frames.jsonl` の normalization に輝度境界、適用可能な場合の
+  縦横比候補、採用領域、理由を記録します。該当フレームの images.footer は正規化前の
+  下端中央のグレー画像（最大96×48、結果診断は最大24件）です。
+- `diagnostics/live-score.jsonl` の frame で live-hud の画像と対応します。EXでは5桁の
+  範囲だけを保存し、ex_digits は左から0〜4（3が十の位）。明るい数字用の上位2候補と
+  薄いゼロ用の距離は別です。raw、guard_after、snapshot_only を確認し、配信イベントの
+  session_id、play_id、sequence を api-events.jsonl と照合します。対照20、直前16、
+  欠測32、直後16枚が通常とEXを合わせた上限です。同じフレームは重複保存しません。
+  未読値は補完しません。

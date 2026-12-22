@@ -71,3 +71,19 @@ Windows test.
 
 See [Build and credentials](package-credentials.md) for what must not be
 included in the test bundle.
+
+## Portrait checks and optional low-resolution diagnostics
+
+Prioritize portrait displays. Check one normal and one EX play, chart transfer,
+continuous play ID, one confirmation and one matching database row per play.
+Verify persistence with the API off as well. Landscape input without rotation
+is best effort. For an optional single EX play run
+`./misc/Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod direct_window -DiagnosticDifficulty EXH`.
+Keep the result visible. Use Ctrl+C if confirmation never arrives.
+
+Keep the local capture-diagnostics.zip private. Result rows link to an optional
+pre-resize grayscale footer (at most 96×48, 24 result samples) and candidate
+and selected bounds. Join EX digit crops to live-score.jsonl by frame. Index
+3 of 0–4 is tens. Compare raw, guard_after and snapshot_only with received
+events using session_id, play_id and sequence. The limits across both modes
+are 20 controls, 16 before, 32 missing and 16 after. Frames are deduplicated.

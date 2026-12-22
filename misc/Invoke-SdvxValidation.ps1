@@ -181,13 +181,8 @@ try {
                 [void]$Helper.WaitForExit(20000)
             }
             if ($Helper.HasExited) {
-                $Paths = @($DiagnosticDir, $Events, $Summary, (Join-Path $RunDir 'revision.txt')) |
-                    Where-Object { Test-Path -LiteralPath $_ }
                 if (Get-ChildItem -LiteralPath $DiagnosticDir | Select-Object -First 1) {
-                    $BundleName = if ($DiagnoseNormalExh) { 'spout-normal-exh-diagnostics.zip' } else { 'capture-diagnostics.zip' }
-                    $Bundle = Join-Path $RunDir $BundleName
-                    Compress-Archive -LiteralPath $Paths -DestinationPath $Bundle
-                    Write-Host "Private diagnostics (nothing uploaded): $Bundle"
+                    & (Join-Path $PSScriptRoot 'Save-SdvxDiagnostics.ps1') -RunDir $RunDir -NormalExh:$DiagnoseNormalExh
                 } else {
                     Write-Warning "No application diagnostic samples were written. Check the selected capture input. Logs: $RunDir"
                 }
