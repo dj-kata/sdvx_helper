@@ -97,7 +97,6 @@ class DeveloperApiState:
         self._live_values = (None, None)
         self._live_observed = self._live_sample_at = self._live_deadline = None
         self._reset_score_history()
-        self._retry_evidence = self._resume_evidence = None
 
     def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None, live_deadline=None,
               snapshot_only=False):
@@ -149,11 +148,15 @@ class DeveloperApiState:
                           live_generation=self._live_generation if self._live_display is not None else None,
                           live_deadline=self._live_deadline, snapshot_only=snapshot_only)
 
-    def _clear_live(self):
-        self._retry_evidence = self._resume_evidence = None
+    def _clear_live(self, *, preserve_score_streak=False):
+        self._retry_evidence = self._resume_evidence = self._return_observation = None
         self._live_generation = self._live_display = self._live_observed = None
         self._live_sample_at = self._live_deadline = None
         self._live_values = (None, None)
+        if not preserve_score_streak:
+            self._break_score_streaks()
+
+    def _break_score_streaks(self):
         for idx in range(2):
             self._break_score_streak(idx)
 
@@ -167,6 +170,7 @@ class DeveloperApiState:
         self._recovery[idx] = None
 
     def _reset_score_history(self):
+        self._retry_evidence = self._resume_evidence = self._return_observation = None
         self._accepted = [None, None]
         self._score_floor = [None, None]
         self._rejoin_ceiling = [None, None]
@@ -254,15 +258,23 @@ class DeveloperApiState:
         return value
 
     def _resolve_play_return(self, reading, mode, generation, sample, now):
-        """Resolve an ambiguous play-screen return without guessing from time.
+        """Return the already validated scores if this observation resumes play.
 
-        A continuing score must not go backwards. A reset needs a fresh zero
-        followed by two increasing observations below the previous score.
-        Missing/contradictory data does not create a new active play.
+        Keep the R9 streak evidence even when declining a continuation. Only
+        commit accepted values/timestamps/floors when the episode is resolved;
+        the original departure deadline stays untouched in the meantime.
         """
         if mode is None:
-            self._retry_evidence = self._resume_evidence = None
-            return False
+            self._clear_live()
+            return None
+        previous = self._return_observation
+        if previous is not None:
+            if sample <= previous[2]:
+                return None  # a reused observation cannot count as fresh evidence
+            if previous[:2] != (mode, generation) or sample - previous[2] >= FRAME_TIMEOUT:
+                self._clear_live()
+        self._return_observation = (mode, generation, sample)
+
         values = (_number(reading.score), _number(reading.ex_score))
         values = tuple(v if v is not None and v <= limit else None
                        for v, limit in zip(values, (10_000_000, 99_999)))
@@ -272,6 +284,7 @@ class DeveloperApiState:
         idx = next((i for i in (1, 0) if values[i] is not None and prior[i] is not None), None)
         if idx is not None and values[idx] < prior[idx]:
             self._resume_evidence = None
+            self._break_score_streaks()
             value = values[idx]
             old = self._retry_evidence
             if value == 0 and all(v in (None, 0) for v in values):
@@ -284,22 +297,22 @@ class DeveloperApiState:
                 if old[5] == 2:
                     self._start_play(now)
                     self._screen()
-                    return True
+                    return tuple(self._validated_score(i, v, now) for i, v in enumerate(values))
                 self._retry_evidence = (mode, generation, idx, sample, value, old[5] + 1)
             else:
                 self._retry_evidence = None
-            return False
+            return None
         self._retry_evidence = None
         if not any(v is not None for v in values) or any(
                 v is not None and p is not None and v < p for v, p in zip(values, prior)):
-            return False
-        # Equal final HUD values are not proof that gameplay has resumed.
-        # Require actual growth over a prior observation. Without any previous
-        # readable value, require two distinct fresh increasing observations.
-        if not any(v is not None and p is not None and v > p for v, p in zip(values, prior)):
-            if any(p is not None for p in prior):
-                self._resume_evidence = None
-                return False
+            self._resume_evidence = None
+            self._break_score_streaks()
+            return None
+
+        has_prior = any(p is not None for p in prior)
+        if not has_prior:
+            # Without any previous readable value, require two distinct
+            # fresh increasing observations.
             idx = next(i for i in (1, 0) if values[i] is not None)
             value = values[idx]
             previous = self._resume_evidence
@@ -308,29 +321,27 @@ class DeveloperApiState:
                     or not 0 < sample - previous[3] < FRAME_TIMEOUT
                     or not 0 < value - previous[4] <= max(1.0, (sample - previous[3]) * 8.0)
                         * (500_000 if idx == 0 else 1000)):
-                return False
-        # Use the existing live guard to avoid treating rejected scores as
-        # gameplay evidence. Restore guard state until we commit to resuming.
-        from copy import deepcopy
-        history = deepcopy((self._accepted, self._score_floor, self._rejoin_ceiling,
-                            self._suspect, self._recovery))
-        accepted = [self._validated_score(i, v, now) for i, v in enumerate(values)]
-        (self._accepted, self._score_floor, self._rejoin_ceiling,
-         self._suspect, self._recovery) = history
-        if any(p is not None for p in prior):
-            # The *same* channel must have a comparable baseline, actually
-            # increase, and pass the guard. A valid plateau (or a previously
-            # unreadable channel) cannot validate the other channel's jump.
-            if not any(v is not None and p is not None and v > p
-                       for v, p in zip(accepted, prior)):
-                return False
-        elif accepted[idx] is None:
-            # No baseline: the two-sample evidence above must be accepted
-            # in its own channel, rather than by the other score.
-            return False
-        self._start_play(now, resumed=True)
+                return None
+
+        # R9 fixes the allowance at the first held jump. Keep those per-field
+        # suspect/recovery tuples across unsuccessful attempts, but roll back
+        # changes to accepted values and their trusted baseline metadata.
+        # The lists contain only immutable numbers/tuples: shallow copies suffice.
+        history = self._accepted.copy(), self._score_floor.copy(), self._rejoin_ceiling.copy()
+        accepted = tuple(self._validated_score(i, v, now) for i, v in enumerate(values))
+        if has_prior:
+            resume = any(v is not None and p is not None and v > p for v, p in zip(accepted, prior))
+        else:
+            resume = accepted[idx] is not None
+        if not resume:
+            self._accepted, self._score_floor, self._rejoin_ceiling = history
+            return None
+
+        # Do not break the other field's hold or validate this same frame
+        # again in observe_live. Both would corrupt the R9 streak evidence.
+        self._start_play(now, resumed=True, preserve_score_streak=True)
         self._screen()
-        return True
+        return accepted
 
     @_guard
     def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None,
@@ -347,10 +358,12 @@ class DeveloperApiState:
         mode = getattr(reading, "score_display", None)
         if mode not in ("score", "ex_score"):
             mode = None
+        resumed_values = None
         if not self._active:
             if not self._defer_play_return(now):
                 return
-            if not self._resolve_play_return(reading, mode, generation, sample, now):
+            resumed_values = self._resolve_play_return(reading, mode, generation, sample, now)
+            if resumed_values is None:
                 if diagnostic is not None:
                     diagnostic.update(before=(None, (None, None)), after=(None, (None, None)),
                                       event=None, snapshot_only=False, play_id=self._play_id,
@@ -358,11 +371,13 @@ class DeveloperApiState:
                 return
         previous = self._live_display, self._live_values
         new_subscription = generation != self._live_generation
-        if new_subscription or mode != self._live_display:
+        if resumed_values is None and (new_subscription or mode != self._live_display):
             self._clear_live()
         self._live_generation = generation
         self._live_display = mode
-        if mode is not None:
+        if resumed_values is not None:
+            self._live_values = resumed_values
+        elif mode is not None:
             self._live_values = (self._validated_score(0, reading.score, now),
                                  self._validated_score(1, reading.ex_score, now))
         self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
@@ -501,7 +516,7 @@ class DeveloperApiState:
                 and 0 <= now - gap[2] <= RESULT_BRIDGE
                 and (now - gap[2] >= CAPTURE_GAP or any(a is not None for a in self._accepted)))
 
-    def _start_play(self, now, *, resumed=False):
+    def _start_play(self, now, *, resumed=False, preserve_score_streak=False):
         self._play_gap = self._result_gap = None
         self._play_gap_interrupted = False
         if not resumed:
@@ -511,7 +526,7 @@ class DeveloperApiState:
             self._play_music = self._candidate
         self._candidate = self._candidate_until = None
         self._active = True
-        self._clear_live()
+        self._clear_live(preserve_score_streak=preserve_score_streak)
         self._play(now, ordered=True)
 
     def _result_status(self):
@@ -534,7 +549,10 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         if mode != "play":
-            self._retry_evidence = self._resume_evidence = None
+            if self._return_observation is not None:
+                self._clear_live()
+            else:
+                self._retry_evidence = self._resume_evidence = None
         self.mode, self.score_display = mode, display
         self._mode_observed_at = now
         if self._candidate_until is not None and now >= self._candidate_until:
