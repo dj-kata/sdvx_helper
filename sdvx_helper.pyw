@@ -841,6 +841,8 @@ class MainWindow(MainWindowUI):
         import time
         self.current_title = self.current_diff = None
         self.detect_read_done = False
+        self._detect_read_attempts = 0
+        self._detect_previous_token = None
         # The replacement source may already be on the same detect/result mode.
         self.detect_enter_time = time.time() if self.current_mode == detect_mode.detect else 0.0
         self._last_select_cursong_key = None
@@ -970,6 +972,7 @@ class MainWindow(MainWindowUI):
             if self.current_mode == detect_mode.select:
                 self._process_select()
             elif self.current_mode == detect_mode.detect:
+                self._detect_frame_token = token
                 self._process_detect()
             elif self.current_mode.is_result_screen():
                 # A cached Spout frame can outlive a timer tick. It must
@@ -1020,6 +1023,8 @@ class MainWindow(MainWindowUI):
         if new == detect_mode.detect:
             self.detect_enter_time = time.time()
             self.detect_read_done = False
+            self._detect_read_attempts = 0
+            self._detect_previous_token = None
             self.current_title = None
             self.current_diff = None
             logger.info(f"detect切り出し短期待機開始: delay={DETECT_CAPTURE_DELAY:.3f}s")
@@ -1109,13 +1114,22 @@ class MainWindow(MainWindowUI):
         if elapsed < DETECT_CAPTURE_DELAY:
             return
 
-        logger.info(f"detect読み取り開始: elapsed={elapsed:.3f}s, delay={DETECT_CAPTURE_DELAY:.3f}s")
-        image_data = self.screen_reader.read_detect_images()
-        if image_data:
-            logger.info(f"detect切り出し成功: keys={list(image_data.keys())}")
-            self._save_nowplaying_images(image_data)
-        else:
-            logger.warning("detect切り出し失敗: read_detect_images returned None")
+        token = self.__dict__.get("_detect_frame_token")
+        if token is not None and token == self.__dict__.get("_detect_previous_token"):
+            return
+        self._detect_previous_token = token
+        attempt = self.__dict__.get("_detect_read_attempts", 0) + 1
+        self._detect_read_attempts = attempt
+        logger.info(f"detect読み取り開始: attempt={attempt}, elapsed={elapsed:.3f}s, delay={DETECT_CAPTURE_DELAY:.3f}s")
+
+        image_data = None
+        if attempt == 1:
+            image_data = self.screen_reader.read_detect_images()
+            if image_data:
+                logger.info(f"detect切り出し成功: keys={list(image_data.keys())}")
+                self._save_nowplaying_images(image_data)
+            else:
+                logger.warning("detect切り出し失敗: read_detect_images returned None")
 
         api = self.__dict__.get("_developer_api_state")
         diagnostic = self.__dict__.get("_chart_detect_diagnostics")
@@ -1126,8 +1140,10 @@ class MainWindow(MainWindowUI):
         diff = data.get('difficulty') if data else None
         available = bool(title and diff is not None)
         api_supported = available and data.get("difficulty_hash_matched") is not False
-        self.detect_read_done = True
-        if available:
+        # The first frame after the delay can still be dim or animating.
+        # Retry only on this decision screen, without inheriting select data.
+        self.detect_read_done = bool(api_supported or api is None or attempt >= 3)
+        if available and (attempt == 1 or api_supported):
             self.current_title = title
             self.current_diff = diff
         info = self.song_database.get_song_info(title) if available else None
@@ -1158,6 +1174,11 @@ class MainWindow(MainWindowUI):
         logger.info(f"detect認識結果: title={title!r}, difficulty={diff}")
         if not available:
             logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
+            return
+
+        # Keep the existing legacy first-read display. Avoid repeating side
+        # effects for successive misses; a supported retry may correct it.
+        if attempt > 1 and not api_supported:
             return
 
         # OBSテキストに曲情報を書く

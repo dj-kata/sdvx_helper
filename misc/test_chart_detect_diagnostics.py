@@ -71,6 +71,23 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(app.current_title, "Synthetic")
                 self.assertEqual(app.current_diff, difficulty.maximum if mxm else difficulty.exhaust)
 
+    def test_detect_retries_after_unmatched_first_frame_without_guessing(self):
+        app, api, reader = self.fixture()
+        hook = app_detect()
+        app._detect_frame_token = (1, 1)
+        hook(app)
+        api.selection.assert_called_once_with(source="detect")
+        api.selection.reset_mock()
+        # A repeat of the cached Spout frame is not another attempt.
+        hook(app)
+        api.selection.assert_not_called()
+        with Image.open(ROOT / "resources/difficulty_exh.png") as badge:
+            reader._img.paste(badge.resize((73, 12)), RECT_INFO_DIFF[:2])
+        app._detect_frame_token = (1, 2)
+        hook(app)
+        api.selection.assert_called_once_with("Synthetic", difficulty.exhaust, 15, source="detect")
+        self.assertTrue(app.detect_read_done)
+
     def test_matching_badge_still_publishes_recognized_chart(self):
         app, api, _ = self.fixture(matched=True)
         app_detect()(app)
@@ -143,6 +160,7 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
                 diagnostics = ChartDetectDiagnostics.from_environment()
             app, api, reader = self.fixture()
             app._chart_detect_diagnostics = diagnostics
+            app._detect_frame_token = (3, 29)
             reader._img.paste((12, 34, 56), RECT_INFO_LV)
             reader._img.paste((0, 0, 0), RECT_INFO_DIFF)
             hook = app_detect()

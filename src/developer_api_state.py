@@ -88,6 +88,7 @@ class DeveloperApiState:
         self._active = False
         self._last_play_publish = 0.0
         self._play_gap = self._result_gap = None
+        self._play_gap_interrupted = False
         self._result = None
         self._mode_observed_at = None
         self._last_frame_at = self._token = None
@@ -184,6 +185,8 @@ class DeveloperApiState:
         reused = not new_token and last is not None and 0 <= now - last < FRAME_TIMEOUT
         available = bool(ready and within_timeout and (fresh or reused))
         if not available:
+            if self._play_gap is not None:
+                self._play_gap_interrupted = True
             if self._selection is not None:
                 self._set_selection(None)
         if available != self.capture_ready:
@@ -214,7 +217,19 @@ class DeveloperApiState:
         self._candidate_until = None
         self._set_selection(value)
 
+    def _defer_play_return(self, now):
+        # An init -> play classification is not itself proof of a retry.
+        # With uninterrupted capture, leave a longer ambiguous return
+        # unassigned until the original result bridge expires or we see
+        # independent evidence of actual gameplay (S2b). The original
+        # departure timestamp is never renewed by these blank flashes.
+        gap = self._play_gap
+        return (gap is not None and not self._play_gap_interrupted
+                and CAPTURE_GAP <= now - gap[2] <= RESULT_BRIDGE)
+
     def _start_play(self, now, *, resumed=False):
+        self._play_gap = self._result_gap = None
+        self._play_gap_interrupted = False
         if not resumed:
             self._play_number += 1
             self._play_id = f"{self.session_id}-{self._play_number}"
@@ -248,7 +263,8 @@ class DeveloperApiState:
             self._candidate = self._candidate_until = None
         if mode == old:
             if mode == "play" and not self._active:
-                self._start_play(now)
+                if not self._defer_play_return(now):
+                    self._start_play(now)
             elif mode == "result":
                 if self._result is None:
                     self._result = _Result(None, None, handled=handled)
@@ -264,6 +280,7 @@ class DeveloperApiState:
             self._active = False
             self._play(now, ordered=True)
             self._play_gap = (self._play_id, self._play_music, now)
+            self._play_gap_interrupted = False
         if old == "result":
             self._result_gap = (self._result, now) if mode == "init" and self._result is not None else None
             self._result = None
@@ -280,8 +297,8 @@ class DeveloperApiState:
         elif mode == "play":
             gap = self._play_gap
             resumed = gap is not None and old == "init" and now-gap[2] < CAPTURE_GAP
-            self._play_gap = self._result_gap = None
-            self._start_play(now, resumed=resumed)
+            if not (old == "init" and self._defer_play_return(now)):
+                self._start_play(now, resumed=resumed)
         elif mode == "result":
             resume = self._result_gap
             gap = self._play_gap

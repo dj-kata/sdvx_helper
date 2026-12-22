@@ -37,7 +37,7 @@ Each message is one UTF-8 JSON text frame.
 | `version` | Integer `1`. |
 | `type` | `screen`, `select`, `play` or `result`. |
 | `session_id` | Opaque string, changes on startup or API restart. |
-| `play_id` | Identifier within this session. Retrying a chart produces a new ID. `null` if unrelated or unknown. |
+| `play_id` | Identifier within this session. A recognized retry produces a new ID. `null` if unrelated or unknown. |
 | `sequence` | Positive integer increasing per session and topic. |
 | `timestamp_ms` | Publication time in Unix milliseconds. Snapshots preserve the original sequence and timestamp. |
 | `data` | Topic-specific object, described below. |
@@ -69,6 +69,8 @@ Leaving the screen clears the public `select.music`. When capture remains contin
 ~~~
 
 `active` identifies a play in progress. Start, end and state changes generate updates, and active plays produce a heartbeat about every two seconds. `music` is provisional; prefer the confirmed result when it is available.
+
+When capture remains continuous and a play screen returns after at least two seconds of unclassified frames near the end, a new ID is deferred while the return is ambiguous. `screen.mode=play` can coexist with `play.active=false`. A result entered within ten seconds of the original departure retains the original ID. A new selection or decision screen, capture source change or capture loss of at least two seconds still establishes a separate episode. This deferral requires continuous capture. A visually indistinguishable retry may remain unassigned until the original deadline.
 
 
 ### `result`
