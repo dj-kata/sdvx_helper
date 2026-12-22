@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import colorsys
 import traceback
+from hashlib import blake2s
 from typing import Optional
 
 import imagehash
@@ -81,6 +82,8 @@ from src.define import (
     HASH_SELECT_SCORE,
     HASH_SELECT_EXSCORE,
 )
+from src.screen_layout import SELECT
+from src.select_ahash16 import region
 from src.songinfo import SongDatabase
 from src.logger import get_logger
 
@@ -125,6 +128,8 @@ class ScreenReader:
     ):
         self._song_db = song_db
         self._select_margin = 0
+        self.select_held = False
+        self.select_edit_token = None
         self._orientation = orientation  # None = 自動検出
         self._img: Image.Image | None = None  # 回転補正済み画像
         self._fail_count = 0  # 連続認識失敗カウント
@@ -648,13 +653,25 @@ class ScreenReader:
         Returns:
             dict: title, difficulty, lamp, score, exscore
         """
+        # Only the current read may signal a hold, including a late read failure.
+        self.select_held = False
+        self.select_edit_token = None
         if self._img is None:
             return None
         try:
             img = self._img
             diff = self._read_difficulty_from_select(img)
             jacket_img = img.crop(RECT_SELECT_JACKET)
-            title = self._song_db.identify_select(img, jacket_img, diff, self._select_margin)
+            decision = self._song_db.identify_select(img, jacket_img, diff, self._select_margin)
+            self.select_held = decision.held
+            if decision.held:
+                # A change may be scrolling text, not a new song. This in-memory
+                # marker is only for manual confirmation, never for recognition.
+                marker = blake2s()
+                for box in (region(img.size), SELECT.edit_title_left.box, SELECT.edit_title_right.box):
+                    marker.update(img.crop(box).tobytes())
+                self.select_edit_token = marker.digest()
+            title = decision.title
             diff = self._normalize_detected_difficulty(title, diff)
             lamp = self._read_lamp_from_select(img)
             # 選曲画面は large/small ともに同一テンプレートを使用

@@ -50,6 +50,8 @@ class SelectLayout:
     """選曲画面からジャケット、難易度、ランプ、スコア類を読むための領域。"""
 
     jacket: Rect
+    edit_title_left: Rect
+    edit_title_right: Rect
     novice: Rect
     advanced: Rect
     exhaust: Rect
@@ -194,6 +196,8 @@ DETECT = ScreenDetectLayout(
 
 SELECT = SelectLayout(
     jacket=Rect(94, 242, 352, 352),
+    edit_title_left=Rect(148, 912, 384, 68),
+    edit_title_right=Rect(648, 1002, 408, 42),
     novice=Rect(68, 1044, 62, 12),
     advanced=Rect(182, 1044, 62, 12),
     exhaust=Rect(297, 1044, 62, 12),
