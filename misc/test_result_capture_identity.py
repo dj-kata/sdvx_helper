@@ -681,3 +681,12 @@ class ResultCaptureIdentityTests(unittest.TestCase):
 
     def test_footer_spout(self):
         self.check_fading_footer(False, spout=True)
+
+    def test_held_selection_clears_api_candidate(self):
+        self.start()
+        self.reader.select_held = True
+        self.app._process_select.side_effect = lambda: self.app._developer_api_state.selection(
+            "Previous", difficulty.maximum, 18)
+        self.tick(Mode.select)
+        self.tick(Mode.play)
+        self.assertIsNone(self.sink.last_play()["data"]["music"])
