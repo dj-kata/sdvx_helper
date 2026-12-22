@@ -72,6 +72,22 @@ class Episode:
             self.go(return_ms, "play", sample)
             self.go(second_init, "init", fill=sample)
 
+    def retry_and_finish(self):
+        self.go(0,"init")
+        self.go(4620,"play",reading("ex_score",None,0))
+        self.go(8724,"play",reading("ex_score",None,4),fill=reading("ex_score",None,0))
+        self.go(8824,"play",reading("ex_score",None,8))
+        new=self.s._play_id
+        for n in range(1,43):
+            self.go(8824+n*200,"play",reading("ex_score",None,min(4200,8+n*100)))
+        self.go(self.time+100,"play",reading("ex_score",None,4200))
+        first=self.time+600
+        self.go(first,"init")
+        self.go(first+114,"play",reading(None,None,None))
+        self.go(first+4373,"init",fill=reading(None,None,None))
+        self.go(first+11632,"result_exscore")
+        return new,first+12079
+
     def pending(self, ms=11730):
         self.go(ms, self.row.detect_mode.name)
 
@@ -165,24 +181,11 @@ class LateCompletionTests(unittest.TestCase):
     def test_retry_retires_old_id_and_keeps_only_internal_decision_for_validation(self):
         e=Episode(mode="ex_score")
         old=e.pid
-        e.go(0,"init")
-        e.go(4620,"play",reading("ex_score",None,0))
-        e.go(8724,"play",reading("ex_score",None,4),fill=reading("ex_score",None,0))
-        e.go(8824,"play",reading("ex_score",None,8))
-        self.assertNotEqual(e.s._play_id,old)
-        self.assertIsNone(e.sink.last("play")["data"]["music"])
-        new=e.s._play_id
-        # Simulate later gameplay with accepted final value, not a single
-        # implausible high jump from 8; the guard must accept gradual growth.
-        for n in range(1,43):
-            e.go(8824+n*200,"play",reading("ex_score",None,min(4200,8+n*100)))
-        e.go(e.time+100,"play",reading("ex_score",None,4200))
-        first=e.time+600
-        e.go(first,"init")
-        e.go(first+114,"play",reading(None,None,None))
-        e.go(first+4373,"init",fill=reading(None,None,None))
-        e.go(first+11632,"result_exscore")
-        e.save(first+12079)
+        new,done=e.retry_and_finish()
+        self.assertNotEqual(new,old)
+        self.assertTrue(all(m["data"]["music"] is None for m in e.sink.messages
+                            if m["type"]=="play" and m["play_id"]==new))
+        e.save(done)
         self.assertEqual([m["play_id"] for m in e.confirmed()],[new])
 
     def test_failed_save_never_confirms(self):
@@ -190,6 +193,12 @@ class LateCompletionTests(unittest.TestCase):
         self.assertEqual(e.confirmed(), [])
         self.assertEqual(e.sink.last("result")["data"]["status"],"unavailable")
 
+
+    def test_result_fingerprint_mismatch_at_settlement_remains_unlinked(self):
+        e=Episode(); e.depart(); e.pending()
+        e.s.observe_result_identity("Other",e.row.difficulty,e.row.score,e.row.lamp)
+        e.save()
+        self.assertIsNone(e.confirmed()[0]["play_id"])
 
     def test_result_flicker_or_generation_change_after_pending_retires_candidate(self):
         for change in ("flicker", "subscription", "source", "gap"):
@@ -239,10 +248,14 @@ def save_via_app(e, *, enabled):
         def now(cls, tz=None):
             return cls.fromtimestamp(1797800123,tz)
 
+    # Preload the real summary constants while the committed resources are
+    # available; point the catalog read at those resources in the temp cwd.
+    import src.summary_generator
     row=e.row
     mode=row.detect_mode
     with (TemporaryDirectory() as tmp, chdir(tmp),
-          patch("src.result_database.datetime",NS(datetime=FixedDatetime))):
+          patch("src.result_database.datetime",NS(datetime=FixedDatetime)),
+          patch("src.songinfo._MUSICLIST_V2_PATH",ROOT/"resources/musiclistv2.sdvxh")):
         db=ResultDatabase()
         try:
             db.ws_server=Mock()
@@ -272,6 +285,54 @@ def save_via_app(e, *, enabled):
 
 
 class LateCompletionWireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_then_delayed_result_with_real_websocket_and_database(self):
+        server=DeveloperApiServer(0)
+        state=DeveloperApiState(server)
+        server.start(state.initial())
+        try:
+            async with asyncio.timeout(8):
+                while not server.bound_port:
+                    await asyncio.sleep(.01)
+                url=f"ws://127.0.0.1:{server.bound_port}/api/v1?topics=play,result"
+                async with connect(url,proxy=None) as peer:
+                    for _ in range(2):
+                        await peer.recv()
+                    e=Episode(server,state=state,mode="ex_score")
+                    first=e.pid
+                    new,done=e.retry_and_finish()
+                    self.assertNotEqual(first,new)
+                    observed=[]
+                    while True:
+                        obj=json.loads(await peer.recv())
+                        observed.append(obj)
+                        if obj["type"]=="result" and obj["data"]["status"]=="pending":
+                            break
+                    self.assertIsNone(observed[-1]["play_id"])
+                    self.assertFalse(any(o["type"]=="result" and o["data"]["status"]=="confirmed"
+                                         for o in observed))
+                    # No active old-play value after its invalidation; revised
+                    # score guard semantics remain covered by the R31 suite.
+                    retired=False
+                    for o in observed:
+                        if o["type"]=="play" and o["play_id"]==first:
+                            if not o["data"]["active"]:
+                                retired=True
+                            elif retired:
+                                self.fail("aborted episode was revived")
+                    e.go(done,e.row.detect_mode.name)
+                    off=save_via_app(e,enabled=False)
+                    on=save_via_app(e,enabled=True)
+                    self.assertEqual(off,on)
+                    self.assertEqual(len(on[0]),1)
+                    while True:
+                        final=json.loads(await peer.recv())
+                        if final["type"]=="result" and final["data"]["status"]=="confirmed":
+                            break
+                    self.assertEqual(final["play_id"],new)
+                    self.assertNotEqual(final["play_id"],first)
+        finally:
+            self.assertTrue(await asyncio.to_thread(server.stop,3))
+
     async def test_sqlite_api_on_off_and_real_websocket_confirmed_only(self):
         for mode,ret,second,pending,done in (("score",319,4457,11730,12230),
                                              ("ex_score",114,4373,11632,12079)):
