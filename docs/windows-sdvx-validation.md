@@ -50,6 +50,31 @@ Windows 版 uv が必要です。PATHにない場合は `-Uv C:\...\uv.exe` を�
 再購読後の表示は併せて確認してください。対象は検証用exeで、正式配布や自動更新の
 対象にはしません。
 
+## Spout 通常表示の診断（R26・R27）
+
+検証用ワークツリーを更新し、普段のHelperを閉じて次を実行します。
+Spout名が既定と違う場合は、同じコマンドに `-SpoutSender '実際の名前'` を追加します。
+
+```powershell
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseNormalExh
+```
+
+`Connected` が出たら、**通常スコア表示で EXH を1曲**プレーし、確定まで
+リザルトを表示したままにします。確定後、検証用Helperだけを閉じて診断ZIPを
+まとめます。確定が来ない場合も、受信側で Ctrl+C を押すとそこまでの記録を残します。
+
+- `live-score.jsonl` と `live-hud/`: 処理したフレームの識別子、校正ハッシュ、
+  生OCR、時系列判定、配信直前の連番と、件数制限付き・可逆な補正済みHUD。
+- `chart-detect/`: 曲決定時に認識した難易度の候補と、難易度・レベルの切り抜き。
+- `api-events.jsonl` と `r12-summary.json`: 実際の受信イベントと判定。
+  配信と受信は `session_id`・`type`・`sequence` で照合できます。
+  スナップショット専用の更新は、その連番が受信ログになくても異常ではありません。
+  detect→play の転送判定と、EXH・確定譜面との照合は別々です。
+
+PowerShellに表示される `spout-normal-exh-diagnostics.zip` はローカル保存のみです。
+曲名・スコア・時刻が含まれるため、共有する場合は中身を確認し、非公開で渡してください。
+通常の設定・DB・全画面画像はこのZIPに含めません。
+
 ## 開発フロー
 
 S1の既存Draftを維持し、認証情報をビルドから分離する前提PRをその上に置きます。

@@ -103,6 +103,43 @@ class HandoffCheckTests(unittest.TestCase):
         t.at(50, "select", music=MUSIC, snapshot=True)
         self.assertEqual(t.play()["verdict"], "inconclusive")
 
+    def test_short_unavailable_result_during_load_does_not_renew_candidate(self):
+        for play_at, verdict in ((5614, "pass"), (8100, "inconclusive")):
+            with self.subTest(play_at=play_at):
+                t = Timeline()
+                t.detect()
+                t.loading()
+                t.at(1957, "result", status="unavailable")
+                t.at(1957, "screen", mode="result", capture_ready=True)
+                t.at(2064, "screen", mode="init", capture_ready=True)
+                self.assertEqual(t.play(at=play_at)["verdict"], verdict)
+
+    def test_actual_result_settlement_retires_load_candidate(self):
+        t = Timeline()
+        t.detect()
+        t.loading()
+        t.at(1957, "screen", mode="result", capture_ready=True)
+        t.at(1980, "result", status="confirmed", confirmation_sequence=1)
+        t.at(2064, "screen", mode="init", capture_ready=True)
+        self.assertEqual(t.play()["verdict"], "inconclusive")
+
+    def test_handoff_pass_can_be_wrong_and_unlinked_result_does_not_prove_handoff(self):
+        t = Timeline()
+        t.detect()
+        t.loading()
+        self.assertEqual(t.play()["verdict"], "pass")
+        correct = dict(MUSIC, difficulty="EXH", level=15, source="result")
+        t.at(8000, "result", play_id="one", status="confirmed", confirmation_sequence=1,
+             music=correct, chart_changed=True)
+        t.at(8100, "result", status="confirmed", confirmation_sequence=2, music=correct)
+        t.at(8200, "result", status="confirmed", confirmation_sequence=2, music=correct)
+        linked, unlinked = t.check.chart_report("EXH")
+        self.assertEqual(linked["detect_vs_confirmed"], "mismatch")
+        self.assertEqual(linked["play_vs_expected_difficulty"], "mismatch")
+        self.assertEqual(linked["result_vs_expected_difficulty"], "match")
+        self.assertEqual(unlinked["play_vs_confirmed"], "unknown")
+        self.assertFalse(unlinked["link_observed"])
+
     def test_logs_raw_event_and_outcome_separately(self):
         out = io.StringIO()
         event = dict(version=1, type="play", timestamp_ms=100, session_id="ID",

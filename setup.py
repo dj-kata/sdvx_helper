@@ -121,6 +121,7 @@ build_exe_options = {
     ],
     "includes": [
         "src.capture_identity",
+        "src.chart_detect_diagnostics",
         "src.classes",
         "src.config",
         "src.config_dialog",
@@ -135,6 +136,7 @@ build_exe_options = {
         "src.html_catalog",
         "src.official_csv_import",
         "src.logger",
+        "src.live_score_diagnostics",
         "src.main_window",
         "stream_helper_core.network_info",
         "src.mobile_http_server",

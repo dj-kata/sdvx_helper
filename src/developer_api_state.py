@@ -66,6 +66,9 @@ class _Result:
     provisional: dict | None
     confirmed: dict | None = None
     handled: bool = False
+    bridge_until: float | None = None
+    needs_title_check: bool = False
+    recognized_key: tuple | None = None
 
 
 class DeveloperApiState:
@@ -86,6 +89,7 @@ class DeveloperApiState:
         self._last_play_publish = 0.0
         self._play_gap = self._result_gap = None
         self._result = None
+        self._mode_observed_at = None
         self._last_frame_at = self._token = None
         self._capture_input_key = None
         self._live_generation = self._live_display = None
@@ -111,6 +115,7 @@ class DeveloperApiState:
             else:
                 self.transport.submit(topic, envelope, ordered=ordered, live_generation=live_generation,
                                       live_deadline=live_deadline)
+        return envelope
 
     def initial(self):
         messages = self._initial = []
@@ -138,9 +143,9 @@ class DeveloperApiState:
                        score=score, ex_score=ex_score, score_valid=score is not None,
                        ex_score_valid=ex_score is not None, valid=score is not None and ex_score is not None,
                        observed_at_ms=self._live_observed)
-        self._emit("play", payload, self._play_id, ordered=ordered,
-                   live_generation=self._live_generation if self._live_display is not None else None,
-                   live_deadline=self._live_deadline, snapshot_only=snapshot_only)
+        return self._emit("play", payload, self._play_id, ordered=ordered,
+                          live_generation=self._live_generation if self._live_display is not None else None,
+                          live_deadline=self._live_deadline, snapshot_only=snapshot_only)
 
     def _clear_live(self):
         self._live_generation = self._live_display = self._live_observed = None
@@ -246,7 +251,8 @@ class DeveloperApiState:
         return value
 
     @_guard
-    def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None):
+    def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None,
+                     diagnostic=None):
         if not self._active or self.mode != "play" or not self.capture_ready:
             return
         if generation is None or generation != self.transport.play_generation():
@@ -274,13 +280,20 @@ class DeveloperApiState:
         # drives this state with simulated times. Only OCR renews this deadline.
         self._live_deadline = (wall_now + (sample + FRAME_TIMEOUT - now)
                                if self._live_sample_at is not None else None)
+        event = None
+        snapshot_only = False
         if previous != (mode, self._live_values) or new_subscription and mode is not None:
-            self._play(now, ordered=previous[0] != mode or tuple(v is None for v in previous[1])
-                       != tuple(v is None for v in self._live_values))
+            event = self._play(now, ordered=previous[0] != mode or tuple(v is None for v in previous[1])
+                               != tuple(v is None for v in self._live_values))
         elif self._live_sample_at is not None:
             # A new observation of the same values refreshes snapshot state,
             # but not the broadcast cadence or any already-issued envelope.
-            self._play(now, snapshot_only=True)
+            event = self._play(now, snapshot_only=True)
+            snapshot_only = True
+        if diagnostic is not None:
+            diagnostic.update(before=previous, after=(mode, self._live_values),
+                              event=event, snapshot_only=snapshot_only,
+                              play_id=self._play_id, session_id=self.session_id)
 
     def _clear_identity(self, now):
         self._reset_score_history()
@@ -401,7 +414,8 @@ class DeveloperApiState:
         elif result.handled:
             self._emit("result", _outcome("unavailable"), ordered=True)
         else:
-            self._emit("result", _outcome("pending"), result.play_id, ordered=True)
+            self._emit("result", _outcome("pending"),
+                       None if result.needs_title_check else result.play_id, ordered=True)
 
     @_guard
     def transition(self, raw_mode, *, handled=False, now=None):
@@ -413,6 +427,7 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         self.mode, self.score_display = mode, display
+        self._mode_observed_at = now
         if self._candidate_until is not None and now >= self._candidate_until:
             self._candidate = self._candidate_until = None
         if mode == old:
@@ -440,7 +455,7 @@ class DeveloperApiState:
             self._emit("result", _outcome("inactive"), ordered=True)
         if old in ("select", "detect"):
             self._set_selection(None)
-            if mode == "init" and self._candidate is not None:
+            if mode in ("init", "result") and self._candidate is not None:
                 # Only the decided chart may survive a full load. A plain
                 # select candidate retains its existing short bridge.
                 self._candidate_until = now + (DETECT_HANDOFF if old == "detect" else CAPTURE_GAP)
@@ -455,15 +470,42 @@ class DeveloperApiState:
         elif mode == "result":
             resume = self._result_gap
             gap = self._play_gap
-            self._play_gap = self._result_gap = self._candidate = self._candidate_until = None
-            if resume and now-resume[1] <= RESULT_RESUME:
-                self._result = resume[0]
+            self._play_gap = self._result_gap = None
+            previous = resume[0] if resume else None
+            # A decided chart in an unplayed load can survive a false result
+            # classification, but never renew its original deadline.
+            if (gap or (previous and previous.play_id) or old not in ("detect", "init")
+                    or self._candidate and self._candidate["source"] != "detect"):
+                self._candidate = self._candidate_until = None
+            within_bridge = bool(previous and previous.bridge_until is not None
+                                 and now <= previous.bridge_until)
+            short_resume = bool(resume and now - resume[1] <= RESULT_RESUME
+                                and (previous.handled or previous.bridge_until is None or within_bridge))
+            delayed_pending = bool(resume and not handled and not previous.handled
+                                   and previous.provisional and within_bridge
+                                   and RESULT_RESUME < now - resume[1] < CAPTURE_GAP)
+            if short_resume or delayed_pending:
+                self._result = previous
                 self._result.handled |= handled
+                self._result.needs_title_check |= delayed_pending
             else:
-                play_id, provisional = gap[:2] if gap and now-gap[2] <= RESULT_BRIDGE else (None, None)
-                self._result = _Result(play_id, provisional, handled=handled)
+                deadline = gap[2] + RESULT_BRIDGE if gap else None
+                linked = deadline is not None and now <= deadline
+                play_id, provisional = gap[:2] if linked else (None, None)
+                self._result = _Result(play_id, provisional, handled=handled,
+                                       bridge_until=deadline if linked else None)
             self._result_status()
         self._screen()
+
+    @_guard
+    def observe_result_identity(self, title, difficulty, score, lamp):
+        # An independently recognized result before a flicker supplies a
+        # stronger constraint than the provisional chart (which can misread).
+        context = self._result
+        if (self.mode == "result" and self.capture_ready and context is not None and not context.handled
+                and not context.needs_title_check and title and difficulty is not None
+                and score is not None and lamp is not None):
+            context.recognized_key = (title, difficulty, score, lamp)
 
     @_guard
     def settled_result(self, row, *, added, score_display, full_recognition, previous, updated):
@@ -471,13 +513,24 @@ class DeveloperApiState:
         # Synchronous callback from ResultDatabase.add on this same result.
         # Frame freshness controls recognition, not the SQLite outcome. Capture
         # source changes and long outages already retire the result context.
-        if self.mode != "result" or context is None or context.handled:
+        if self.mode != "result" or context is None:
+            return
+        # The actual DB settlement, unlike the registered flag (which can
+        # describe a previous result), retires an unplayed load candidate.
+        self._candidate = self._candidate_until = None
+        if context.handled:
             return
         if not added or getattr(getattr(row, "detect_mode", None), "name", "") not in RESULT_DISPLAYS:
             context.handled = True
             self._result_status()
             return
         music = _music(row.title, row.difficulty, row.level, "result" if full_recognition else "fallback")
+        if context.needs_title_check and (
+                not full_recognition or music is None or music["title"] != context.provisional["title"]
+                or self._mode_observed_at > context.bridge_until
+                or context.recognized_key is not None and context.recognized_key != (
+                    row.title, row.difficulty, row.score, row.lamp)):
+            context.play_id = context.provisional = None
         before = _identity(context.provisional)
         after = _identity(music)
         if not full_recognition and before and before == after:

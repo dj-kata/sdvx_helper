@@ -22,6 +22,9 @@ class HandoffCheck:
     def __init__(self):
         self.results = []
         self.plays = set()
+        self.confirmations = {}
+        self.chart_checks = []
+        self._seen_confirmed = set()
         self.new_connection()
 
     def new_connection(self):
@@ -53,16 +56,35 @@ class HandoffCheck:
                 self.candidate = self.exit_at = None
             else:
                 self.capture_gap = None
-            if mode in ("select", "result") or mode == "detect" and self.mode != mode:
+            if mode == "select" or mode == "detect" and self.mode != mode:
                 self.candidate = self.exit_at = None
                 self.witnessed_detect = mode == "detect" and not snapshot
-            elif self.mode == "detect" and mode == "init" and self.exit_at is None:
+            elif self.mode == "detect" and mode in ("init", "result") and self.exit_at is None:
                 self.exit_at = at
             self.mode = mode
         elif kind == "select" and not snapshot:
             candidate = chart(data.get("music"))
             if candidate and candidate[-1] == "detect" and self.mode == "detect" and self.witnessed_detect and self.capture_gap is None:
                 self.candidate = candidate
+        elif kind == "result" and not snapshot:
+            status = data["status"]
+            if status == "confirmed" or status == "pending" and event.get("play_id") is not None:
+                self.candidate = self.exit_at = None
+                self.witnessed_detect = False
+            if status == "confirmed" and data.get("confirmation_sequence") is not None:
+                confirmation_key = session, data["confirmation_sequence"]
+                if confirmation_key not in self._seen_confirmed:
+                    self._seen_confirmed.add(confirmation_key)
+                    key = session, event.get("play_id")
+                    result = chart(data.get("music"))
+                    first = self.confirmations.get(key)
+                    # Join only by an explicitly assigned ID, never by time.
+                    self.chart_checks.append(dict(
+                        session_id=session, play_id=key[1], link_observed=first is not None,
+                        detect=first["expected"] if first else None,
+                        play=first["actual"] if first else None, result=result,
+                        chart_changed=data.get("chart_changed"),
+                    ))
         elif kind == "play" and data["active"] and event.get("play_id"):
             key = session, event["play_id"]
             if key in self.plays:
@@ -86,11 +108,34 @@ class HandoffCheck:
             outcome = dict(session_id=session, play_id=key[1], verdict=verdict, reason=reason,
                            expected=expected, actual=actual, detect_exit_to_play_ms=age)
             self.results.append(outcome)
+            self.confirmations[key] = outcome
             return outcome
         return None
 
     def passed(self, minimum):
         return len(self.results) >= minimum and all(r["verdict"] == "pass" for r in self.results)
+
+
+    def chart_report(self, expected_difficulty=None):
+        checks = []
+        for row in self.chart_checks:
+            result = row["result"]
+            # A fallback chart is not independent evidence of actual chart.
+            independent = result if result and result[-1] == "result" else None
+            row = dict(row)
+            for key in ("detect", "play", "result"):
+                value = row[key]
+                row[key + "_vs_expected_difficulty"] = (
+                    ("match" if value[1] == expected_difficulty else "mismatch")
+                    if expected_difficulty and value else "unknown"
+                )
+                if key != "result":
+                    row[key + "_vs_confirmed"] = (
+                        ("match" if value[:3] == independent[:3] else "mismatch")
+                        if independent and value else "unknown"
+                    )
+            checks.append(row)
+        return checks
 
 
 def write_event(output, kind, **fields):
@@ -121,6 +166,9 @@ async def record(args, output, check):
                     if event.get("version") != 1 or event.get("type") not in TOPICS:
                         raise ValueError("unexpected API event")
                     consume(output, check, event)
+                    if (args.stop_after_confirmed and len(check.results) >= args.expected_plays
+                            and len(check.chart_checks) >= args.expected_plays):
+                        return
         except (OSError, TimeoutError, WebSocketException, ValueError, KeyError) as exc:
             write_event(output, "connection_error", error=type(exc).__name__)
             await asyncio.sleep(1)
@@ -143,6 +191,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--expected-plays", type=int, default=2)
+    parser.add_argument("--expected-difficulty", choices=("NOV", "ADV", "EXH", "MXM"))
+    parser.add_argument("--stop-after-confirmed", action="store_true")
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--summary", type=Path, required=True)
     args = parser.parse_args()
@@ -159,7 +209,8 @@ def main():
             pass
         finally:
             report = dict(passed=check.passed(args.expected_plays), expected_plays=args.expected_plays,
-                          results=check.results)
+                          results=check.results, expected_difficulty=args.expected_difficulty,
+                          chart_checks=check.chart_report(args.expected_difficulty))
             json.dump(report, summary, ensure_ascii=False, indent=2)
             summary.write("\n")
             print(f"R12 {'PASS' if report['passed'] else 'NOT VERIFIED'}: {args.summary}", flush=True)

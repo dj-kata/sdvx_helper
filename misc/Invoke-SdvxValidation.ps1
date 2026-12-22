@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$BuildOnly,
+    [switch]$DiagnoseNormalExh,
     [string]$Uv,
     [string]$OutputRoot = (Join-Path $env:LOCALAPPDATA 'SDVX-Helper-Validation'),
     [ValidateRange(1, 65535)][int]$Port = 18770,
@@ -11,6 +12,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($DiagnoseNormalExh -and ($BuildOnly -or $CaptureMethod -ne 'spout')) {
+    throw '-DiagnoseNormalExh requires an interactive Spout run.'
+}
+if ($DiagnoseNormalExh) { $ExpectedPlays = 1 }
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use Windows PowerShell and Windows uv.' }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Uv) {
@@ -120,19 +125,64 @@ try {
                             ([Text.UTF8Encoding]::new($false)))
 
     $SavedProfile = $env:SDVX_PLAY_SCORE_CALIBRATION
+    $SavedDiagnostics = $env:SDVX_PLAY_SCORE_DIAGNOSTICS
+    $DiagnosticDir = $null
+    if ($DiagnoseNormalExh) {
+        $DiagnosticDir = (New-Item -ItemType Directory -Path (Join-Path $RunDir 'diagnostics')).FullName
+    }
     try {
         $env:SDVX_PLAY_SCORE_CALIBRATION = $AppProfile
-        Start-Process -FilePath $Exe -WorkingDirectory $App
+        $env:SDVX_PLAY_SCORE_DIAGNOSTICS = $DiagnosticDir
+        $Helper = Start-Process -FilePath $Exe -WorkingDirectory $App -PassThru
     }
-    finally { $env:SDVX_PLAY_SCORE_CALIBRATION = $SavedProfile }
+    finally {
+        $env:SDVX_PLAY_SCORE_CALIBRATION = $SavedProfile
+        $env:SDVX_PLAY_SCORE_DIAGNOSTICS = $SavedDiagnostics
+    }
 
     $Events = Join-Path $RunDir 'api-events.jsonl'
     $Summary = Join-Path $RunDir 'r12-summary.json'
     Write-Host "Private log: $Events"
     Write-Host 'Close other Helper instances using this port before testing.'
-    & $Uv run --isolated --locked --no-env-file --python 3.12 python -X utf8 -B -m misc.verify_r12_live `
-        --port $Port --expected-plays $ExpectedPlays --log $Events --summary $Summary
-    Assert-Exit 'R12 validation'
+    $ExtraRecordArgs = @()
+    if ($DiagnoseNormalExh) {
+        $ExtraRecordArgs = @('--expected-difficulty', 'EXH', '--stop-after-confirmed')
+        Write-Host 'After Connected, select one EXH chart in normal score display. Leave the result visible until confirmation.'
+        Write-Host 'If no confirmation arrives, Ctrl+C saves the incomplete diagnostics.'
+    }
+    try {
+        & $Uv run --isolated --locked --no-env-file --python 3.12 python -X utf8 -B -m misc.verify_r12_live `
+            --port $Port --expected-plays $ExpectedPlays --log $Events --summary $Summary @ExtraRecordArgs
+        $RecorderExit = $LASTEXITCODE
+    }
+    finally {
+        if ($DiagnoseNormalExh) {
+            # Close only the staged app we launched so its writers can flush.
+            # Never terminate it or zip a running collector.
+            $Helper.Refresh()
+            if (-not $Helper.HasExited -and $Helper.CloseMainWindow()) {
+                [void]$Helper.WaitForExit(20000)
+            }
+            if ($Helper.HasExited) {
+                $Paths = @($DiagnosticDir, $Events, $Summary, (Join-Path $RunDir 'revision.txt')) |
+                    Where-Object { Test-Path -LiteralPath $_ }
+                if (Get-ChildItem -LiteralPath $DiagnosticDir | Select-Object -First 1) {
+                    $Bundle = Join-Path $RunDir 'spout-normal-exh-diagnostics.zip'
+                    Compress-Archive -LiteralPath $Paths -DestinationPath $Bundle
+                    Write-Host "Private diagnostics (nothing uploaded): $Bundle"
+                } else {
+                    Write-Warning "No application diagnostic samples were written. Check the Spout input. Logs: $RunDir"
+                }
+            } else {
+                Write-Warning "Close the validation Helper to flush diagnostics. Private files: $RunDir"
+            }
+        }
+    }
+    if ($RecorderExit -eq 2 -and $DiagnoseNormalExh) {
+        Write-Warning 'Detect-to-play handoff was not verified. See the separate chart checks in the saved summary.'
+    } elseif ($RecorderExit -ne 0) {
+        throw "R12 validation failed (exit $RecorderExit)."
+    }
 }
 finally {
     foreach ($Key in $SavedEnv.Keys) {
