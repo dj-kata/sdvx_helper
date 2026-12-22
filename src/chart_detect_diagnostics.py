@@ -119,7 +119,7 @@ class ChartDetectDiagnostics:
         metrics, crops = reader.capture_diagnostic_regions(result=True)
         self.result_count += 1
         self._record("result-detect", "frames.jsonl", self.result_count, dict(evidence, **metrics),
-                     crops, ("val0", "val1", "score_mode", "heading"))
+                     crops, ("val0", "val1", "score_mode", "heading", "footer"))
 
     def _record(self, folder, filename, count, evidence, images, fields):
         try:

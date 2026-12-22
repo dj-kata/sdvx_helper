@@ -618,3 +618,66 @@ class ResultCaptureIdentityTests(unittest.TestCase):
 
     def test_spout_repeated_sample_with_api_off(self):
         self.verify_repeated_spout_result(api_on=False)
+
+    def check_fading_footer(self, api_on, *, obs=False, spout=False):
+        import numpy as np
+        import json
+        from time import sleep
+        from websockets.sync.client import connect
+        from misc.test_portrait_bounds import client, fade
+        from src.classes import screen_orientation
+        from src.developer_api_transport import DeveloperApiServer
+        from src.screen_reader import ScreenReader
+
+        self.start(api_on=api_on, obs=obs, spout=spout)
+        if api_on:
+            server = DeveloperApiServer(0)
+            state = DeveloperApiState(server)
+            self.app._developer_api_state = state
+            server.start(state.initial())
+            self.addCleanup(server.stop, 3)
+            deadline = monotonic() + 5
+            while not server.bound_port and monotonic() < deadline:
+                sleep(.01)
+            peer = self.enterContext(connect(
+                f"ws://127.0.0.1:{server.bound_port}/api/v1?topics=result", proxy=None))
+            self.assertEqual(json.loads(peer.recv(timeout=3))["data"]["status"], "inactive")
+        self.tick(Mode.play)
+        if api_on:
+            original = state._play_id
+            self.assertIsNotNone(original)
+        # Real geometry, markers and settlement. Hold parsed result fields fixed.
+        real = ScreenReader(Mock(), screen_orientation.top_up)
+        self.reader.update_screen.side_effect = real.update_screen
+        self.reader.detect_screen.side_effect = real.detect_screen
+        frame = client()
+        for rows in (0, 21, 0, 14, 0, 21):
+            self.reader.current_image = fade(frame, rows)
+            if spout:
+                with self.spout_capture._lock:
+                    self.spout_capture._latest_frame = np.array(self.reader.current_image)
+                    self.spout_capture._sequence += 1
+                    self.spout_capture._sample_at = monotonic()
+            self.result("Chart A", mode=Mode.result_exscore)
+        self.assertEqual(self.rows(), [("Chart A", difficulty.maximum.value, 9123456)])
+        self.assertEqual(self.db.db.execute("SELECT exscore FROM personal_results").fetchone()[0], 2345)
+        if api_on:
+            events = [json.loads(peer.recv(timeout=3)) for _ in range(2)]
+            self.assertEqual([e["data"]["status"] for e in events], ["pending", "confirmed"])
+            self.assertEqual([e["play_id"] for e in events], [original, original])
+            with self.assertRaises(TimeoutError):
+                peer.recv(timeout=.2)
+        else:
+            self.assertFalse(self.sink.events)
+
+    def test_footer_wire(self):
+        self.check_fading_footer(True)
+
+    def test_footer_offline(self):
+        self.check_fading_footer(False)
+
+    def test_footer_obs(self):
+        self.check_fading_footer(False, obs=True)
+
+    def test_footer_spout(self):
+        self.check_fading_footer(False, spout=True)

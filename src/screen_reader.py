@@ -149,9 +149,11 @@ class ScreenReader:
                 self._orientation = detected
                 self._fail_count = 0
 
+        evidence = {} if diagnostics else None
+        self._footer = None
         if self._orientation is not None:
             rotated = self._rotate_img(img, self._orientation)
-            box = self._portrait_content_box(rotated)
+            box = self._portrait_content_box(rotated, evidence)
             x1, y1, x2, y2 = box
             self.portrait_content_region = (
                 x1 / rotated.width, y1 / rotated.height,
@@ -163,7 +165,14 @@ class ScreenReader:
             self._img = img  # 向き不明でも仮セット
 
         if diagnostics:
+            if self._orientation is not None and "aspect_box" in evidence:
+                left, top, right, bottom = evidence["aspect_box"]
+                center = (left + right) // 2
+                strip = (max(left, center-48), max(top, bottom-48), min(right, center+48), bottom)
+                self._footer = rotated.crop(strip).convert("L")
+                evidence["footer_box"] = strip
             self.normalization_evidence = dict(
+                **evidence,
                 input_size=img.size,
                 rotation_degrees=self._orientation.rotate_angle() if self._orientation is not None else 0,
                 orientation=self._orientation.name if self._orientation is not None else None,
@@ -191,6 +200,8 @@ class ScreenReader:
             if template is not None else None
             for name, (_, template) in regions.items()
         }
+        if result and getattr(self, "_footer", None) is not None:
+            crops["footer"] = self._footer
         if not result:
             metrics["detect_marker_rgb_sum"] = int(np.array(crops["detect_marker"].convert("RGB")).sum())
         return metrics, crops
@@ -216,9 +227,11 @@ class ScreenReader:
         return img.rotate(angle, expand=True) if angle else img
 
     @staticmethod
-    def _portrait_content_box(img: Image.Image) -> tuple[int, int, int, int]:
+    def _portrait_content_box(img: Image.Image, evidence=None) -> tuple[int, int, int, int]:
         """正立画像のうち、黒帯を除いたゲーム画面の領域を返す。"""
         width, height = img.size
+        if evidence is not None:
+            evidence.update(luma_box=None, reason="native" if img.size == _EXPECTED_SIZE else "no_signal")
         if img.size != _EXPECTED_SIZE:
             arr = np.array(img.convert("L"))
             rows = np.where(arr.max(axis=1) > _BLACKBAR_LUM_TH)[0]
@@ -226,7 +239,27 @@ class ScreenReader:
             if len(rows) and len(cols):
                 x1, x2 = int(cols[0]), int(cols[-1]) + 1
                 y1, y2 = int(rows[0]), int(rows[-1]) + 1
-                if x1 > width * 0.05 or x2 < width * 0.95 or y1 > height * 0.05 or y2 < height * 0.95:
+                sides = x1 > width * 0.05 or x2 < width * 0.95
+                crop = sides or y1 > height * 0.05 or y2 < height * 0.95
+                if evidence is not None:
+                    evidence.update(luma_box=(x1, y1, x2, y2), reason="luma" if crop else "small_margins")
+                # A pillarboxed game can fade at the foot. Require independent
+                # agreement of width and top inset with a centered portrait fit.
+                # Preserve true letterboxing, including one-pixel rounding.
+                span = height - 2 * y1
+                expected_width = span * _EXPECTED_SIZE[0] / _EXPECTED_SIZE[1]
+                if sides and span > 0 and abs(x2 - x1 - expected_width) <= 1:
+                    bottom = height - y1
+                    if abs(y2 - bottom) == 1 and y1:
+                        bottom = y2
+                    fitted = (x1, y1, x2, bottom)
+                    if evidence is not None:
+                        evidence["aspect_box"] = fitted
+                    if 0 <= bottom - y2 <= span * 0.03:
+                        if evidence is not None:
+                            evidence["reason"] = "portrait_fit"
+                        return fitted
+                if crop:
                     return x1, y1, x2, y2
         return 0, 0, width, height
 
