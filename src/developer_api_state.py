@@ -264,7 +264,7 @@ class DeveloperApiState:
             self._emit("result", _outcome("inactive"), ordered=True)
         if old in ("select", "detect"):
             self._set_selection(None)
-            if mode == "init" and self._candidate is not None:
+            if mode in ("init", "result") and self._candidate is not None:
                 # Only the decided chart may survive a full load. A plain
                 # select candidate retains its existing short bridge.
                 self._candidate_until = now + (DETECT_HANDOFF if old == "detect" else CAPTURE_GAP)
@@ -279,7 +279,12 @@ class DeveloperApiState:
         elif mode == "result":
             resume = self._result_gap
             gap = self._play_gap
-            self._play_gap = self._result_gap = self._candidate = self._candidate_until = None
+            self._play_gap = self._result_gap = None
+            # A decided chart in an unplayed load can survive a false result
+            # classification, but never renew its original deadline.
+            if (gap or (resume and resume[0].play_id) or old not in ("detect", "init")
+                    or self._candidate and self._candidate["source"] != "detect"):
+                self._candidate = self._candidate_until = None
             if resume and now-resume[1] <= RESULT_RESUME:
                 self._result = resume[0]
                 self._result.handled |= handled
@@ -295,7 +300,12 @@ class DeveloperApiState:
         # Synchronous callback from ResultDatabase.add on this same result.
         # Frame freshness controls recognition, not the SQLite outcome. Capture
         # source changes and long outages already retire the result context.
-        if self.mode != "result" or context is None or context.handled:
+        if self.mode != "result" or context is None:
+            return
+        # The actual DB settlement, unlike the registered flag (which can
+        # describe a previous result), retires an unplayed load candidate.
+        self._candidate = self._candidate_until = None
+        if context.handled:
             return
         if not added or getattr(getattr(row, "detect_mode", None), "name", "") not in RESULT_DISPLAYS:
             context.handled = True
