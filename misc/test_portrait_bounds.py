@@ -66,3 +66,14 @@ class PortraitTests(unittest.TestCase):
         self.assertEqual(reader.normalization_evidence["reason"], "no_signal")
         self.assertNotIn("footer", reader.capture_diagnostic_regions(result=True)[1])
         self.assertFalse(reader.detect_screen().is_result_screen())
+
+    def test_pivot_and_rotated_portrait_keep_all_rows(self):
+        for size in ((1080, 1920), (1440, 2560), (2160, 3840)):
+            frame = Image.new("RGB", size, "gray")
+            frame.paste("black", (0, size[1]-32, *size))
+            for orientation in screen_orientation:
+                reader = ScreenReader(Mock(), orientation)
+                reader.update_screen(frame.rotate(-orientation.rotate_angle(), expand=True), diagnostics=True)
+                self.assertEqual(reader.normalization_evidence["content_box"], (0, 0, *size))
+                self.assertEqual(reader.corrected_screen.size, (1080, 1920))
+                self.assertEqual(reader.corrected_screen.getpixel((540, 1919)), (0, 0, 0))
