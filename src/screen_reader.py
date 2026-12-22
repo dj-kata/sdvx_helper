@@ -125,6 +125,7 @@ class ScreenReader:
     ):
         self._song_db = song_db
         self._select_margin = 0
+        self.select_held = False
         self._orientation = orientation  # None = 自動検出
         self._img: Image.Image | None = None  # 回転補正済み画像
         self._fail_count = 0  # 連続認識失敗カウント
@@ -654,7 +655,9 @@ class ScreenReader:
             img = self._img
             diff = self._read_difficulty_from_select(img)
             jacket_img = img.crop(RECT_SELECT_JACKET)
-            title = self._song_db.identify_select(img, jacket_img, diff, self._select_margin)
+            decision = self._song_db.identify_select(img, jacket_img, diff, self._select_margin)
+            self.select_held = decision.held
+            title = decision.title
             diff = self._normalize_detected_difficulty(title, diff)
             lamp = self._read_lamp_from_select(img)
             # 選曲画面は large/small ともに同一テンプレートを使用

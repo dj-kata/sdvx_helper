@@ -1406,12 +1406,14 @@ class ScoreViewer(QMainWindow):
         exscore: Optional[int],
         lamp: Optional[clear_lamp],
         jacket_img=None,
+        held=False,
     ):
         """メインウィンドウから選曲画面の認識データを受け取り、編集パネルを更新する。
         編集モードが OFF の間も最後の認識値は保持する。
         """
         new_data = {
-            'title': title,
+            'title': None if held else title,
+            'held': held,
             'diff': diff,
             'score': score,
             'exscore': exscore,
@@ -1421,9 +1423,17 @@ class ScoreViewer(QMainWindow):
         if new_data == self._edit_data:
             return  # 変化なし: 10Hz 連呼による無駄な UI 更新を防ぐ
 
+        was_held = self._edit_data.get('held', False)
         prev_title = self._edit_data.get('title')
         self._edit_data = new_data
-        if title != prev_title:
+        if held or was_held:
+            self._edit_candidate_list.clearSelection()
+            self._reset_auto_register_guard()
+            self._edit_lamp_user_selected = False
+            if self._edit_search_edit.text() == self._edit_autofill_title:
+                self._edit_search_edit.clear()
+            self._edit_autofill_title = ''
+        elif title != prev_title:
             self._reset_auto_register_guard()
             self._edit_lamp_user_selected = False
 
@@ -1433,7 +1443,7 @@ class ScoreViewer(QMainWindow):
         self._render_edit_data()
 
         # 自動登録チェック
-        if self._edit_autoregister_cb.isChecked():
+        if not held and self._edit_autoregister_cb.isChecked():
             self._try_auto_register()
 
     def _render_edit_data(self):
@@ -1445,7 +1455,7 @@ class ScoreViewer(QMainWindow):
         lamp = self._edit_data.get('lamp')
 
         # 認識結果ラベルを更新
-        self._edit_title_label.setText(title or '(未認識)')
+        self._edit_title_label.setText('(保留・手動選択)' if self._edit_data.get('held') else title or '(未認識)')
         self._edit_diff_label.setText(str(diff) if diff is not None else '—')
         self._edit_score_label.setText(str(score) if score is not None else '—')
         self._edit_exscore_label.setText(str(exscore) if exscore is not None else '—')
@@ -1499,6 +1509,8 @@ class ScoreViewer(QMainWindow):
 
     def _try_auto_register(self):
         """自動登録を試みる（同一データの重複登録は防ぐ）"""
+        if self._edit_data.get('held'):
+            return
         data  = self._edit_data
         title = self._get_effective_title()
         diff  = data.get('diff')
@@ -1587,6 +1599,11 @@ class ScoreViewer(QMainWindow):
             QMessageBox.warning(self, "エラー", "スコアが認識されていません")
             return
 
+        if data.get('held'):
+            if not self.result_database.song_database.has_chart(title, diff):
+                QMessageBox.warning(self, "エラー", "選択した曲にこの難易度がありません")
+                return
+            self._edit_candidate_list.clearSelection()
         added = self._do_register(title, diff, score, exscore, lamp)
         if not added:
             QMessageBox.information(self, "情報",
@@ -1598,6 +1615,8 @@ class ScoreViewer(QMainWindow):
 
         編集モード中は、曲名候補とランプコンボで補正された値を使用する。
         """
+        if self._edit_data.get('held'):
+            return False
         data = self._edit_data
         title = self._get_effective_title()
         diff = data.get('diff')
@@ -1656,7 +1675,7 @@ class ScoreViewer(QMainWindow):
             detect_mode=detect_mode.select,
         )
         jacket_img = self._edit_data.get('jacket_img')
-        if self._edit_mode_cb.isChecked() and jacket_img is not None:
+        if self._edit_mode_cb.isChecked() and jacket_img is not None and not self._edit_data.get('held'):
             if not self._edit_data.get('title') or not has_matching_jacket_hash(
                 self.result_database.song_database, title, diff, jacket_img,
             ):

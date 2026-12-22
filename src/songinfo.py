@@ -21,6 +21,7 @@ from typing import Dict, NamedTuple, Optional
 
 import imagehash
 
+from src.select_hybrid import Decision
 from src.select_shadow import Shadow, load_shadow
 
 try:
@@ -239,25 +240,25 @@ class SongDatabase:
         """
         return self._match(self._songs, jacket_img, diff)
 
-    def identify_select(self, screen, jacket_img, diff, margin):
+    def identify_select(self, screen, jacket_img, diff, margin) -> Decision:
         snapshot = self._snapshot
         shadow = snapshot.shadow
         if shadow is None:
-            return self.identify_jacket(jacket_img, diff)
+            return Decision(self.identify_jacket(jacket_img, diff), "legacy")
 
         scores = []
         start = perf_counter_ns()
         title = self._match(snapshot.songs, jacket_img, diff, scores)
         try:
             shadow.last = None
-            shadow.compare(screen, diff, margin, title, scores, perf_counter_ns() - start)
+            return shadow.compare(screen, diff, margin, title, scores, perf_counter_ns() - start)
         except Exception as exc:  # noqa: BLE001 - optional diagnostic boundary
             # Comparison or diagnostic I/O must not suppress a legacy result.
             error = type(exc).__name__
             if shadow.log and shadow.last_error != error:
                 logger.warning("select shadow: comparison unavailable (%s)", error)
             shadow.last_error = error
-        return title
+        return Decision(title, "legacy_unavailable")
 
     @staticmethod
     def _match(songs, jacket_img, diff, scores=None):

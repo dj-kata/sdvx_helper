@@ -1,9 +1,10 @@
-"""Read-only select comparison. Never supplies a title to the application."""
+"""Select comparison and optional hybrid arbitration."""
 
 import json
 import logging
 import os
 from collections import Counter, defaultdict
+from copy import copy
 from hashlib import sha256
 from heapq import nsmallest
 from pathlib import Path
@@ -12,8 +13,9 @@ from time import perf_counter_ns
 from src.funcs import calc_chart_id
 from src.select_addon import catalog, exception_errors, parse, require, validate
 from src.select_ahash16 import ALGORITHM, select_hash
+from src.select_hybrid import Decision, Hybrid
 
-# Diagnostic flags only. Neither defines a cutoff for accepting a song.
+# CLOSE_GAP is diagnostic only. Hybrid also holds known exceptions within this radius.
 CLOSE_GAP = 4
 EXCEPTION_RADIUS = 16
 
@@ -48,6 +50,8 @@ class Shadow:
         self.header["addon_sha256"] = sha256(payload).hexdigest()
         groups = data["exceptions"]
         require(not exception_errors("select", groups), "conflicting exceptions")
+        self.charts = charts
+        self.hybrid = None
         self.condition = condition
         self.totals = Counter(chart["slot"] for chart in charts.values())
         self.slots = defaultdict(dict)
@@ -149,21 +153,40 @@ class Shadow:
             "exceptions": exceptions,
             "reasons": reasons or ["rank_only"],
         }
+        decision = Decision(title, "legacy")
+        if self.hybrid is not None:
+            decision = self.hybrid.decide(record, title)
+            record.update(
+                mode="hybrid",
+                decision=decision.reason,
+                held=decision.held,
+                switched=slot in self.hybrid.limits,
+                selected_key=calc_chart_id(decision.title, diff),
+                coverage=self.hybrid.coverage.get(slot),
+            )
         self.last = {**record, "legacy_ns": legacy_ns, "shadow_ns": shadow_ns}
         if self.log and record != self._logged:
-            with self.log.open("a", encoding="utf8") as stream:
-                stream.write(json.dumps(self.last, ensure_ascii=False) + "\n")
-            self._logged = record
+            try:
+                with self.log.open("a", encoding="utf8") as stream:
+                    stream.write(json.dumps(self.last, ensure_ascii=False) + "\n")
+                self._logged = record
+            except (OSError, ValueError, TypeError) as exc:
+                self.last_error = type(exc).__name__
+                return decision
         self.last_error = None
+        return decision
 
 
 def load_shadow(payload, titles, previous):
-    if os.getenv("SDVXH_SELECT_MODE") != "shadow":
+    mode = os.getenv("SDVXH_SELECT_MODE", "legacy")
+    if mode not in ("shadow", "hybrid"):
         return None
     master = sha256(payload).hexdigest()
     condition = os.getenv("SDVXH_SELECT_CONDITION", "")
     try:
-        return Shadow(master, titles, Path(os.environ["SDVXH_SELECT_ADDON"]), condition)
+        index = Shadow(
+            master, titles, Path(os.environ["SDVXH_SELECT_ADDON"]), condition
+        )
     except Exception as exc:  # noqa: BLE001 - isolate optional data from master reload
         if os.getenv("SDVXH_SELECT_LOG") == "1":
             logging.getLogger("src.songinfo").warning(
@@ -174,6 +197,14 @@ def load_shadow(payload, titles, previous):
             and previous.header["master"] == master
             and previous.condition == condition
         ):
-            previous.configure_log()
-            return previous
-        return None
+            if mode == "shadow" and previous.hybrid is None:
+                previous.configure_log()
+                return previous
+            index = copy(previous)
+            index.configure_log()
+        else:
+            return None
+    index.hybrid = (
+        Hybrid(index, os.getenv("SDVXH_SELECT_APPROVAL")) if mode == "hybrid" else None
+    )
+    return index
