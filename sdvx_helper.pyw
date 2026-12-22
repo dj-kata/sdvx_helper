@@ -948,6 +948,7 @@ class MainWindow(MainWindowUI):
                      if self.obs_manager.is_spout_capture() else None)
             diagnostic.capture(image, raw, state, token=token, observed_ms=observed,
                                sampled_at=sampled_at, read_finished_at=finished,
+                               normalization=getattr(self.screen_reader, "normalization_evidence", None),
                                expired_before_handoff=expired)
         except Exception:
             logger.warning("ライブスコア診断の記録に失敗しました", exc_info=True)
@@ -1016,8 +1017,9 @@ class MainWindow(MainWindowUI):
                 fresh = api.frame(True, token, sampled_at=sampled_at)
 
             diagnostic = self.__dict__.get("_chart_detect_diagnostics")
-            if diagnostic is not None and diagnostic.extended and (diagnostic.enabled or diagnostic.result_enabled
-                                                                  or diagnostic.terminal_enabled):
+            if (self.__dict__.get("_developer_play_diagnostics") is not None
+                    or (diagnostic is not None and diagnostic.extended
+                        and (diagnostic.enabled or diagnostic.result_enabled or diagnostic.terminal_enabled))):
                 self.screen_reader.update_screen(self.obs_manager.screen, diagnostics=True)
             else:
                 self.screen_reader.update_screen(self.obs_manager.screen)

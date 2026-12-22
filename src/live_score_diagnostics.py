@@ -1,4 +1,4 @@
-"""Explicitly enabled local R26 evidence. Never reads the capture source itself."""
+"""Explicitly enabled local score evidence. Never reads the capture source itself."""
 from dataclasses import asdict
 from itertools import chain
 import json
@@ -16,17 +16,16 @@ _QUEUE_SIZE = 64
 _MIN_IMAGE_SPACING = {"before": 8, "missing": 5, "after": 8, "control": 25}
 
 
-def _lower_digits(hud, calibration):
+def _digits(hud, field, start):
     """Run candidate inspection on the exact corrected OCR pixels, not a recapture."""
     x, y = HUD_ORIGIN
-    field = calibration.score.score
     if field is None:
         return []
     slots = chain.from_iterable(((group, slot, rect) for slot, rect in enumerate(group.rects))
                                 for group in field.groups)
     result = []
     for idx, (group, slot, rect) in enumerate(slots):
-        if not 4 <= idx <= 7:
+        if idx < start:
             continue
         left, top, right, bottom = rect.box
         if not (x <= left and y <= top and right <= x+hud.width and bottom <= y+hud.height):
@@ -36,7 +35,11 @@ def _lower_digits(hud, calibration):
         distances = digit_distances(signature, group, slot)
         ranked = sorted((distance, n) for n, distance in enumerate(distances))
         low, high = digit.getextrema()
-        result.append(dict(index=idx,
+        dim = (group.dim_zero_threshold is not None and group.dim_zero_reference is not None
+               and high <= group.luminance_threshold)
+        result.append(dict(index=idx, box=rect.box,
+                           dim_zero_distance=((digit_hash64(digit, group.dim_zero_threshold)
+                                               ^ group.dim_zero_reference).bit_count() if dim else None),
                            top=[dict(digit=n, distance=d) for d, n in ranked[:2]],
                            distance_6=distances[6],
                            distance_8=distances[8],
@@ -54,6 +57,14 @@ class LiveScoreDiagnostics:
         self.root.mkdir(parents=True, exist_ok=True)
         self.images = self.root / "live-hud"
         self.images.mkdir()  # Never append to or overwrite a previous diagnostic run.
+        # Restrict EX evidence to the calibrated five slots inside the HUD.
+        x, y = HUD_ORIGIN
+        w, h = HUD_SIZE
+        boxes = [r.box for g in calibration.ex_score.ex_score.groups for r in g.rects]
+        self._ex_box = None
+        if boxes and all(x <= l < r <= x+w and y <= t < b <= y+h for l, t, r, b in boxes):
+            left, top, right, bottom = zip(*boxes)
+            self._ex_box = (min(left)-x, min(top)-y, max(right)-x, max(bottom)-y)
         self._queue = Queue(maxsize=_QUEUE_SIZE)
         self._stop = Event()
         self._last = self._previous = None
@@ -82,7 +93,7 @@ class LiveScoreDiagnostics:
             self._image_ids.add(frame)
 
     def capture(self, image, raw, state, *, token, observed_ms, sampled_at, read_finished_at,
-                expired_before_handoff=False):
+                expired_before_handoff=False, normalization=None):
         if self._stop.is_set():
             return
         if self._counter >= _MAX_ROWS:
@@ -103,7 +114,7 @@ class LiveScoreDiagnostics:
                 "data": {k: v for k, v in event["data"].items() if k != "music"}
             }
         raw_data = asdict(raw) if raw is not None else None
-        row = dict(frame=frame, frame_token=token, observed_at_ms=observed_ms,
+        row = dict(normalization=normalization, frame=frame, frame_token=token, observed_at_ms=observed_ms,
                    sampled_at=sampled_at, read_finished_at=read_finished_at,
                    expired_before_handoff=expired_before_handoff,
                    calibration_sha256=self.calibration.sha256,
@@ -113,11 +124,18 @@ class LiveScoreDiagnostics:
         if not self._offer(("frame", (row, hud))):
             return
 
-        if raw is None or raw.score_display != "score" or hud is None or not state:
+        if raw is None or raw.score_display not in ("score", "ex_score") or hud is None or not state:
             self._last = self._previous = None
             return
-        missing = state["after"][1][0] is None
-        context = state["play_id"], token[0] if token else None
+        if raw.score_display == "ex_score":
+            if self._ex_box is None:
+                self._last = self._previous = None
+                return
+            hud = hud.crop(self._ex_box)
+            missing = raw.ex_score is None
+        else:
+            missing = state["after"][1][0] is None
+        context = (state["play_id"], token[0] if token else None, raw.score_display)
         previous = self._previous if self._last == context else None
         if missing:
             if previous and not previous[2]:
@@ -147,9 +165,12 @@ class LiveScoreDiagnostics:
                     if kind == "frame":
                         row, hud = obj
                         raw = row["raw"]
-                        row["lower_digits"] = (_lower_digits(hud, self.calibration)
+                        row["lower_digits"] = (_digits(hud, self.calibration.score.score, 4)
                                                if hud is not None and raw and raw["score_display"] == "score"
                                                else [])
+                        if hud is not None and raw and raw["score_display"] == "ex_score":
+                            row["ex_digits"] = _digits(hud, self.calibration.ex_score.ex_score, 0)
+                            row["ex_box_in_hud"] = self._ex_box
                         emit(dict(kind="frame", **row))
                     else:
                         reason, frame, hud = obj
