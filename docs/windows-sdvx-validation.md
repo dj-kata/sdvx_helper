@@ -46,7 +46,10 @@ Windows 版 uv が必要です。PATHにない場合は `-Uv C:\...\uv.exe` を�
   自動判定が不一致の際は、取得元切り替えの有無も確認してください。
 
 全体判定には既定で最低2プレー（`-ExpectedPlays` で変更）が必要です。
-曲情報の引き継ぎだけを自動判定します。通常・EXのスコア、ローカルDBの保存・確定結果、
+曲情報の引き継ぎと、曲名がnullでも判定できるプレーIDの連続性を別々に自動判定します。
+`play_identity` は、有効スコアを受信したIDが確定前に空の新IDへ分裂するケースや、
+同じIDの異なる確定連番を失敗とします。未確定・起動時の無関係なリザルト・取得断などは
+合格に数えません。通常・EXのスコア、ローカルDBの保存・確定結果、
 再購読後の表示は併せて確認してください。対象は検証用exeで、正式配布や自動更新の
 対象にはしません。
 
@@ -79,6 +82,27 @@ Spout名が既定と違う場合は、同じコマンドに `-SpoutSender '実�
 PowerShellに表示される `spout-normal-exh-diagnostics.zip` はローカル保存のみです。
 曲名・スコア・時刻が含まれるため、共有する場合は中身を確認し、非公開で渡してください。
 通常の設定・DB・全画面画像はこのZIPに含めません。
+
+## 全取得方式向けの診断（曲決定・リザルト・プレーID）
+
+各取得方式で一曲ずつ、疑わしい条件を再現する場合に使います。通常・EXどちらでも
+利用でき、既定は一曲で終了します。普段のHelperは閉じ、選曲前に起動してください。
+
+```powershell
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod obs_websocket -DiagnosticDifficulty MXM
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod direct_window -DiagnosticDifficulty EXH
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod spout
+```
+
+起動後に検証版だけで接続先・対象ウィンドウ・回転設定を合わせます。リザルトが確定
+しない場合は十分表示した後に Ctrl+C。新規ローカルフォルダ内の
+`capture-diagnostics.zip` に `revision.txt`、受信ログ、判定、
+`diagnostics/chart-detect`（曲決定への進入・読み取り試行・離脱、バッジとレベル）、
+`diagnostics/result-detect`（判定領域の距離、実際の回転・入力/補正後寸法、
+OCR読み取りの成否と判定領域）、`diagnostics/terminal-detect`（プレー終了直前と
+元の終了後10秒以内の画面判定アンカー、縮小した中央レーン、回転情報）および
+件数制限付きライブ診断をまとめます。完走演出かどうかはこの診断から切り分けます。
+設定・DB・認証情報・全画面は梱包せず、自動送信しません。実画像の共有先は非公開に限ります。
 
 ## 開発フロー
 

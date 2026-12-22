@@ -25,8 +25,8 @@ The defaults are Spout sender `Spout_OBS_Filter` and local API port 18770.
 Override them with `-SpoutSender` and `-Port` if necessary. Once the recorder
 prints `Connected`, play one standard-score chart and one EX-score chart
 through confirmation, then stop the recorder with Ctrl+C and close the test
-app. The report checks chart handoff; check score display and result saving
-separately.
+app. The report checks chart handoff and play-identity continuity separately,
+including when chart metadata is null. Check score values and database saving separately.
 
 For a single EXH chart with the standard-score display, run:
 
@@ -39,6 +39,24 @@ screen until confirmation. This mode records diagnostic crops, OCR decisions
 and API events in a local ZIP. Nothing is sent automatically. Logs and crops
 can contain private data; do not upload them, your configuration or your
 database to GitHub.
+
+## Diagnose any capture source
+
+```powershell
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod obs_websocket -DiagnosticDifficulty MXM
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod direct_window -DiagnosticDifficulty EXH
+.\misc\Invoke-SdvxValidation.ps1 -DiagnoseCapture -CaptureMethod spout
+```
+
+Configure the source and rotation in the validation app before selecting a chart.
+Either score display is supported; by default one play is recorded. If no result
+confirms, leave it visible briefly and then use Ctrl+C. The local
+`capture-diagnostics.zip` contains the revision, API events, separate handoff
+and identity checks, bounded chart/result anchor crops, normalization metadata,
+bounded terminal transition anchor/lane crops for the ten seconds after the
+original departure (to investigate the completion animation), and bounded live
+score diagnostics. No credentials, app configuration, database
+or full screenshots are included. Nothing is uploaded automatically.
 
 ## Use a CI artifact
 

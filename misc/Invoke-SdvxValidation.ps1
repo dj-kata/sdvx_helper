@@ -3,6 +3,8 @@
 param(
     [switch]$BuildOnly,
     [switch]$DiagnoseNormalExh,
+    [switch]$DiagnoseCapture,
+    [ValidateSet('NOV', 'ADV', 'EXH', 'MXM')][string]$DiagnosticDifficulty,
     [string]$Uv,
     [string]$OutputRoot = (Join-Path $env:LOCALAPPDATA 'SDVX-Helper-Validation'),
     [ValidateRange(1, 65535)][int]$Port = 18770,
@@ -15,7 +17,13 @@ $ErrorActionPreference = 'Stop'
 if ($DiagnoseNormalExh -and ($BuildOnly -or $CaptureMethod -ne 'spout')) {
     throw '-DiagnoseNormalExh requires an interactive Spout run.'
 }
-if ($DiagnoseNormalExh) { $ExpectedPlays = 1 }
+if ($DiagnoseCapture -and ($BuildOnly -or $DiagnoseNormalExh)) {
+    throw '-DiagnoseCapture requires its own interactive run.'
+}
+$CollectDiagnostics = $DiagnoseNormalExh -or $DiagnoseCapture
+if ($DiagnoseNormalExh -or ($DiagnoseCapture -and -not $PSBoundParameters.ContainsKey('ExpectedPlays'))) {
+    $ExpectedPlays = 1
+}
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use Windows PowerShell and Windows uv.' }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Uv) {
@@ -126,18 +134,21 @@ try {
 
     $SavedProfile = $env:SDVX_PLAY_SCORE_CALIBRATION
     $SavedDiagnostics = $env:SDVX_PLAY_SCORE_DIAGNOSTICS
+    $SavedCaptureDiagnostics = $env:SDVX_CAPTURE_DIAGNOSTICS
     $DiagnosticDir = $null
-    if ($DiagnoseNormalExh) {
+    if ($CollectDiagnostics) {
         $DiagnosticDir = (New-Item -ItemType Directory -Path (Join-Path $RunDir 'diagnostics')).FullName
     }
     try {
         $env:SDVX_PLAY_SCORE_CALIBRATION = $AppProfile
         $env:SDVX_PLAY_SCORE_DIAGNOSTICS = $DiagnosticDir
+        $env:SDVX_CAPTURE_DIAGNOSTICS = $DiagnosticDir
         $Helper = Start-Process -FilePath $Exe -WorkingDirectory $App -PassThru
     }
     finally {
         $env:SDVX_PLAY_SCORE_CALIBRATION = $SavedProfile
         $env:SDVX_PLAY_SCORE_DIAGNOSTICS = $SavedDiagnostics
+        $env:SDVX_CAPTURE_DIAGNOSTICS = $SavedCaptureDiagnostics
     }
 
     $Events = Join-Path $RunDir 'api-events.jsonl'
@@ -149,6 +160,12 @@ try {
         $ExtraRecordArgs = @('--expected-difficulty', 'EXH', '--stop-after-confirmed')
         Write-Host 'After Connected, select one EXH chart in normal score display. Leave the result visible until confirmation.'
         Write-Host 'If no confirmation arrives, Ctrl+C saves the incomplete diagnostics.'
+    } elseif ($DiagnoseCapture) {
+        $ExtraRecordArgs = @('--stop-after-confirmed')
+        if ($DiagnosticDifficulty) { $ExtraRecordArgs += @('--expected-difficulty', $DiagnosticDifficulty) }
+        Write-Host 'Configure the capture source in the validation Helper, then start at song selection.'
+        Write-Host "Play $ExpectedPlays chart(s) in the desired score display. Keep each result visible until confirmation."
+        Write-Host 'If no confirmation arrives, Ctrl+C saves the incomplete diagnostics.'
     }
     try {
         & $Uv run --isolated --locked --no-env-file --python 3.12 python -X utf8 -B -m misc.verify_r12_live `
@@ -156,7 +173,7 @@ try {
         $RecorderExit = $LASTEXITCODE
     }
     finally {
-        if ($DiagnoseNormalExh) {
+        if ($CollectDiagnostics) {
             # Close only the staged app we launched so its writers can flush.
             # Never terminate it or zip a running collector.
             $Helper.Refresh()
@@ -167,19 +184,20 @@ try {
                 $Paths = @($DiagnosticDir, $Events, $Summary, (Join-Path $RunDir 'revision.txt')) |
                     Where-Object { Test-Path -LiteralPath $_ }
                 if (Get-ChildItem -LiteralPath $DiagnosticDir | Select-Object -First 1) {
-                    $Bundle = Join-Path $RunDir 'spout-normal-exh-diagnostics.zip'
+                    $BundleName = if ($DiagnoseNormalExh) { 'spout-normal-exh-diagnostics.zip' } else { 'capture-diagnostics.zip' }
+                    $Bundle = Join-Path $RunDir $BundleName
                     Compress-Archive -LiteralPath $Paths -DestinationPath $Bundle
                     Write-Host "Private diagnostics (nothing uploaded): $Bundle"
                 } else {
-                    Write-Warning "No application diagnostic samples were written. Check the Spout input. Logs: $RunDir"
+                    Write-Warning "No application diagnostic samples were written. Check the selected capture input. Logs: $RunDir"
                 }
             } else {
                 Write-Warning "Close the validation Helper to flush diagnostics. Private files: $RunDir"
             }
         }
     }
-    if ($RecorderExit -eq 2 -and $DiagnoseNormalExh) {
-        Write-Warning 'Detect-to-play handoff was not verified. See the separate chart checks in the saved summary.'
+    if ($RecorderExit -eq 2 -and $CollectDiagnostics) {
+        Write-Warning 'Chart handoff or play identity was not verified. See the separate checks in the saved summary.'
     } elseif ($RecorderExit -ne 0) {
         throw "R12 validation failed (exit $RecorderExit)."
     }

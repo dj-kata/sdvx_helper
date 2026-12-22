@@ -138,7 +138,7 @@ class ScreenReader:
 
     # ─── 画像更新・向き検出 ────────────────────────────────────────────────────
 
-    def update_screen(self, img: Image.Image) -> None:
+    def update_screen(self, img: Image.Image, *, diagnostics=False) -> None:
         """OBSから受け取った生画像をセットし、回転補正を適用する。
 
         向きが未設定の場合や連続失敗が閾値を超えた場合に自動検出を実行する。
@@ -161,6 +161,54 @@ class ScreenReader:
         else:
             self.portrait_content_region = (0.0, 0.0, 1.0, 1.0)
             self._img = img  # 向き不明でも仮セット
+
+        if diagnostics:
+            self.normalization_evidence = dict(
+                input_size=img.size,
+                rotation_degrees=self._orientation.rotate_angle() if self._orientation is not None else 0,
+                orientation=self._orientation.name if self._orientation is not None else None,
+                rotated_size=rotated.size if self._orientation is not None else img.size,
+                content_box=box if self._orientation is not None else (0, 0, *img.size),
+                normalized_size=self._img.size,
+            )
+
+    def capture_diagnostic_regions(self, *, result=False):
+        """Sample only decision/validation regions, not the title or game screen."""
+        if self._img is None:
+            return {}, {}
+        img = self._img
+        if result:
+            regions = dict(val0=(RECT_ONRESULT_VAL0, HASH_ONRESULT1),
+                           val1=(RECT_ONRESULT_VAL1, HASH_ONRESULT2),
+                           score_mode=(RECT_RESULT_MODE, HASH_RESULT_MODE_SCORE))
+            if ONRESULT_ENABLE_HEAD:
+                regions["heading"] = RECT_ONRESULT_HEAD, HASH_ONRESULT_HEAD
+        else:
+            regions = dict(detect_marker=(RECT_ONDETECT, HASH_ONDETECT))
+        crops = {name: img.crop(rect) for name, (rect, _) in regions.items()}
+        metrics = {
+            f"{name}_distance": int(template - imagehash.average_hash(crops[name]))
+            if template is not None else None
+            for name, (_, template) in regions.items()
+        }
+        if not result:
+            metrics["detect_marker_rgb_sum"] = int(np.array(crops["detect_marker"].convert("RGB")).sum())
+        return metrics, crops
+
+    def terminal_diagnostic_regions(self):
+        """Bounded play anchors and reduced central lane, never the full frame."""
+        if self._img is None:
+            return {}, {}
+        img = self._img
+        regions = dict(play0=(RECT_ONPLAY1, HASH_ONPLAY1), play1=(RECT_ONPLAY2, HASH_ONPLAY2))
+        crops = {name: img.crop(box) for name, (box, _) in regions.items()}
+        metrics = {f"{name}_distance": int(template - imagehash.average_hash(crops[name]))
+                   if template is not None else None for name, (_, template) in regions.items()}
+        if img.size == (1080, 1920):
+            # Include the central gameplay/clear animation region, avoiding
+            # the upper song title and lower player information.
+            crops["lane"] = img.crop((160, 480, 920, 1540)).resize((380, 530))
+        return metrics, crops
 
     @staticmethod
     def _rotate_img(img: Image.Image, orientation: screen_orientation) -> Image.Image:

@@ -88,6 +88,7 @@ class DeveloperApiState:
         self._active = False
         self._last_play_publish = 0.0
         self._play_gap = self._result_gap = None
+        self._play_gap_interrupted = False
         self._result = None
         self._mode_observed_at = None
         self._last_frame_at = self._token = None
@@ -96,6 +97,7 @@ class DeveloperApiState:
         self._live_values = (None, None)
         self._live_observed = self._live_sample_at = self._live_deadline = None
         self._reset_score_history()
+        self._retry_evidence = self._resume_evidence = None
 
     def _emit(self, topic, data, play_id=None, *, ordered=False, live_generation=None, live_deadline=None,
               snapshot_only=False):
@@ -148,6 +150,7 @@ class DeveloperApiState:
                           live_deadline=self._live_deadline, snapshot_only=snapshot_only)
 
     def _clear_live(self):
+        self._retry_evidence = self._resume_evidence = None
         self._live_generation = self._live_display = self._live_observed = None
         self._live_sample_at = self._live_deadline = None
         self._live_values = (None, None)
@@ -250,10 +253,80 @@ class DeveloperApiState:
         self._suspect[idx] = None
         return value
 
+    def _resolve_play_return(self, reading, mode, generation, sample, now):
+        """Resolve an ambiguous play-screen return without guessing from time.
+
+        A continuing score must not go backwards. A reset needs a fresh zero
+        followed by two increasing observations below the previous score.
+        Missing/contradictory data does not create a new active play.
+        """
+        if mode is None:
+            self._retry_evidence = self._resume_evidence = None
+            return False
+        values = (_number(reading.score), _number(reading.ex_score))
+        values = tuple(v if v is not None and v <= limit else None
+                       for v, limit in zip(values, (10_000_000, 99_999)))
+        prior = tuple(a[0] if a is not None else None for a in self._accepted)
+        # Prefer EX when available. Evidence must be from the same mode,
+        # score channel, subscription generation and consecutive fresh samples.
+        idx = next((i for i in (1, 0) if values[i] is not None and prior[i] is not None), None)
+        if idx is not None and values[idx] < prior[idx]:
+            self._resume_evidence = None
+            value = values[idx]
+            old = self._retry_evidence
+            if value == 0 and all(v in (None, 0) for v in values):
+                self._retry_evidence = (mode, generation, idx, sample, 0, 1)
+            elif (old is not None and old[:3] == (mode, generation, idx)
+                  and 0 < sample - old[3] < FRAME_TIMEOUT
+                  and 0 < value - old[4] <= max(1.0, (sample - old[3]) * 8.0)
+                      * (500_000 if idx == 0 else 1000)
+                  and all(v is None or p is None or v < p for v, p in zip(values, prior))):
+                if old[5] == 2:
+                    self._start_play(now)
+                    self._screen()
+                    return True
+                self._retry_evidence = (mode, generation, idx, sample, value, old[5] + 1)
+            else:
+                self._retry_evidence = None
+            return False
+        self._retry_evidence = None
+        if not any(v is not None for v in values) or any(
+                v is not None and p is not None and v < p for v, p in zip(values, prior)):
+            return False
+        # Equal final HUD values are not proof that gameplay has resumed.
+        # Require actual growth over a prior observation. Without any previous
+        # readable value, require two distinct fresh increasing observations.
+        if not any(v is not None and p is not None and v > p for v, p in zip(values, prior)):
+            if any(p is not None for p in prior):
+                self._resume_evidence = None
+                return False
+            idx = next(i for i in (1, 0) if values[i] is not None)
+            value = values[idx]
+            previous = self._resume_evidence
+            self._resume_evidence = (mode, generation, idx, sample, value)
+            if (previous is None or previous[:3] != self._resume_evidence[:3]
+                    or not 0 < sample - previous[3] < FRAME_TIMEOUT
+                    or not 0 < value - previous[4] <= max(1.0, (sample - previous[3]) * 8.0)
+                        * (500_000 if idx == 0 else 1000)):
+                return False
+        # Use the existing live guard to avoid treating rejected scores as
+        # gameplay evidence. Restore guard state until we commit to resuming.
+        from copy import deepcopy
+        history = deepcopy((self._accepted, self._score_floor, self._rejoin_ceiling,
+                            self._suspect, self._recovery))
+        accepted = [self._validated_score(i, v, now) for i, v in enumerate(values)]
+        (self._accepted, self._score_floor, self._rejoin_ceiling,
+         self._suspect, self._recovery) = history
+        if not any(v is not None for v in accepted):
+            return False
+        self._start_play(now, resumed=True)
+        self._screen()
+        return True
+
     @_guard
     def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None,
                      diagnostic=None):
-        if not self._active or self.mode != "play" or not self.capture_ready:
+        if self.mode != "play" or not self.capture_ready:
             return
         if generation is None or generation != self.transport.play_generation():
             return
@@ -265,6 +338,15 @@ class DeveloperApiState:
         mode = getattr(reading, "score_display", None)
         if mode not in ("score", "ex_score"):
             mode = None
+        if not self._active:
+            if not self._defer_play_return(now):
+                return
+            if not self._resolve_play_return(reading, mode, generation, sample, now):
+                if diagnostic is not None:
+                    diagnostic.update(before=(None, (None, None)), after=(None, (None, None)),
+                                      event=None, snapshot_only=False, play_id=self._play_id,
+                                      session_id=self.session_id, reason="ambiguous_terminal_return")
+                return
         previous = self._live_display, self._live_values
         new_subscription = generation != self._live_generation
         if new_subscription or mode != self._live_display:
@@ -356,6 +438,8 @@ class DeveloperApiState:
         if self._live_sample_at is not None and now >= self._live_sample_at + FRAME_TIMEOUT:
             self._invalid_live(now)
         if not available:
+            if self._play_gap is not None:
+                self._play_gap_interrupted = True
             if self._selection is not None:
                 self._set_selection(None)
             self._on_no_live_sample(now)
@@ -396,7 +480,21 @@ class DeveloperApiState:
         self._candidate_until = None
         self._set_selection(value)
 
+    def _defer_play_return(self, now):
+        # An init -> play classification is not itself proof of a retry.
+        # With uninterrupted capture, leave an ambiguous return unassigned
+        # until the original result bridge expires or fresh score evidence
+        # identifies actual gameplay. If previous values exist, even a short
+        # return may show the final HUD. The original
+        # departure timestamp is never renewed by these blank flashes.
+        gap = self._play_gap
+        return (gap is not None and not self._play_gap_interrupted
+                and 0 <= now - gap[2] <= RESULT_BRIDGE
+                and (now - gap[2] >= CAPTURE_GAP or any(a is not None for a in self._accepted)))
+
     def _start_play(self, now, *, resumed=False):
+        self._play_gap = self._result_gap = None
+        self._play_gap_interrupted = False
         if not resumed:
             self._reset_score_history()
             self._play_number += 1
@@ -426,13 +524,16 @@ class DeveloperApiState:
         display = RESULT_DISPLAYS.get(raw_mode)
         mode = "result" if display else raw_mode
         old = self.mode
+        if mode != "play":
+            self._retry_evidence = self._resume_evidence = None
         self.mode, self.score_display = mode, display
         self._mode_observed_at = now
         if self._candidate_until is not None and now >= self._candidate_until:
             self._candidate = self._candidate_until = None
         if mode == old:
             if mode == "play" and not self._active:
-                self._start_play(now)
+                if not self._defer_play_return(now):
+                    self._start_play(now)
             elif mode == "result":
                 if self._result is None:
                     self._result = _Result(None, None, handled=handled)
@@ -449,6 +550,7 @@ class DeveloperApiState:
             self._clear_live()
             self._play(now, ordered=True)
             self._play_gap = (self._play_id, self._play_music, now)
+            self._play_gap_interrupted = False
         if old == "result":
             self._result_gap = (self._result, now) if mode == "init" and self._result is not None else None
             self._result = None
@@ -465,8 +567,8 @@ class DeveloperApiState:
         elif mode == "play":
             gap = self._play_gap
             resumed = gap is not None and old == "init" and now-gap[2] < CAPTURE_GAP
-            self._play_gap = self._result_gap = None
-            self._start_play(now, resumed=resumed)
+            if not (old == "init" and self._defer_play_return(now)):
+                self._start_play(now, resumed=resumed)
         elif mode == "result":
             resume = self._result_gap
             gap = self._play_gap

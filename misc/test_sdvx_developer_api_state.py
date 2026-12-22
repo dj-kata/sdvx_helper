@@ -144,7 +144,7 @@ def result_hook(source):
 class AppSaveHookTests(unittest.TestCase):
     def run_result(self, enable, *, duplicate=False, fail=False, state=None,
                    stale_at=None, mode=detect_mode.result, retry_after_failure=False,
-                   pending_flicker=False):
+                   pending_flicker=False, terminal_return=False):
         class FixedDatetime(datetime.datetime):
             @classmethod
             def now(cls, tz=None):
@@ -180,7 +180,16 @@ class AppSaveHookTests(unittest.TestCase):
                     tick(s, "play", .1, token=(1, 1))
                 else:
                     tick(s, "play", 0, token=(1, 1))
-                tick(s, mode.name, .25, token=(1, 2))
+                if terminal_return:
+                    # Simulated independent fresh captures through a blank
+                    # play return, not a replay of the user's private pixels.
+                    for i in range(1, 100):
+                        t = i / 10
+                        screen = "play" if t < .644 or t >= 3.276 else "init"
+                        tick(s, screen, t, token=(1, i+1))
+                    tick(s, mode.name, 9.945, token=(1, 101))
+                else:
+                    tick(s, mode.name, .25, token=(1, 2))
             hook = result_hook((ROOT/"sdvx_helper.pyw").read_text(encoding="utf-8"))
             try:
                 hook(w)
@@ -228,6 +237,12 @@ class AppSaveHookTests(unittest.TestCase):
         self.assertEqual(len(on[0]), 1)
         self.assertEqual(len(on[2]), 1)
         self.assertEqual(on[2][0]["data"]["ex_score"], 4321)
+
+    def test_terminal_return_saves_once_and_confirms_original_id(self):
+        rows, _, confirmed = self.run_result(True, terminal_return=True)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(confirmed), 1)
+        self.assertTrue(confirmed[0]["play_id"].endswith("-1"))
 
     def test_duplicate_and_failed_commit_never_confirm(self):
         for opts,n in ((dict(duplicate=True),1), (dict(fail=True),0)):

@@ -843,6 +843,8 @@ class MainWindow(MainWindowUI):
         import time
         self.current_title = self.current_diff = None
         self.detect_read_done = False
+        self._detect_read_attempts = 0
+        self._detect_previous_token = None
         # The replacement source may already be on the same detect/result mode.
         self.detect_enter_time = time.time() if self.current_mode == detect_mode.detect else 0.0
         self._last_select_cursong_key = None
@@ -1013,11 +1015,50 @@ class MainWindow(MainWindowUI):
                 sampled_at = self.obs_manager.capture_sample_at if track_spout else capture_started
                 fresh = api.frame(True, token, sampled_at=sampled_at)
 
-            self.screen_reader.update_screen(self.obs_manager.screen)
+            diagnostic = self.__dict__.get("_chart_detect_diagnostics")
+            if diagnostic is not None and diagnostic.extended and (diagnostic.enabled or diagnostic.result_enabled
+                                                                  or diagnostic.terminal_enabled):
+                self.screen_reader.update_screen(self.obs_manager.screen, diagnostics=True)
+            else:
+                self.screen_reader.update_screen(self.obs_manager.screen)
 
             new_mode = self.screen_reader.detect_screen()
+            if diagnostic is not None and diagnostic.terminal_enabled:
+                try:
+                    diagnostic.observe_terminal(self.obs_manager, self.screen_reader,
+                                                self.current_mode.name, new_mode.name, monotonic())
+                except Exception:
+                    logger.warning("Terminal diagnostic unavailable", exc_info=True)
 
             if new_mode != self.current_mode:
+                if diagnostic is not None and diagnostic.extended:
+                    try:
+                        if new_mode == detect_mode.detect and diagnostic.enabled:
+                            metrics, crops = self.screen_reader.capture_diagnostic_regions()
+                            diagnostic.record(dict(
+                                diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                                **metrics, phase="decision_entered",
+                                recorded_at_ms=time_ns() // 1_000_000,
+                            ), crops)
+                        if self.current_mode == detect_mode.detect and diagnostic.enabled:
+                            diagnostic.record(dict(
+                                diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                                phase="decision_exited",
+                                attempt_count=self.__dict__.get("_detect_read_attempts", 0),
+                                read_done=self.detect_read_done,
+                                next_mode=new_mode.name,
+                                recorded_at_ms=time_ns() // 1_000_000,
+                            ), None)
+                        if diagnostic.result_enabled and (new_mode.is_result_screen() or self.current_mode.is_result_screen()):
+                            diagnostic.record_result(dict(
+                                diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                                phase="mode_transition", old_mode=self.current_mode.name, new_mode=new_mode.name,
+                                result_registered=self._result_registered,
+                                recorded_at_ms=time_ns() // 1_000_000,
+                            ), self.screen_reader)
+                    except Exception:
+                        logger.warning("Capture transition diagnostic unavailable", exc_info=True)
+                self._result_diagnostic_flags = None
                 self._on_mode_changed(self.current_mode, new_mode)
                 self.current_mode = new_mode
             if api is not None:
@@ -1027,6 +1068,7 @@ class MainWindow(MainWindowUI):
             if self.current_mode == detect_mode.select:
                 self._process_select()
             elif self.current_mode == detect_mode.detect:
+                self._detect_frame_token = token
                 self._process_detect()
             elif self.current_mode == detect_mode.play:
                 if api is not None:
@@ -1080,6 +1122,8 @@ class MainWindow(MainWindowUI):
         if new == detect_mode.detect:
             self.detect_enter_time = time.time()
             self.detect_read_done = False
+            self._detect_read_attempts = 0
+            self._detect_previous_token = None
             self.current_title = None
             self.current_diff = None
             logger.info(f"detect切り出し短期待機開始: delay={DETECT_CAPTURE_DELAY:.3f}s")
@@ -1169,13 +1213,22 @@ class MainWindow(MainWindowUI):
         if elapsed < DETECT_CAPTURE_DELAY:
             return
 
-        logger.info(f"detect読み取り開始: elapsed={elapsed:.3f}s, delay={DETECT_CAPTURE_DELAY:.3f}s")
-        image_data = self.screen_reader.read_detect_images()
-        if image_data:
-            logger.info(f"detect切り出し成功: keys={list(image_data.keys())}")
-            self._save_nowplaying_images(image_data)
-        else:
-            logger.warning("detect切り出し失敗: read_detect_images returned None")
+        token = self.__dict__.get("_detect_frame_token")
+        if token is not None and token == self.__dict__.get("_detect_previous_token"):
+            return
+        self._detect_previous_token = token
+        attempt = self.__dict__.get("_detect_read_attempts", 0) + 1
+        self._detect_read_attempts = attempt
+        logger.info(f"detect読み取り開始: attempt={attempt}, elapsed={elapsed:.3f}s, delay={DETECT_CAPTURE_DELAY:.3f}s")
+
+        image_data = None
+        if attempt == 1:
+            image_data = self.screen_reader.read_detect_images()
+            if image_data:
+                logger.info(f"detect切り出し成功: keys={list(image_data.keys())}")
+                self._save_nowplaying_images(image_data)
+            else:
+                logger.warning("detect切り出し失敗: read_detect_images returned None")
 
         api = self.__dict__.get("_developer_api_state")
         diagnostic = self.__dict__.get("_chart_detect_diagnostics")
@@ -1186,12 +1239,15 @@ class MainWindow(MainWindowUI):
         diff = data.get('difficulty') if data else None
         available = bool(title and diff is not None)
         api_supported = available and data.get("difficulty_hash_matched") is not False
-        self.detect_read_done = True
-        if available:
+        # The first frame after the delay can still be dim or animating.
+        # Retry only on this decision screen, without inheriting select data.
+        self.detect_read_done = bool(api_supported or api is None or attempt >= 3)
+        if available and (attempt == 1 or api_supported):
             self.current_title = title
             self.current_diff = diff
         info = self.song_database.get_song_info(title) if available else None
         level = info.get_level(diff) if info else None
+        sequence_before = api.sequences["select"] if evidence is not None and api is not None else None
         if api is not None:
             if api_supported:
                 api.selection(title, diff, level, source="detect")
@@ -1199,10 +1255,25 @@ class MainWindow(MainWindowUI):
                 api.selection(source="detect")
         if evidence is not None:
             try:
-                spout = self.obs_manager.is_spout_capture()
+                if diagnostic.extended:
+                    evidence.update(diagnostic.capture_context(self.obs_manager, self.screen_reader))
+                    metrics, marker_crops = self.screen_reader.capture_diagnostic_regions()
+                    evidence.update(metrics)
+                else:
+                    marker_crops = {}
+                    spout = self.obs_manager.is_spout_capture()
+                    evidence.update(
+                        frame_token=self.obs_manager.capture_sample if spout else None,
+                        sampled_at=self.obs_manager.capture_sample_at if spout else None,
+                    )
                 evidence.update(
-                    frame_token=self.obs_manager.capture_sample if spout else None,
-                    sampled_at=self.obs_manager.capture_sample_at if spout else None,
+                    phase="decision_attempt",
+                    attempt=attempt,
+                    reason=("read_failed" if not data else
+                            "badge_unmatched" if data.get("difficulty_hash_matched") is False else
+                            "title_not_found" if not title else
+                            "difficulty_missing" if diff is None else
+                            "level_not_found" if level is None else "matched"),
                     recorded_at_ms=time.time_ns() // 1_000_000,
                     detect_elapsed_ms=round(elapsed * 1000),
                     detect_delay_ms=round(DETECT_CAPTURE_DELAY * 1000),
@@ -1211,13 +1282,19 @@ class MainWindow(MainWindowUI):
                     legacy_db_level=level,
                     api_allowed=bool(api_supported),
                     api_select_sequence=api.sequences["select"] if api is not None else None,
+                    api_select_changed=api.sequences["select"] != sequence_before if api is not None else None,
                 )
-                diagnostic.record(evidence, data or image_data)
+                diagnostic.record(evidence, {**(data or image_data or {}), **marker_crops})
             except Exception:
                 logger.warning("Chart decision diagnostic metadata unavailable", exc_info=True)
         logger.info(f"detect認識結果: title={title!r}, difficulty={diff}")
         if not available:
             logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
+            return
+
+        # Keep the existing legacy first-read display. Avoid repeating side
+        # effects for successive misses; a supported retry may correct it.
+        if attempt > 1 and not api_supported:
             return
 
         # OBSテキストに曲情報を書く
@@ -1296,6 +1373,24 @@ class MainWindow(MainWindowUI):
         observed_key = self._result_data_key(detected)
         stable = (detected.get('score') is not None and detected.get('lamp') is not None
                   and observed_key == self.result_data_pre)
+        diagnostic = self.__dict__.get("_chart_detect_diagnostics")
+        if diagnostic is not None and diagnostic.result_enabled:
+            # Record when the OCR stage changes, not every frame.
+            flags = (self.current_mode.name, bool(data), bool(detected.get("title")),
+                     detected.get("score") is not None, detected.get("exscore") is not None,
+                     detected.get("lamp") is not None, stable)
+            if flags != self.__dict__.get("_result_diagnostic_flags"):
+                self._result_diagnostic_flags = flags
+                try:
+                    diagnostic.record_result(dict(
+                        diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                        phase="result_read", new_mode=self.current_mode.name,
+                        read=flags[1], title_identified=flags[2], score_read=flags[3],
+                        ex_score_read=flags[4], lamp_read=flags[5], stable=stable,
+                        recorded_at_ms=time_ns() // 1_000_000,
+                    ), self.screen_reader)
+                except Exception:
+                    logger.warning("Result read diagnostic unavailable", exc_info=True)
         # Preserve only the identity of the already handled result, not its
         # candidate, timestamp or image links. After an input change the new
         # input must independently recognize the same chart on two frames.
