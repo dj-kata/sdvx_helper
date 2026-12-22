@@ -1,6 +1,6 @@
 """Check R27 with the committed badge template and anonymized synthetic pixels."""
 import ast
-from collections import deque
+from collections import Counter, deque
 import json
 import os
 from pathlib import Path
@@ -441,6 +441,45 @@ class ChartDetectDiagnosticsTests(unittest.TestCase):
             self.assertEqual(rows[-1]["new_mode"], "result_exscore")
             self.assertEqual(rows[-1]["departure_elapsed_ms"], 10299)
             self.assertIsNone(diag._terminal_at)
+
+    def test_terminal_sampling_keeps_result_for_two_long_runs_after_retry(self):
+        from src.chart_detect_diagnostics import MAX_TERMINAL_FRAMES
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            diag = ChartDetectDiagnostics(path, extended=True)
+            manager = NS(is_spout_capture=lambda: False, is_direct_capture=lambda: True)
+            reader = Mock(normalization_evidence={})
+            reader.terminal_diagnostic_regions.return_value = ({}, {})
+            # Retry/animation mode churn must not exhaust the whole session cap.
+            diag.observe_terminal(manager, reader, "detect", "play", 0.0)
+            diag.observe_terminal(manager, reader, "play", "init", 1.0)
+            mode = "init"
+            for tick in range(11, 140):
+                target = "play" if mode == "init" else "init"
+                diag.observe_terminal(manager, reader, mode, target, tick / 10)
+                mode = target
+            for index, start in enumerate((20, 50)):
+                diag.observe_terminal(manager, reader, "init", "select", start)
+                diag.observe_terminal(manager, reader, "detect", "play", start + .2)
+                diag.observe_terminal(manager, reader, "play", "init", start + 1)
+                for tick in range(11, 145):
+                    mode = "play" if 25 <= tick < 47 else "init"
+                    old = ("init" if tick == 25 else "play" if tick == 47 else mode)
+                    diag.observe_terminal(manager, reader, old, mode, start + tick / 10)
+                result = "result" if index == 0 else "result_exscore"
+                diag.observe_terminal(manager, reader, "init", result, start + 14.5)
+            rows = [json.loads(line) for line in (path / "terminal-detect/frames.jsonl").read_text().splitlines()]
+            self.assertLessEqual(len(rows), MAX_TERMINAL_FRAMES)
+            counts = Counter(row["episode"] for row in rows)
+            self.assertEqual(set(counts), {1, 2, 3})
+            self.assertTrue(all(count <= 16 for count in counts.values()))
+            results = [row for row in rows if row["new_mode"] in ("result", "result_exscore")]
+            self.assertEqual([row["new_mode"] for row in results], ["result", "result_exscore"])
+            self.assertEqual([row["departure_elapsed_ms"] for row in results], [13500, 13500])
+            self.assertEqual(sum(row["phase"] == "before_departure" for row in rows), 3)
+            for start in (20, 50):
+                self.assertTrue(any(row["old_mode"] != row["new_mode"] and
+                                    start + 2 < row["monotonic"] < start + 5 for row in rows))
 
     def test_disabled_unless_explicit_environment(self):
         with patch.dict(os.environ, {}, clear=True):

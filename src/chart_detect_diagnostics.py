@@ -12,6 +12,12 @@ MAX_DECISIONS = 32
 MAX_RESULT_FRAMES = 24
 MAX_TERMINAL_FRAMES = 64
 TERMINAL_INTERVAL = 0.35
+TERMINAL_LATE_INTERVAL = 1.75
+# At most 16 frames per departure: rolling before, initial leave, five
+# intermediate transitions, eight periodic samples, and actual result.
+# Keep temporal coverage while reserving space for subsequent plays/retries.
+MAX_TERMINAL_PERIODIC = 8
+MAX_TERMINAL_MODE_CHANGES = 5
 TERMINAL_WINDOW = 15.0  # diagnostic-only; API correlation remains 10 seconds
 
 
@@ -33,6 +39,9 @@ class ChartDetectDiagnostics:
         self._terminal_last_sample = None
         self._terminal_last_token = None
         self._terminal_before = None
+        self._terminal_episode = 0
+        self._terminal_periodic = 0
+        self._terminal_mode_changes = 0
         self.failed = False
         self.extended = extended
 
@@ -74,8 +83,11 @@ class ChartDetectDiagnostics:
         entered = self._terminal_at is None and old_mode == "play" and new_mode != "play"
         if entered:
             self._terminal_at = now
+            self._terminal_episode += 1
+            self._terminal_periodic = self._terminal_mode_changes = 0
             if self._terminal_before is not None:
-                self._write_terminal(*self._terminal_before)
+                before, crops = self._terminal_before
+                self._write_terminal(dict(before, episode=self._terminal_episode), crops)
             self._terminal_before = None
         if self._terminal_at is not None and now - self._terminal_at > TERMINAL_WINDOW:
             self._terminal_at = None
@@ -83,9 +95,23 @@ class ChartDetectDiagnostics:
         if self._terminal_at is None and new_mode != "play":
             return
         mode_changed = old_mode != new_mode
-        if (not entered and not mode_changed and self._terminal_last_sample is not None
-                and now - self._terminal_last_sample < TERMINAL_INTERVAL):
-            return
+        result = new_mode in ("result", "result_exscore")
+        if not entered and not result:
+            if mode_changed and self._terminal_at is not None:
+                if self._terminal_mode_changes >= MAX_TERMINAL_MODE_CHANGES:
+                    return
+                self._terminal_mode_changes += 1
+            elif not mode_changed:
+                interval = TERMINAL_INTERVAL
+                if self._terminal_at is not None:
+                    if self._terminal_periodic >= MAX_TERMINAL_PERIODIC:
+                        return
+                    if self._terminal_periodic >= 2:
+                        interval = TERMINAL_LATE_INTERVAL
+                if self._terminal_last_sample is not None and now - self._terminal_last_sample < interval:
+                    return
+                if self._terminal_at is not None:
+                    self._terminal_periodic += 1
         self._terminal_last_sample = now
         metrics, crops = reader.terminal_diagnostic_regions()
         evidence = dict(context, **metrics, old_mode=old_mode, new_mode=new_mode,
@@ -96,8 +122,8 @@ class ChartDetectDiagnostics:
         if self._terminal_at is None:
             self._terminal_before = (evidence, crops)
         else:
-            self._write_terminal(evidence, crops)
-            if new_mode in ("result", "result_exscore"):
+            self._write_terminal(dict(evidence, episode=self._terminal_episode), crops)
+            if result:
                 self._terminal_at = None
 
     def _write_terminal(self, evidence, crops):
