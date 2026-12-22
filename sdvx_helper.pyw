@@ -970,7 +970,11 @@ class MainWindow(MainWindowUI):
             elif self.current_mode == detect_mode.detect:
                 self._process_detect()
             elif self.current_mode.is_result_screen():
-                self._process_result()
+                # A cached Spout frame can outlive a timer tick. It must
+                # never count as a second OCR observation of the result.
+                if token is None or token != self._result_spout_token:
+                    self._result_spout_token = token
+                    self._process_result()
 
         except Exception:
             logger.error(f"メインループエラー:\n{traceback.format_exc()}")
@@ -1030,6 +1034,7 @@ class MainWindow(MainWindowUI):
 
     def _reset_result_capture(self):
         """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
+        self._result_spout_token = None
         self.result_timestamp: int | None = None
         self.result_data_pre: tuple | None = None
         self._result_registered = False
@@ -1228,6 +1233,7 @@ class MainWindow(MainWindowUI):
                 self._result_registered = True
                 return
 
+        cached_current_frame = False
         # Do not create another image before deciding if the changed source
         # is only looking at the already handled result.
         if ((handled_key is None or stable) and self.config.result_image_cache_enabled
@@ -1248,6 +1254,7 @@ class MainWindow(MainWindowUI):
                         screen, crop=self.config.autosave_result_info_area_only,
                     ),
                 )
+                cached_current_frame = self._session_result_image_id is not None
         if not data:
             self.result_data_pre = None
             return
@@ -1328,7 +1335,8 @@ class MainWindow(MainWindowUI):
             rows = self._result_rival_rows(result)
             prepared = (
                 prepare_result_image(screen, crop=self.config.autosave_result_info_area_only, rival_rows=rows)
-                if rows and screen is not None else None
+                if screen is not None and (rows or self._result_spout_token is not None and not cached_current_frame)
+                else None
             )
             self.result_database.update_session_result_image(self._session_result_image_id, result, prepared)
 
