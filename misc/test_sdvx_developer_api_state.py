@@ -143,7 +143,8 @@ def result_hook(source):
 
 class AppSaveHookTests(unittest.TestCase):
     def run_result(self, enable, *, duplicate=False, fail=False, state=None,
-                   stale_at=None, mode=detect_mode.result, retry_after_failure=False):
+                   stale_at=None, mode=detect_mode.result, retry_after_failure=False,
+                   pending_flicker=False):
         class FixedDatetime(datetime.datetime):
             @classmethod
             def now(cls, tz=None):
@@ -173,11 +174,25 @@ class AppSaveHookTests(unittest.TestCase):
             s = state if state is not None else DeveloperApiState(Sink())
             w._developer_api_state = s if enable else None
             if enable:
-                tick(s, "play", 0, token=(1, 1))
+                if pending_flicker:
+                    tick(s, "detect", 0, token=(1, 0))
+                    s.selection("Test", difficulty.maximum, 19, "detect")
+                    tick(s, "play", .1, token=(1, 1))
+                else:
+                    tick(s, "play", 0, token=(1, 1))
                 tick(s, mode.name, .25, token=(1, 2))
             hook = result_hook((ROOT/"sdvx_helper.pyw").read_text(encoding="utf-8"))
             try:
                 hook(w)
+                if pending_flicker:
+                    tick(s, "init", .469, token=(1, 3))
+                    # The app discards the previous two-frame vote, even
+                    # when API pending context remains valid.
+                    w.result_data_pre = None
+                    tick(s, "init", 1.3, token=(1, 4))
+                    tick(s, mode.name, 1.999, token=(1, 5))
+                    hook(w)
+                    self.assertEqual(len(list(db.db.get_all_personal_results())), 0)
                 if stale_at is not None and enable:
                     s.frame(True, (1, 2), sampled_at=.25, now=.25 + stale_at)
                     s.transition(mode.name, now=.25 + stale_at)
@@ -257,6 +272,38 @@ class LiveSavedResultTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.to_thread(server.stop, 3))
             self.assertIsNone(server.bound_port)
 
+
+    async def test_pending_flicker_keeps_play_only_after_sqlite_and_title_evidence(self):
+        server = DeveloperApiServer(0)
+        state = DeveloperApiState(server)
+        server.start(state.initial())
+        try:
+            async with asyncio.timeout(6):
+                while not server.bound_port:
+                    await asyncio.sleep(.01)
+                url = f"ws://127.0.0.1:{server.bound_port}/api/v1?topics=result"
+                async with connect(url, proxy=None) as peer:
+                    async def receive():
+                        return json.loads(await peer.recv())
+                    self.assertEqual((await receive())["data"]["status"], "inactive")
+                    on = AppSaveHookTests().run_result(True, state=state, pending_flicker=True)
+                    self.assertEqual(len(on[0]), 1)
+                    first = await receive()
+                    self.assertEqual(first["data"]["status"], "pending")
+                    self.assertIsNotNone(first["play_id"])
+                    self.assertEqual((await receive())["data"]["status"], "inactive")
+                    second = await receive()
+                    self.assertEqual((second["data"]["status"], second["play_id"]), ("pending", None))
+                    final = await receive()
+                    self.assertEqual(final["data"]["status"], "confirmed")
+                    self.assertEqual(final["play_id"], first["play_id"])
+                    self.assertTrue(final["data"]["chart_changed"])
+                    self.assertEqual((final["data"]["music"]["difficulty"], final["data"]["score"]),
+                                     ("EXH", on[0][0]["score"]))
+                async with connect(url, proxy=None) as peer:
+                    self.assertEqual(json.loads(await peer.recv()), final)
+        finally:
+            self.assertTrue(await asyncio.to_thread(server.stop, 3))
 
     async def test_registered_while_capture_stale_matches_sqlite_and_reconnects(self):
         helper = AppSaveHookTests()

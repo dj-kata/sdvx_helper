@@ -485,7 +485,7 @@ class ScreenReader:
     # ─── ハッシュ最近傍マッチ ────────────────────────────────────────────────
 
     @staticmethod
-    def _match_hash(img: Image.Image, rect: tuple, candidates: list[tuple]) -> any:
+    def _match_hash(img: Image.Image, rect: tuple, candidates: list[tuple], *, distances=None) -> any:
         """candidates = [(template_hash, return_value), ...] から最近傍を返す。
         どれも Hamming 距離 10 未満に一致しなければ None。
         """
@@ -496,6 +496,8 @@ class ScreenReader:
             if tmpl is None:
                 continue
             d = abs(tmpl - h)
+            if distances is not None:
+                distances[val.name] = int(d)
             if d < min_dist:
                 min_dist = d
                 result = val
@@ -593,13 +595,16 @@ class ScreenReader:
         """detect画面（楽曲情報）の難易度バッジから難易度を判定する。
         NOV/ADV/EXH は HASH_DIFFICULTY と比較。一致しなければ MXM (APPEND) とみなす。
         """
+        match = self._match_detect_difficulty(img)
+        return match if match is not None else difficulty.maximum
+
+    def _match_detect_difficulty(self, img: Image.Image, *, distances=None) -> difficulty | None:
         candidates = [
             (HASH_DIFFICULTY.get("nov"), difficulty.novice),
             (HASH_DIFFICULTY.get("adv"), difficulty.advanced),
             (HASH_DIFFICULTY.get("exh"), difficulty.exhaust),
         ]
-        result = self._match_hash(img, RECT_INFO_DIFF, candidates)
-        return result if result is not None else difficulty.maximum
+        return self._match_hash(img, RECT_INFO_DIFF, candidates, distances=distances)
 
     def _read_difficulty_from_result(self, img: Image.Image) -> difficulty:
         """リザルト画面の難易度バッジからRGB合計値で難易度を判定する。
@@ -712,7 +717,7 @@ class ScreenReader:
             logger.error(f"read_detect_images 失敗:\n{traceback.format_exc()}")
             return None
 
-    def read_from_detect(self) -> Optional[dict]:
+    def read_from_detect(self, *, diagnostics: dict | None = None) -> Optional[dict]:
         """detect画面（楽曲情報）から情報を読み取る。
 
         Returns:
@@ -725,7 +730,17 @@ class ScreenReader:
         try:
             img = self._img
             data = self.read_detect_images() or {}
-            diff = self._read_difficulty_from_detect(img)
+            distances = {} if diagnostics is not None else None
+            match = self._match_detect_difficulty(img, distances=distances)
+            diff = match if match is not None else difficulty.maximum
+            if diagnostics is not None:
+                diagnostics.update(
+                    hash_distances=distances,
+                    hash_match=getattr(match, "name", None),
+                    jacket_lookup_difficulty=diff.name,
+                    badge_box=RECT_INFO_DIFF,
+                    level_box=RECT_INFO_LV,
+                )
             jacket_img = data.get("jacket_img") or img.crop(RECT_INFO_JACKET)
             title = self._song_db.identify_jacket(jacket_img, diff)
             diff = self._normalize_detected_difficulty(title, diff)
@@ -734,6 +749,10 @@ class ScreenReader:
                 {
                     "title": title,
                     "difficulty": diff,
+                    # Legacy GUI/jacket/fallback policy is unchanged. The
+                    # developer API must not treat its unmatched MXM default
+                    # or a DB substitution as recognition of the shown badge.
+                    "difficulty_hash_matched": match is not None,
                     "jacket_img": jacket_img,
                 }
             )

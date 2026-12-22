@@ -8,8 +8,9 @@ R9 capture calibration is opt-in; no geometry or thresholds are enabled by defau
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -101,6 +102,7 @@ class PlayScoreCalibration:
     score: ModeLayout
     ex_score: ModeLayout
     min_mode_margin: int
+    sha256: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_json(cls, path: str | Path) -> PlayScoreCalibration:
@@ -137,7 +139,7 @@ class PlayScoreCalibration:
         return cls(
             layouts["score"],
             layouts["ex_score"],
-            _integer(root["min_mode_margin"], 1, 64, "min_mode_margin"),
+            _integer(root["min_mode_margin"], 1, 64, "min_mode_margin"), sha256(text).hexdigest(),
         )
 
 
