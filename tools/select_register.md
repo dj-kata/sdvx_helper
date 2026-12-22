@@ -2,18 +2,18 @@
 
 リポジトリ直下から実行する。収集元と作業先はリポジトリ外の別フォルダーに置く。
 作業先は一人ずつ分け、同時に書き込まない。信頼済みの同じ resources/musiclistv2.sdvxh を全員が使う。
-本体による読込や配布は行わない。
+通常版の出力は[shadowモード](select_shadow.md)で明示的に指定した場合に本体が読み込む。自動配布は行わない。
 
 ## Windows PowerShell での合成デモ
 
-.env の WUV に Windows 版 uv のパスを指定する。毎回新しい一時フォルダーを使う。
+.env の WUV に Windows 版 uv のパスを指定する。毎回新しい一時フォルダーを使う。ここではPillowだけで動く登録用テストを実行する。全テストはプロジェクト依存を導入した環境で `python -m unittest discover -s tests` を実行する。
 
 ```powershell
 $uv = ((Get-Content .env | Where-Object { $_ -match '^WUV=' }) -split '=',2)[1].Trim().Trim('"').Trim("'")
 function Invoke-SelectPython { & $uv run --no-project --python 3.12 --with pillow==13.0.0 python @args
   if ($LASTEXITCODE) { throw "registration failed" }
 }
-Invoke-SelectPython -m unittest discover -s tests
+Invoke-SelectPython -m unittest tests.test_select_register tests.test_pr62_review tests.test_pr62_recheck
 $d = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 Invoke-SelectPython -m tests.test_select_register $d
 Get-Content "$d/a_work/missing.json" -Encoding UTF8 | Select-Object -First 10
@@ -92,7 +92,7 @@ UTF-8 JSON に画面、方式、マスタファイルの SHA-256、データ版 
 
 - local_approvals.json は作業先専用の通常承認履歴。撮影フォルダーの相対パスごとに譜面キーと確認時の全PNGの digest を記録する。曲名画像の補完後は古い決定をいったん外して再走査し、新しい digest で再確認する。同じキーなら1件のまま、異なるキーなら停止する。別の撮影は別の相対パスに置く。配布・提出しない。同じ画像の割当変更や rejected 等への明示的な変更では、以前の承認を残したまま停止する。決定を省略しても撤回されない。別の撮影元による同曲別枠の一致は許容する。
 - 訂正時は旧作業先一式を保管し、新規作業先で再走査する。正しい決定と例外だけを再確認し、外部の提出物を再統合する。誤承認を含む旧 addon.json は再投入しない。旧版などで通常登録の履歴がない場合も、手元の決定や例外を加える前に同じ手順で再構築する。
-- 同じ画面・表示条件・見本でグループ名が違っても、種別、候補曲集合、未収集候補の有無が食い違えば停止する。エラーの両グループ名と kind、songs、incomplete を確認する。別条件の見本や意味の同じ再提出は共存できる。
+- 同じ画面・表示条件・見本でグループ名が違っても、種別、候補曲集合、未収集候補の有無が食い違えば停止する。エラーの両グループ名と kind、songs、incomplete を確認する。all はすべての地域と重なるため、地域別の定義とも照合する。別地域同士や意味の同じ再提出は共存できる。
 - review.html と review.json の status は画像の判断、merged_status は割当先の今回の統合結果。承認した画像でも譜面が conflict なら reason を確認する。exceptions には画像が属する全グループを表示する。集計は今回の試行分で、競合時の addon.json は最後の正常版のまま。初回失敗時は作成されない。入力形式の不備などで集計前に停止した場合は、前回の確認表が残り得る。
 
 

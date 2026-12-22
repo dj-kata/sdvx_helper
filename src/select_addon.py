@@ -3,6 +3,7 @@
 import json
 import re
 from hashlib import sha256
+from itertools import combinations
 
 SLOTS = {"nov": "novice", "adv": "advanced", "exh": "exhaust", "APPEND": "maximum"}
 
@@ -34,7 +35,11 @@ def unique(pairs):
 
 
 def read(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+    return parse(path.read_bytes())
+
+
+def parse(payload: bytes):
+    return json.loads(payload.decode("utf-8-sig"), object_pairs_hook=unique)
 
 
 def require(condition, message):
@@ -87,22 +92,32 @@ def validate(data, header, charts):
 
 
 def exception_errors(screen, groups):
+    # Index by sample first so an all-region definition is checked against
+    # every overlapping regional rule, regardless of submission order.
     owners = {}
-    errors = {}
     for name, group in groups.items():
         for sample in group["samples"]:
-            key = (screen, group["condition"], sample)
-            owner = owners.setdefault(key, name)
-            fields = different_fields(groups[owner], group)
+            owners.setdefault(sample, set()).add(name)
+    errors = {}
+    for names in owners.values():
+        for owner, name in combinations(sorted(names), 2):
+            left, right = groups[owner], groups[name]
+            conditions = {left["condition"], right["condition"]}
+            if len(conditions) > 1 and "all" not in conditions:
+                continue
+            fields = different_fields(left, right, compare_condition=False)
             if fields:
-                reason = f"{screen}/{group['condition']} {owner} / {name}: {', '.join(fields)}"
+                scope = "/".join(sorted(conditions))
+                reason = f"{screen}/{scope} {owner} / {name}: {', '.join(fields)}"
                 for label in (owner, name):
                     errors.setdefault(label, []).append(reason)
     return errors
 
 
-def different_fields(left, right):
-    fields = [k for k in ("kind", "condition", "incomplete") if left[k] != right[k]]
+def different_fields(left, right, *, compare_condition=True):
+    fields = [k for k in ("kind", "incomplete") if left[k] != right[k]]
+    if compare_condition and left["condition"] != right["condition"]:
+        fields.append("condition")
     if set(left["songs"]) != set(right["songs"]):
         fields.append("songs")
     return fields

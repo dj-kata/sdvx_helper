@@ -10,7 +10,7 @@ from pathlib import Path
 from time import perf_counter_ns
 
 from src.funcs import calc_chart_id
-from src.select_addon import catalog, exception_errors, read, require, validate
+from src.select_addon import catalog, exception_errors, parse, require, validate
 from src.select_ahash16 import ALGORITHM, select_hash
 
 # Diagnostic flags only. Neither defines a cutoff for accepting a song.
@@ -35,7 +35,8 @@ def rank(scores):
 
 class Shadow:
     def __init__(self, master, titles, path, condition):
-        data = read(path)
+        payload = path.read_bytes()
+        data = parse(payload)
         self.header = {
             "master": master,
             "screen": "select",
@@ -44,6 +45,7 @@ class Shadow:
         }
         charts = catalog(titles)
         validate(data, self.header, charts)
+        self.header["addon_sha256"] = sha256(payload).hexdigest()
         groups = data["exceptions"]
         require(not exception_errors("select", groups), "conflicting exceptions")
         self.condition = condition
@@ -126,6 +128,7 @@ class Shadow:
         legacy_key = calc_chart_id(title, diff)
         legacy.update(
             accepted_key=legacy_key,
+            candidate_registered=legacy["key"] in candidates if legacy["key"] else None,
             registered=legacy_key in candidates if legacy_key else None,
         )
         record = {

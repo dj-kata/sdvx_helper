@@ -82,7 +82,7 @@ class SelectComparison(unittest.TestCase):
         shadow = self.enable()
         self.assertIsNone(shadow.log)
         with (
-            patch("src.select_shadow.read", side_effect=AssertionError),
+            patch.object(Path, "read_bytes", side_effect=AssertionError),
             patch(
                 "src.songinfo.imagehash.average_hash", wraps=imagehash.average_hash
             ) as fn,
@@ -125,6 +125,12 @@ class SelectComparison(unittest.TestCase):
         self.assertEqual(shadow.last["legacy"]["distance"], 10)
         self.assertEqual(shadow.last["legacy"]["gap"], 0)
         self.assertEqual(shadow.last["legacy_reason"], "threshold")
+        self.assertIsNone(shadow.last["legacy"]["registered"])
+        self.assertTrue(shadow.last["legacy"]["candidate_registered"])
+        self.data["normal"].pop(self.keys[0])
+        shadow = self.enable()
+        self.assertIsNone(self.reader.read_from_select()["title"])
+        self.assertFalse(shadow.last["legacy"]["candidate_registered"])
         self.assertEqual(shadow.last["shadow"]["distance"], 0)
 
     def test_tie_and_exceptions(self):
