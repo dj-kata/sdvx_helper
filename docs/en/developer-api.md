@@ -80,7 +80,7 @@ When capture remains continuous and a play screen returns after at least two sec
 
 Decision-screen retries for the API do not change legacy result fallback, OBS display or notifications. With the API disabled, only the original first read runs. The ten-second deadline starts at the first departure and is not extended by a transient return. A result beyond that deadline may still be saved and confirmed, but with play_id=null.
 
-A held score jump is not accepted just because time passes while the reading stays flat or fluctuates slightly. A misread within the allowed range can still be published temporarily. Use saved results for final scores in both modes.
+A held score jump is not accepted just because time passes while the reading stays flat or fluctuates slightly. This also applies during an ambiguous play-screen return: the original allowance is retained, and resuming on valid growth in one field does not release an outstanding jump in the other. A misread within the allowed range can still be published temporarily. Use saved results for final scores in both modes.
 
 When live recognition is available, show the standard score only for `active && score_valid` and EX only for `active && ex_score_valid`. `valid` is true only when both are valid. `score_display` describes the large number on screen, never the meaning of `score` (standard) or `ex_score` (EX). Scores are integers; a detected zero is not `null`. `observed_at_ms` is the capture time of a valid observation in Unix milliseconds, not refreshed by replay or a heartbeat.
 
