@@ -73,6 +73,9 @@ from src.define import (
     HASH_LAMP,
     HASH_GAUGE,
     HASH_DIFFICULTY,
+    HASH_DETECT_EXHAUST_FULL,
+    HASH_DETECT_SHARP_BADGES,
+    DETECT_SHARP_BADGE_MIN_LUMA_STD,
     HASH_SELECT_LAMP,
     HASH_HAS_EXSCORE,
     HASH_RESULT_MODE_SCORE,
@@ -143,7 +146,7 @@ class ScreenReader:
 
     # ─── 画像更新・向き検出 ────────────────────────────────────────────────────
 
-    def update_screen(self, img: Image.Image) -> None:
+    def update_screen(self, img: Image.Image, *, diagnostics=False) -> None:
         """OBSから受け取った生画像をセットし、回転補正を適用する。
 
         向きが未設定の場合や連続失敗が閾値を超えた場合に自動検出を実行する。
@@ -154,9 +157,11 @@ class ScreenReader:
                 self._orientation = detected
                 self._fail_count = 0
 
+        evidence = {} if diagnostics else None
+        self._footer = None
         if self._orientation is not None:
             rotated = self._rotate_img(img, self._orientation)
-            box = self._portrait_content_box(rotated)
+            box = self._portrait_content_box(rotated, evidence)
             x1, y1, x2, y2 = box
             self.portrait_content_region = (
                 x1 / rotated.width, y1 / rotated.height,
@@ -167,15 +172,74 @@ class ScreenReader:
             self.portrait_content_region = (0.0, 0.0, 1.0, 1.0)
             self._img = img  # 向き不明でも仮セット
 
+        if diagnostics:
+            if self._orientation is not None and "aspect_box" in evidence:
+                left, top, right, bottom = evidence["aspect_box"]
+                center = (left + right) // 2
+                strip = (max(left, center-48), max(top, bottom-48), min(right, center+48), bottom)
+                self._footer = rotated.crop(strip).convert("L")
+                evidence["footer_box"] = strip
+            self.normalization_evidence = dict(
+                **evidence,
+                input_size=img.size,
+                rotation_degrees=self._orientation.rotate_angle() if self._orientation is not None else 0,
+                orientation=self._orientation.name if self._orientation is not None else None,
+                rotated_size=rotated.size if self._orientation is not None else img.size,
+                content_box=box if self._orientation is not None else (0, 0, *img.size),
+                normalized_size=self._img.size,
+            )
+
+    def capture_diagnostic_regions(self, *, result=False):
+        """Sample only decision/validation regions, not the title or game screen."""
+        if self._img is None:
+            return {}, {}
+        img = self._img
+        if result:
+            regions = dict(val0=(RECT_ONRESULT_VAL0, HASH_ONRESULT1),
+                           val1=(RECT_ONRESULT_VAL1, HASH_ONRESULT2),
+                           score_mode=(RECT_RESULT_MODE, HASH_RESULT_MODE_SCORE))
+            if ONRESULT_ENABLE_HEAD:
+                regions["heading"] = RECT_ONRESULT_HEAD, HASH_ONRESULT_HEAD
+        else:
+            regions = dict(detect_marker=(RECT_ONDETECT, HASH_ONDETECT))
+        crops = {name: img.crop(rect) for name, (rect, _) in regions.items()}
+        metrics = {
+            f"{name}_distance": int(template - imagehash.average_hash(crops[name]))
+            if template is not None else None
+            for name, (_, template) in regions.items()
+        }
+        if result and getattr(self, "_footer", None) is not None:
+            crops["footer"] = self._footer
+        if not result:
+            metrics["detect_marker_rgb_sum"] = int(np.array(crops["detect_marker"].convert("RGB")).sum())
+        return metrics, crops
+
+    def terminal_diagnostic_regions(self):
+        """Bounded play anchors and reduced central lane, never the full frame."""
+        if self._img is None:
+            return {}, {}
+        img = self._img
+        regions = dict(play0=(RECT_ONPLAY1, HASH_ONPLAY1), play1=(RECT_ONPLAY2, HASH_ONPLAY2))
+        crops = {name: img.crop(box) for name, (box, _) in regions.items()}
+        metrics = {f"{name}_distance": int(template - imagehash.average_hash(crops[name]))
+                   if template is not None else None for name, (_, template) in regions.items()}
+        if img.size == (1080, 1920):
+            # Include the central gameplay/clear animation region, avoiding
+            # the upper song title and lower player information.
+            crops["lane"] = img.crop((160, 480, 920, 1540)).resize((380, 530))
+        return metrics, crops
+
     @staticmethod
     def _rotate_img(img: Image.Image, orientation: screen_orientation) -> Image.Image:
         angle = orientation.rotate_angle()
         return img.rotate(angle, expand=True) if angle else img
 
     @staticmethod
-    def _portrait_content_box(img: Image.Image) -> tuple[int, int, int, int]:
+    def _portrait_content_box(img: Image.Image, evidence=None) -> tuple[int, int, int, int]:
         """正立画像のうち、黒帯を除いたゲーム画面の領域を返す。"""
         width, height = img.size
+        if evidence is not None:
+            evidence.update(luma_box=None, reason="native" if img.size == _EXPECTED_SIZE else "no_signal")
         if img.size != _EXPECTED_SIZE:
             arr = np.array(img.convert("L"))
             rows = np.where(arr.max(axis=1) > _BLACKBAR_LUM_TH)[0]
@@ -183,7 +247,27 @@ class ScreenReader:
             if len(rows) and len(cols):
                 x1, x2 = int(cols[0]), int(cols[-1]) + 1
                 y1, y2 = int(rows[0]), int(rows[-1]) + 1
-                if x1 > width * 0.05 or x2 < width * 0.95 or y1 > height * 0.05 or y2 < height * 0.95:
+                sides = x1 > width * 0.05 or x2 < width * 0.95
+                crop = sides or y1 > height * 0.05 or y2 < height * 0.95
+                if evidence is not None:
+                    evidence.update(luma_box=(x1, y1, x2, y2), reason="luma" if crop else "small_margins")
+                # A pillarboxed game can fade at the foot. Require independent
+                # agreement of width and top inset with a centered portrait fit.
+                # Preserve true letterboxing, including one-pixel rounding.
+                span = height - 2 * y1
+                expected_width = span * _EXPECTED_SIZE[0] / _EXPECTED_SIZE[1]
+                if sides and span > 0 and abs(x2 - x1 - expected_width) <= 1:
+                    bottom = height - y1
+                    if abs(y2 - bottom) == 1 and y1:
+                        bottom = y2
+                    fitted = (x1, y1, x2, bottom)
+                    if evidence is not None:
+                        evidence["aspect_box"] = fitted
+                    if 0 <= bottom - y2 <= span * 0.03:
+                        if evidence is not None:
+                            evidence["reason"] = "portrait_fit"
+                        return fitted
+                if crop:
                     return x1, y1, x2, y2
         return 0, 0, width, height
 
@@ -491,7 +575,7 @@ class ScreenReader:
     # ─── ハッシュ最近傍マッチ ────────────────────────────────────────────────
 
     @staticmethod
-    def _match_hash(img: Image.Image, rect: tuple, candidates: list[tuple]) -> any:
+    def _match_hash(img: Image.Image, rect: tuple, candidates: list[tuple], *, distances=None) -> any:
         """candidates = [(template_hash, return_value), ...] から最近傍を返す。
         どれも Hamming 距離 10 未満に一致しなければ None。
         """
@@ -502,6 +586,8 @@ class ScreenReader:
             if tmpl is None:
                 continue
             d = abs(tmpl - h)
+            if distances is not None:
+                distances[val] = int(d)
             if d < min_dist:
                 min_dist = d
                 result = val
@@ -599,15 +685,46 @@ class ScreenReader:
 
     def _read_difficulty_from_detect(self, img: Image.Image) -> difficulty:
         """detect画面（楽曲情報）の難易度バッジから難易度を判定する。
-        NOV/ADV/EXH は HASH_DIFFICULTY と比較。一致しなければ MXM (APPEND) とみなす。
+        NOV/ADV/EXH のバッジと比較。曲決定の EXHAUST 表記も照合する。
+        旧経路では未照合を MXM と扱うが、開発者APIは照合結果を別に確認する。
         """
+        match = self._match_detect_difficulty(img)
+        return match if match is not None else difficulty.maximum
+
+    def _match_detect_difficulty(self, img: Image.Image, *, distances=None) -> difficulty | None:
         candidates = [
-            (HASH_DIFFICULTY.get("nov"), difficulty.novice),
-            (HASH_DIFFICULTY.get("adv"), difficulty.advanced),
-            (HASH_DIFFICULTY.get("exh"), difficulty.exhaust),
+            (HASH_DIFFICULTY.get("nov"), "novice"),
+            (HASH_DIFFICULTY.get("adv"), "advanced"),
+            (HASH_DIFFICULTY.get("exh"), "exhaust"),
+            (HASH_DETECT_EXHAUST_FULL, "exhaust_full"),
         ]
-        result = self._match_hash(img, RECT_INFO_DIFF, candidates)
-        return result if result is not None else difficulty.maximum
+        variant = self._match_hash(img, RECT_INFO_DIFF, candidates, distances=distances)
+        # The existing abbreviated/Spout recognizer keeps priority. The
+        # additional native badges require two exact signatures, never a
+        # relaxed distance or a default to the fourth slot.
+        if variant is not None and distances is None:
+            return difficulty.exhaust if variant == "exhaust_full" else difficulty[variant]
+        badge = img.crop(RECT_INFO_DIFF).convert("L")
+        observed = imagehash.average_hash(badge)
+        possibilities = []
+        for name, (label, expected, edges) in HASH_DETECT_SHARP_BADGES.items():
+            distance = int(expected - observed)
+            if distances is not None:
+                distances[name] = distance
+            if distance == 0:
+                possibilities.append((label, edges))
+        if distances is not None or possibilities:
+            observed_edges = imagehash.dhash(badge)
+            if distances is not None:
+                for name, (_, _, edges) in HASH_DETECT_SHARP_BADGES.items():
+                    distances[f"{name}_edges"] = int(edges - observed_edges)
+        if variant is not None:
+            return difficulty.exhaust if variant == "exhaust_full" else difficulty[variant]
+        if possibilities and np.asarray(badge).std() >= DETECT_SHARP_BADGE_MIN_LUMA_STD:
+            matches = {label for label, edges in possibilities if edges == observed_edges}
+            if len(matches) == 1:
+                return difficulty[matches.pop()]
+        return None
 
     def _read_difficulty_from_result(self, img: Image.Image) -> difficulty:
         """リザルト画面の難易度バッジからRGB合計値で難易度を判定する。
@@ -732,7 +849,7 @@ class ScreenReader:
             logger.error(f"read_detect_images 失敗:\n{traceback.format_exc()}")
             return None
 
-    def read_from_detect(self) -> Optional[dict]:
+    def read_from_detect(self, *, diagnostics: dict | None = None) -> Optional[dict]:
         """detect画面（楽曲情報）から情報を読み取る。
 
         Returns:
@@ -745,15 +862,30 @@ class ScreenReader:
         try:
             img = self._img
             data = self.read_detect_images() or {}
-            diff = self._read_difficulty_from_detect(img)
+            distances = {} if diagnostics is not None else None
+            match = self._match_detect_difficulty(img, distances=distances)
+            diff = match if match is not None else difficulty.maximum
+            if diagnostics is not None:
+                diagnostics.update(
+                    hash_distances=distances,
+                    hash_match=getattr(match, "name", None),
+                    jacket_lookup_difficulty=diff.name,
+                    badge_box=RECT_INFO_DIFF,
+                    level_box=RECT_INFO_LV,
+                )
             jacket_img = data.get("jacket_img") or img.crop(RECT_INFO_JACKET)
             title = self._song_db.identify_jacket(jacket_img, diff)
-            diff = self._normalize_detected_difficulty(title, diff)
+            if match is None:
+                diff = self._normalize_detected_difficulty(title, diff)
             logger.info(f"read_from_detect: difficulty={diff}, title={title!r}")
             data.update(
                 {
                     "title": title,
                     "difficulty": diff,
+                    # Legacy GUI/jacket/fallback policy is unchanged. The
+                    # developer API must not treat its unmatched MXM default
+                    # or a DB substitution as recognition of the shown badge.
+                    "difficulty_hash_matched": match is not None,
                     "jacket_img": jacket_img,
                 }
             )

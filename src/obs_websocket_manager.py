@@ -469,12 +469,15 @@ class OBSWebSocketManager(QObject):
         self.client.set_input_settings(source, {'text': text}, True)
         return True
     
-    def screenshot(self):
+    def screenshot(self, *, track_sample=False):
         """設定された方式のキャプチャをself.screenに格納 (PIL Image)"""
         if self.is_spout_capture():
             from PIL import Image
 
-            frame = self.spout_capture.get_latest_frame()
+            if track_sample:
+                frame, self.capture_sample, self.capture_sample_at = self.spout_capture.latest_sample()
+            else:
+                frame = self.spout_capture.get_latest_frame()
             self.screen = Image.fromarray(frame) if frame is not None else None
             return
         if self.is_direct_capture():

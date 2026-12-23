@@ -35,6 +35,8 @@ class SpoutCapture:
         self._last_status = None
         self._connected = False
         self._latest_frame = None
+        self._generation = self._sequence = 0
+        self._sample_at = None
         self._surface = None
 
     @staticmethod
@@ -101,6 +103,11 @@ class SpoutCapture:
     def get_latest_frame(self):
         with self._lock:
             return self._latest_frame
+
+    def latest_sample(self):
+        """Return the same cached frame with capture identity, without another read."""
+        with self._lock:
+            return self._latest_frame, (self._generation, self._sequence), self._sample_at
 
     @property
     def is_connected(self):
@@ -226,7 +233,9 @@ class SpoutCapture:
                         connected = is_connected
                         with self._lock:
                             self._connected = connected
-                            if not connected:
+                            if connected:
+                                self._generation += 1
+                            else:
                                 self._latest_frame = None
                         if connected:
                             last_receive_at = time.monotonic()
@@ -310,6 +319,8 @@ class SpoutCapture:
                         rgb = np.ascontiguousarray(pixels[:, :, :3])
                         with self._lock:
                             self._latest_frame = rgb
+                            self._sequence += 1
+                            self._sample_at = now
                         last_read_at = now
 
                     receiver.waitFrameSync(self._sender_name, 16)

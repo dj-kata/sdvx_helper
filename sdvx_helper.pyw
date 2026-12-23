@@ -6,8 +6,10 @@ OBS連携による自動リザルト保存アプリケーション
 import sys
 import base64
 import datetime
+from copy import deepcopy
 import io
 import traceback
+from time import monotonic, time_ns
 import os
 from pathlib import Path
 
@@ -21,7 +23,9 @@ try:
 except ImportError:
     KEYBOARD_AVAILABLE = False
 
-from src.config import Config
+from src.capture_identity import capture_input_key
+from src.chart_detect_diagnostics import ChartDetectDiagnostics
+from src.config import Config, DEVELOPER_API_CONFIG_KEYS
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
 from src.obs_websocket_manager import OBSWebSocketManager
@@ -142,6 +146,11 @@ class MainWindow(MainWindowUI):
 
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
+        self._developer_api_state = None
+        self._developer_api_server = None
+        self._developer_api_timer = None
+        self._developer_api_port = None
+        self._developer_api_closing = False
         self._start_time: int = int(datetime.datetime.now().timestamp())
         self.result_database.mobile_receipt_start_time = self.start_time_with_offset
         self.play_count: int = 0
@@ -154,9 +163,13 @@ class MainWindow(MainWindowUI):
         # 状態変数
         self.detect_enter_time: float = 0.0   # detect状態に入った時刻
         self.detect_read_done: bool = False    # detect読み取り済みフラグ
+        self._chart_detect_diagnostics = ChartDetectDiagnostics.from_environment()
         self.current_title: str | None = None  # detect/selectで確定した曲タイトル
         self.current_diff = None               # detect/selectで確定した難易度
         self._last_select_cursong_key = None   # 選曲画面から最後に履歴表示へ配信した譜面
+        self._result_capture_input_key = capture_input_key(self.config)
+        self._last_handled_result_key: tuple | None = None
+        self._result_spout_generation = None
         self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
@@ -189,6 +202,8 @@ class MainWindow(MainWindowUI):
 
         # OBSトリガー: アプリ起動時
         self._execute_obs_triggers('app_start')
+
+        self._sync_developer_api()
 
         # メインループ (100ms)
         self.main_timer = QTimer()
@@ -657,6 +672,7 @@ class MainWindow(MainWindowUI):
 
     def open_config_dialog(self):
         """設定ダイアログを開く"""
+        previous_config = deepcopy(vars(self.config))
         dialog = ConfigDialog(self.config, self.result_database,
                               rival_manager=self.rival_manager,
                               portal_manager=self.portal_manager,
@@ -664,24 +680,26 @@ class MainWindow(MainWindowUI):
         dialog.result_images_import_requested.connect(self._on_result_images_imported)
         dialog.import_finished.connect(self._on_any_data_imported)
         if dialog.exec():
-            self._apply_config_changes()
+            legacy_applied = self._apply_config_changes(previous_config)
             # トークンが更新された場合は楽曲マスタを再取得
-            if self.config.portal_token and not self.portal_manager.master_db:
+            if legacy_applied and self.config.portal_token and not self.portal_manager.master_db:
                 self._portal_fetch_musiclist()
             self.statusBar().showMessage("設定を更新しました", 3000)
 
     def open_obs_dialog(self):
         """OBS制御設定ダイアログを開く"""
+        previous_config = deepcopy(vars(self.config))
         dialog = OBSControlDialog(self.config, self.obs_manager, parent=self)
         if dialog.exec():
-            self._apply_config_changes()
+            self._apply_config_changes(previous_config)
             self.statusBar().showMessage("OBS制御設定を更新しました", 3000)
 
     def open_discord_config_dialog(self):
         """Discord連携設定ダイアログを開く"""
+        previous_config = deepcopy(vars(self.config))
         dialog = DiscordConfigDialog(self.config, parent=self)
         if dialog.exec():
-            self._apply_config_changes()
+            self._apply_config_changes(previous_config)
             self.statusBar().showMessage("Discord連携設定を更新しました", 3000)
 
     def open_score_viewer(self):
@@ -761,14 +779,23 @@ class MainWindow(MainWindowUI):
         if self.score_viewer is not None and self.score_viewer.isVisible():
             self.score_viewer.refresh_data()
 
-    def _apply_config_changes(self):
-        """設定変更を全モジュールに反映"""
+    def _apply_config_changes(self, previous_config=None):
+        """設定変更を全モジュールに反映。APIのみの変更は配信し直さない。"""
         self.config.load_config()
+        self._sync_developer_api()
+        changed = set()
+        if previous_config is not None:
+            current = vars(self.config)
+            changed = {key for key in current.keys() | previous_config.keys()
+                       if not key.startswith('_') and current.get(key) != previous_config.get(key)}
+            if changed and changed <= DEVELOPER_API_CONFIG_KEYS:
+                return False
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.sync_capture_input(self.config, previous_config)
         self.obs_manager.set_config(self.config)
-        self.screen_reader = ScreenReader(
-            song_db=self.song_database,
-            orientation=self._parse_orientation(self.config.screen_orientation_override),
-        )
+        if not self._sync_result_capture_input(previous_config):
+            self._reset_capture_reader()
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.config.keep_on_top)
         self.show()
         if not self.config.result_image_cache_enabled:
@@ -779,9 +806,123 @@ class MainWindow(MainWindowUI):
         self.game_overlay.set_enabled(self.config.game_overlay_enabled)
         if not self.obs_manager.uses_obs_websocket():
             self.obs_manager.disconnect()
+        elif changed & {"websocket_host", "websocket_port", "websocket_password", "obs_scene_collection"}:
+            self.obs_manager.disconnect()
+            self.obs_manager.connect()
         elif not self.obs_manager.is_connected:
             self.obs_manager.connect()
         self._refresh_autoload_offset_dependent_state()
+        return True
+
+    def _reset_capture_reader(self):
+        self.screen_reader = ScreenReader(
+            song_db=self.song_database,
+            orientation=self._parse_orientation(self.config.screen_orientation_override),
+        )
+
+    def _sync_result_capture_input(self, previous_config=None):
+        """Do not use one capture source's chart or result state for another."""
+        current = capture_input_key(self.config)
+        prior = self.__dict__.get("_result_capture_input_key")
+        if prior is None and previous_config is not None:
+            prior = capture_input_key(previous_config)
+        self._result_capture_input_key = current
+        if prior is None or prior == current:
+            return False
+
+        self._result_spout_generation = None
+        self.obs_manager.screen = None
+        self._reset_capture_input_state()
+        return True
+
+    def _sync_result_spout_sample(self, token):
+        # The generation belongs to the very same cached frame as the pixels.
+        # Advancing only the frame sequence is not an input change.
+        generation = token[0]
+        prior = self.__dict__.get("_result_spout_generation")
+        self._result_spout_generation = generation
+        if prior is not None and generation != prior:
+            self._reset_capture_input_state()
+
+    def _reset_capture_input_state(self):
+        import time
+        self.current_title = self.current_diff = None
+        self.detect_read_done = False
+        self._detect_read_attempts = 0
+        self._detect_previous_token = None
+        # The replacement source may already be on the same detect/result mode.
+        self.detect_enter_time = time.time() if self.current_mode == detect_mode.detect else 0.0
+        self._last_select_cursong_key = None
+        self._reset_result_capture()
+        self._reset_capture_reader()
+
+    def _sync_developer_api(self):
+        """Only replace a listener when its own settings actually changed."""
+        port = self.config.developer_api_port if self.config.developer_api_enabled else None
+        if self._developer_api_closing or port == self._developer_api_port:
+            return
+        self._developer_api_port = port
+        self._developer_api_state = None  # Retire the producer before requesting stop.
+        if self._developer_api_server is not None:
+            self._developer_api_server.stop(timeout=0)
+        self._poll_developer_api()
+
+    def _poll_developer_api(self):
+        server = self._developer_api_server
+        if server is not None and (self._developer_api_state is None or server.start_error):
+            if self._developer_api_state is not None:
+                self._developer_api_state = None
+                self._developer_api_failed(server.port, server.start_error)
+            if not server.stop(timeout=0):
+                self._schedule_developer_api_poll()
+                return
+            self._developer_api_server = None
+            # Failed binds are not repeatedly retried; a config change can retry.
+            if server.port == self._developer_api_port and server.start_error:
+                return
+        elif server is not None:
+            if server.bound_port is None:
+                self._schedule_developer_api_poll()
+            return
+
+        port = self._developer_api_port
+        if port is None or self._developer_api_closing:
+            return
+        try:
+            from src.developer_api_state import DeveloperApiState
+            from src.developer_api_transport import DeveloperApiServer
+
+            server = DeveloperApiServer(port)
+            state = DeveloperApiState(server)
+            server.start(state.initial())
+        except Exception as exc:
+            self._developer_api_failed(port, str(exc))
+            return
+        self._developer_api_server = server
+        self._developer_api_state = state
+        self._schedule_developer_api_poll()
+
+    def _schedule_developer_api_poll(self):
+        # Use one coalescing timer, and only while an API bind/stop is pending.
+        if self._developer_api_timer is None:
+            self._developer_api_timer = QTimer(self)
+            self._developer_api_timer.setSingleShot(True)
+            self._developer_api_timer.timeout.connect(self._poll_developer_api)
+        self._developer_api_timer.start(50)
+
+    def _developer_api_failed(self, port, reason):
+        message = self.ui.feature.developer_api_failed.format(port=port, reason=reason)
+        logger.warning("%s", message)
+        self.statusBar().showMessage(message, 10000)
+
+    def _stop_developer_api(self, *, timeout=0):
+        self._developer_api_closing = True
+        self._developer_api_state = None
+        if self._developer_api_timer is not None:
+            self._developer_api_timer.stop()
+        server = self._developer_api_server
+        if server is not None and server.stop(timeout=timeout):
+            self._developer_api_server = None
 
     def show_about(self):
         """バージョン情報表示"""
@@ -794,29 +935,101 @@ class MainWindow(MainWindowUI):
 
     def main_loop(self):
         """メインループ - 100ms毎に呼ばれる"""
+        api = self.__dict__.get("_developer_api_state")
         try:
+            # OBS controls can change the shared capture config in a modal
+            # dialog while Qt timers still run. Notice it before reading pixels.
+            self._sync_result_capture_input()
+            if api is not None:
+                api.sync_capture_input(self.config)
             if not self.obs_manager.is_capture_ready():
+                if api is not None:
+                    api.frame(False)
                 return
 
-            self.obs_manager.screenshot()
+            track_spout = self.obs_manager.is_spout_capture()
+            capture_started = monotonic() if api is not None and not track_spout else None
+            token = None
+            if track_spout:
+                self.obs_manager.screenshot(track_sample=True)
+                token = self.obs_manager.capture_sample
+                self._sync_result_spout_sample(token)
+            else:
+                self.obs_manager.screenshot()
             if self.obs_manager.screen is None:
+                if api is not None:
+                    api.frame(False, token)
                 return
 
-            self.screen_reader.update_screen(self.obs_manager.screen)
+            if api is not None:
+                sampled_at = self.obs_manager.capture_sample_at if track_spout else capture_started
+                api.frame(True, token, sampled_at=sampled_at)
+
+            diagnostic = self.__dict__.get("_chart_detect_diagnostics")
+            if diagnostic is not None and diagnostic.extended and (diagnostic.enabled or diagnostic.result_enabled
+                                                                  or diagnostic.terminal_enabled):
+                self.screen_reader.update_screen(self.obs_manager.screen, diagnostics=True)
+            else:
+                self.screen_reader.update_screen(self.obs_manager.screen)
 
             new_mode = self.screen_reader.detect_screen()
+            if diagnostic is not None and diagnostic.terminal_enabled:
+                try:
+                    diagnostic.observe_terminal(self.obs_manager, self.screen_reader,
+                                                self.current_mode.name, new_mode.name, monotonic())
+                except Exception:
+                    logger.warning("Terminal diagnostic unavailable", exc_info=True)
 
             if new_mode != self.current_mode:
+                if diagnostic is not None and diagnostic.extended:
+                    try:
+                        if new_mode == detect_mode.detect and diagnostic.enabled:
+                            metrics, crops = self.screen_reader.capture_diagnostic_regions()
+                            diagnostic.record(dict(
+                                diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                                **metrics, phase="decision_entered",
+                                recorded_at_ms=time_ns() // 1_000_000,
+                            ), crops)
+                        if self.current_mode == detect_mode.detect and diagnostic.enabled:
+                            diagnostic.record(dict(
+                                diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                                phase="decision_exited",
+                                attempt_count=self.__dict__.get("_detect_read_attempts", 0),
+                                read_done=self.detect_read_done,
+                                next_mode=new_mode.name,
+                                recorded_at_ms=time_ns() // 1_000_000,
+                            ), None)
+                        if diagnostic.result_enabled and (new_mode.is_result_screen() or self.current_mode.is_result_screen()):
+                            diagnostic.record_result(dict(
+                                diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                                phase="mode_transition", old_mode=self.current_mode.name, new_mode=new_mode.name,
+                                result_registered=self._result_registered,
+                                recorded_at_ms=time_ns() // 1_000_000,
+                            ), self.screen_reader)
+                    except Exception:
+                        logger.warning("Capture transition diagnostic unavailable", exc_info=True)
+                self._result_diagnostic_flags = None
                 self._on_mode_changed(self.current_mode, new_mode)
                 self.current_mode = new_mode
+            if api is not None:
+                api.transition(new_mode.name, handled=self._result_registered)
 
             # 各モード処理
             if self.current_mode == detect_mode.select:
                 self._process_select()
+                # A held selection on hybrid-capable readers must not leave
+                # the previous chart in the API snapshot or play candidate.
+                if api is not None and getattr(self.screen_reader, "select_held", False) is True:
+                    api.selection()
             elif self.current_mode == detect_mode.detect:
+                self._detect_frame_token = token
                 self._process_detect()
             elif self.current_mode.is_result_screen():
-                self._process_result()
+                # A cached Spout frame can outlive a timer tick. It must
+                # never count as a second OCR observation of the result.
+                if token is None or token != self._result_spout_token:
+                    self._result_spout_token = token
+                    self._process_result()
 
         except Exception:
             logger.error(f"メインループエラー:\n{traceback.format_exc()}")
@@ -860,10 +1073,16 @@ class MainWindow(MainWindowUI):
         if new == detect_mode.detect:
             self.detect_enter_time = time.time()
             self.detect_read_done = False
+            self._detect_read_attempts = 0
+            self._detect_previous_token = None
             self.current_title = None
             self.current_diff = None
             logger.info(f"detect切り出し短期待機開始: delay={DETECT_CAPTURE_DELAY:.3f}s")
 
+        # A positively identified different screen ends the result episode.
+        # An init miss alone cannot tell whether the same result is still visible.
+        if new in (detect_mode.select, detect_mode.detect, detect_mode.play):
+            self._last_handled_result_key = None
         if new == detect_mode.play:
             self._reset_result_capture()
         elif old.is_result_screen() and not new.is_result_screen():
@@ -872,6 +1091,7 @@ class MainWindow(MainWindowUI):
 
     def _reset_result_capture(self):
         """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
+        self._result_spout_token = None
         self.result_timestamp: int | None = None
         self.result_data_pre: tuple | None = None
         self._result_registered = False
@@ -885,6 +1105,9 @@ class MainWindow(MainWindowUI):
 
     def _hold_select(self, data):
         """Discard automatic state, including a hidden viewer's pending retry."""
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.selection()
         self.current_title = None
         self.current_diff = None
         self._last_select_cursong_key = None
@@ -900,11 +1123,14 @@ class MainWindow(MainWindowUI):
         """選曲画面の処理: OBSテキスト更新 & スコアビューワ編集パネル更新。
         DB への登録はスコアビューワの「自動登録」モード有効時のみ行う。
         """
+        api = self.__dict__.get("_developer_api_state")
         data = self.screen_reader.read_from_select()
         if self.screen_reader.select_held:
             self._hold_select(data)
             return
         if not data:
+            if api is not None:
+                api.selection()
             return
 
         title   = data.get('title')
@@ -920,11 +1146,15 @@ class MainWindow(MainWindowUI):
             )
 
         if not title or diff is None:
+            if api is not None:
+                api.selection()
             return
 
         # OBSテキストに曲情報を書く
         info = self.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
+        if api is not None:
+            api.selection(title, diff, level)
         lv_str = f"Lv.{level}" if level else ""
         self._write_obs_text(f"{title}\n{diff} {lv_str}")
 
@@ -953,35 +1183,91 @@ class MainWindow(MainWindowUI):
         if elapsed < DETECT_CAPTURE_DELAY:
             return
 
-        logger.info(f"detect読み取り開始: elapsed={elapsed:.3f}s, delay={DETECT_CAPTURE_DELAY:.3f}s")
-        image_data = self.screen_reader.read_detect_images()
-        if image_data:
-            logger.info(f"detect切り出し成功: keys={list(image_data.keys())}")
-            self._save_nowplaying_images(image_data)
-        else:
-            logger.warning("detect切り出し失敗: read_detect_images returned None")
-
-        data = self.screen_reader.read_from_detect()
-        if not data:
-            logger.warning("detect認識失敗: read_from_detect returned None")
-            self.detect_read_done = True
+        token = self.__dict__.get("_detect_frame_token")
+        if token is not None and token == self.__dict__.get("_detect_previous_token"):
             return
+        self._detect_previous_token = token
+        attempt = self.__dict__.get("_detect_read_attempts", 0) + 1
+        self._detect_read_attempts = attempt
+        logger.info(f"detect読み取り開始: attempt={attempt}, elapsed={elapsed:.3f}s, delay={DETECT_CAPTURE_DELAY:.3f}s")
 
-        title = data.get('title')
-        diff  = data.get('difficulty')
+        image_data = None
+        if attempt == 1:
+            image_data = self.screen_reader.read_detect_images()
+            if image_data:
+                logger.info(f"detect切り出し成功: keys={list(image_data.keys())}")
+                self._save_nowplaying_images(image_data)
+            else:
+                logger.warning("detect切り出し失敗: read_detect_images returned None")
+
+        api = self.__dict__.get("_developer_api_state")
+        diagnostic = self.__dict__.get("_chart_detect_diagnostics")
+        evidence = {} if diagnostic is not None and diagnostic.enabled else None
+        data = (self.screen_reader.read_from_detect(diagnostics=evidence) if evidence is not None
+                else self.screen_reader.read_from_detect())
+        title = data.get('title') if data else None
+        diff = data.get('difficulty') if data else None
+        available = bool(title and diff is not None)
+        api_supported = available and data.get("difficulty_hash_matched") is not False
+        # The first frame after the delay can still be dim or animating.
+        # Retry only on this decision screen, without inheriting select data.
+        self.detect_read_done = bool(api_supported or api is None or attempt >= 3)
+        if available and attempt == 1:
+            self.current_title = title
+            self.current_diff = diff
+        info = self.song_database.get_song_info(title) if available else None
+        level = info.get_level(diff) if info else None
+        sequence_before = api.sequences["select"] if evidence is not None and api is not None else None
+        if api is not None:
+            if api_supported:
+                api.selection(title, diff, level, source="detect")
+            else:
+                api.selection(source="detect")
+        if evidence is not None:
+            try:
+                if diagnostic.extended:
+                    evidence.update(diagnostic.capture_context(self.obs_manager, self.screen_reader))
+                    metrics, marker_crops = self.screen_reader.capture_diagnostic_regions()
+                    evidence.update(metrics)
+                else:
+                    marker_crops = {}
+                    spout = self.obs_manager.is_spout_capture()
+                    evidence.update(
+                        frame_token=self.obs_manager.capture_sample if spout else None,
+                        sampled_at=self.obs_manager.capture_sample_at if spout else None,
+                    )
+                evidence.update(
+                    phase="decision_attempt",
+                    attempt=attempt,
+                    reason=("read_failed" if not data else
+                            "badge_unmatched" if data.get("difficulty_hash_matched") is False else
+                            "title_not_found" if not title else
+                            "difficulty_missing" if diff is None else
+                            "level_not_found" if level is None else "matched"),
+                    recorded_at_ms=time.time_ns() // 1_000_000,
+                    detect_elapsed_ms=round(elapsed * 1000),
+                    detect_delay_ms=round(DETECT_CAPTURE_DELAY * 1000),
+                    title_identified=bool(title),
+                    legacy_difficulty=getattr(diff, "name", None),
+                    legacy_db_level=level,
+                    api_allowed=bool(api_supported),
+                    api_select_sequence=api.sequences["select"] if api is not None else None,
+                    api_select_changed=api.sequences["select"] != sequence_before if api is not None else None,
+                )
+                diagnostic.record(evidence, {**(data or image_data or {}), **marker_crops})
+            except Exception:
+                logger.warning("Chart decision diagnostic metadata unavailable", exc_info=True)
         logger.info(f"detect認識結果: title={title!r}, difficulty={diff}")
-        if not title or diff is None:
+        if not available:
             logger.warning(f"detect認識不足: title={title!r}, difficulty={diff}")
-            self.detect_read_done = True
             return
 
-        self.current_title = title
-        self.current_diff  = diff
-        self.detect_read_done = True
+        # Retry recognition is API-only. Never change the legacy result fallback,
+        # OBS text, status bar or nowplaying broadcast based on API enablement.
+        if attempt > 1:
+            return
 
         # OBSテキストに曲情報を書く
-        info = self.song_database.get_song_info(title)
-        level = info.get_level(diff) if info else None
         lv_str = f"Lv.{level}" if level else ""
         self._write_obs_text(f"{title}\n{diff} {lv_str}")
 
@@ -1053,10 +1339,50 @@ class MainWindow(MainWindowUI):
         if self.result_timestamp is None:
             self.result_timestamp = int(datetime.datetime.now().timestamp())
         data = self.screen_reader.read_from_result()
-        if self.config.result_image_cache_enabled and self._session_result_image_id is None:
+        detected = data or {}
+        observed_key = self._result_data_key(detected)
+        stable = (detected.get('score') is not None and detected.get('lamp') is not None
+                  and observed_key == self.result_data_pre)
+        diagnostic = self.__dict__.get("_chart_detect_diagnostics")
+        if diagnostic is not None and diagnostic.result_enabled:
+            # Record when the OCR stage changes, not every frame.
+            flags = (self.current_mode.name, bool(data), bool(detected.get("title")),
+                     detected.get("score") is not None, detected.get("exscore") is not None,
+                     detected.get("lamp") is not None, stable)
+            if flags != self.__dict__.get("_result_diagnostic_flags"):
+                self._result_diagnostic_flags = flags
+                try:
+                    diagnostic.record_result(dict(
+                        diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                        phase="result_read", new_mode=self.current_mode.name,
+                        read=flags[1], title_identified=flags[2], score_read=flags[3],
+                        ex_score_read=flags[4], lamp_read=flags[5], stable=stable,
+                        recorded_at_ms=time_ns() // 1_000_000,
+                    ), self.screen_reader)
+                except Exception:
+                    logger.warning("Result read diagnostic unavailable", exc_info=True)
+        # Preserve only the identity of the already handled result, not its
+        # candidate, timestamp or image links. After an input change the new
+        # input must independently recognize the same chart on two frames.
+        handled_key = self.__dict__.get('_last_handled_result_key')
+        if stable and handled_key is not None:
+            title, diff, score, exscore, lamp, _ = observed_key
+            old_title, old_diff, old_score, old_exscore, old_lamp = handled_key
+            # Compare the settled result separately from the strict two-frame
+            # check above. Missing EX on either input doesn't identify a new
+            # result; two distinct known EX values (including zero) can.
+            if ((title, diff, score, lamp) == (old_title, old_diff, old_score, old_lamp)
+                    and (exscore == old_exscore or exscore is None or old_exscore is None)):
+                self._result_registered = True
+                return
+
+        cached_current_frame = False
+        # Do not create another image before deciding if the changed source
+        # is only looking at the already handled result.
+        if ((handled_key is None or stable) and self.config.result_image_cache_enabled
+                and self._session_result_image_id is None):
             screen = self.screen_reader.current_image
             if screen is not None:
-                detected = data or {}
                 snapshot = OneResult(
                     title=detected.get('title') or self.current_title or "Unknown result",
                     difficulty=detected.get('difficulty') or self.current_diff,
@@ -1071,6 +1397,7 @@ class MainWindow(MainWindowUI):
                         screen, crop=self.config.autosave_result_info_area_only,
                     ),
                 )
+                cached_current_frame = self._session_result_image_id is not None
         if not data:
             self.result_data_pre = None
             return
@@ -1092,10 +1419,13 @@ class MainWindow(MainWindowUI):
             )
             return
 
-        result_data_key = self._result_data_key(data)
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.observe_result_identity(recognized_title, data.get("difficulty"), score, lamp)
+
         # 同一内容を2回連続で読み取ったら確定。
-        if result_data_key != self.result_data_pre:
-            self.result_data_pre = result_data_key
+        if not stable:
+            self.result_data_pre = observed_key
             return
 
         # 調査用Webhookには、リザルト内容が連続して安定したフレームだけを送る。
@@ -1152,7 +1482,8 @@ class MainWindow(MainWindowUI):
             rows = self._result_rival_rows(result)
             prepared = (
                 prepare_result_image(screen, crop=self.config.autosave_result_info_area_only, rival_rows=rows)
-                if rows and screen is not None else None
+                if screen is not None and (rows or self._result_spout_token is not None and not cached_current_frame)
+                else None
             )
             self.result_database.update_session_result_image(self._session_result_image_id, result, prepared)
 
@@ -1175,7 +1506,15 @@ class MainWindow(MainWindowUI):
         should_include_summary = self._should_include_summary_result(is_result_updated)
 
         added = self.result_database.add(result)
+        self._last_handled_result_key = (title, diff, score, exscore, lamp)
         self._result_registered = True
+        if api is not None:
+            api.settled_result(
+                result, added=added,
+                score_display="ex_score" if result.detect_mode == detect_mode.result_exscore else "score",
+                full_recognition=bool(recognized_title and data.get("difficulty") is not None),
+                previous=(pre_score, pre_exscore, pre_lamp), updated=is_result_updated,
+            )
         if added:
             self.result_database.save()
             self.play_count += 1
@@ -1536,6 +1875,7 @@ class MainWindow(MainWindowUI):
         if discovery is not None:
             discovery.close()
         logger.info("アプリ終了処理開始")
+        self._stop_developer_api()
         try:
             self.config.load_config()
             self.obs_manager.set_config(self.config)
@@ -1581,6 +1921,9 @@ class MainWindow(MainWindowUI):
 
         self.main_timer.stop()
         self.display_timer.stop()
+        self._stop_developer_api(timeout=4.0)
+        if self._developer_api_server is not None:
+            logger.warning("Developer API listener did not finish during application shutdown")
 
         logger.info("アプリケーション終了")
         event.accept()

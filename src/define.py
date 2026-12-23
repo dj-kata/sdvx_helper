@@ -136,6 +136,25 @@ HASH_DIFFICULTY = {
     "exh": _hash("difficulty_exh.png"),
 }
 
+# 73×12 decision-screen EXHAUST badge, average_hash only (no capture
+# image is shipped). Keep the legacy/abbreviated badge templates above.
+HASH_DETECT_EXHAUST_FULL = imagehash.hex_to_hash("0243283cf239bdce")
+
+# Supplemental 73×12 detection-only badges. The first hash describes luminance,
+# the second horizontal edges. Keep only scalar descriptors, not screenshots.
+# Two EXHAUST descriptors cover distinct signatures seen in clear frames.
+HASH_DETECT_SHARP_BADGES = {
+    variant: (name, imagehash.hex_to_hash(average), imagehash.hex_to_hash(edges))
+    for variant, name, average, edges in (
+        ("exhaust_variant_a", "exhaust", "436328dafa39cfc6", "869655b4a25358ac"),
+        ("exhaust_variant_b", "exhaust", "436328fafa39ffc6", "869655b4a25358ac"),
+        ("maximum_full", "maximum", "001099c9cdfdff8f", "7437331b3b4b5935"),
+    )
+}
+# Measured clear badges have luma sigma 35–38; half-bright and blurred controls
+# are below 32. This gate applies only to the supplemental signatures.
+DETECT_SHARP_BADGE_MIN_LUMA_STD = 32.0
+
 HASH_SELECT_LAMP = {
     "clear": _hash("select_lamp_clear.png"),
     "failed": _hash("select_lamp_failed.png"),

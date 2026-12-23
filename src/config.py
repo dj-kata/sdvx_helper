@@ -6,6 +6,8 @@ from src.logger import get_logger
 logger = get_logger(__name__)
 
 _CONFIG_FILE = 'config.json'
+DEVELOPER_API_DEFAULT_PORT = 8770
+DEVELOPER_API_CONFIG_KEYS = frozenset(('developer_api_enabled', 'developer_api_port'))
 
 
 class Config:
@@ -96,6 +98,8 @@ class Config:
         self.mobile_score_server_host: str = '0.0.0.0'
         self.mobile_score_server_port: int = 8787
         self.mobile_score_server_interface: str = ""
+        self.developer_api_enabled: bool = False
+        self.developer_api_port: int = DEVELOPER_API_DEFAULT_PORT
         self.result_image_cache_enabled: bool = True
 
         # ─── OBS テキストソース ───────────────────────────────────────────
@@ -146,6 +150,12 @@ class Config:
             for key, val in data.items():
                 if hasattr(self, key):
                     setattr(self, key, val)
+            self.developer_api_enabled = data.get('developer_api_enabled') is True
+            api_port = data.get('developer_api_port')
+            self.developer_api_port = (
+                api_port if type(api_port) is int and 1 <= api_port <= 65535
+                else DEVELOPER_API_DEFAULT_PORT
+            )
             if self.image_save_format not in ('png', 'jpg'):
                 self.image_save_format = 'png'
             try:
@@ -162,6 +172,8 @@ class Config:
             self._normalize_rival_config()
             logger.info(f"config.json ロード完了")
         except FileNotFoundError:
+            self.developer_api_enabled = False
+            self.developer_api_port = DEVELOPER_API_DEFAULT_PORT
             logger.info("config.json が見つかりません。デフォルト設定を使用します。")
         except Exception:
             logger.error(f"config.json ロード失敗:\n{traceback.format_exc()}")

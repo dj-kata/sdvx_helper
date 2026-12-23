@@ -85,6 +85,7 @@ add_if_exists(include_files, "resources", "resources")
 add_if_exists(include_files, "template", "template")
 add_if_exists(include_files, "version.txt", "version.txt")
 add_if_exists(include_files, "LICENSE", "LICENSE")
+add_if_exists(include_files, "DeveloperAPI-NOTICE", "DeveloperAPI-NOTICE")
 add_if_exists(include_files, "README.md", "README.md")
 add_if_exists(include_files, "en_README.md", "en_README.md")
 add_if_exists(include_files, str(ICON_FILE), str(ICON_FILE))
@@ -119,6 +120,8 @@ build_exe_options = {
         *spout_package,
     ],
     "includes": [
+        "src.capture_identity",
+        "src.chart_detect_diagnostics",
         "src.classes",
         "src.config",
         "src.config_dialog",
@@ -127,6 +130,9 @@ build_exe_options = {
         "src.direct_window_capture",
         "src.funcs",
         "src.game_overlay",
+        "src.developer_api_state",
+        "src.developer_api_transport",
+        "stream_helper_core.websocket",
         "src.html_catalog",
         "src.official_csv_import",
         "src.logger",
