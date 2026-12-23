@@ -19,6 +19,9 @@ RESULT_BRIDGE = 10.0
 # R34: a separate, confirmation-only deadline for a narrowly observed
 # completion-like sequence. It never extends the normal pending/live bridge.
 LATE_COMPLETION_WINDOW = 15.0
+PUC_WINDOW = 20.0
+PUC_FIRST_RETURN_LIMIT = 4.0
+PUC_ECHO_LIMIT = 0.5
 RESULT_RESUME = 1.0
 HEARTBEAT = 2.0
 DIFFICULTIES = {"novice": "NOV", "advanced": "ADV", "exhaust": "EXH", "maximum": "MXM"}
@@ -75,6 +78,38 @@ class _Completion:
     first_blank: float | None = None
     last_blank: float | None = None
     returned: bool = False
+    puc: bool = False
+    echo_start: float | None = None
+    echo_end: float | None = None
+    interlude: float | None = None
+    finished: float | None = None
+
+    @property
+    def deadline(self):
+        if not self.puc:
+            return self.departure + LATE_COMPLETION_WINDOW
+        limit = self.departure + PUC_WINDOW
+        return min(limit, self.finished + RESULT_BRIDGE) if self.finished is not None else limit
+
+    def observe_first_stage(self, reading, mode, sample):
+        # The first flash must be bracketed by actual unclassified samples.
+        # Repeated cached pixels and an extended or recurring HUD cannot qualify.
+        if mode is None:
+            if reading.score is not None or reading.ex_score is not None:
+                return False
+            if self.first_blank is None:
+                self.first_blank = sample
+            self.last_blank = sample
+            return True
+        if (self.last_blank is None or mode != self.display
+                or (reading.score, reading.ex_score) != self.values):
+            return False
+        if self.echo_start is None:
+            self.echo_start = sample
+        elif self.last_blank > self.echo_start or sample > self.echo_start + PUC_ECHO_LIMIT:
+            return False
+        self.echo_end = sample
+        return True
 
 
 @dataclass
@@ -371,21 +406,29 @@ class DeveloperApiState:
         candidate = self._completion
         if candidate is None:
             return
-        # Only positively observed, fresh *unreadable mode* samples count.
-        # A stalled reader (None), a known HUD, zero, a held high value, or
-        # a changed subscription is not evidence of the completion pattern.
         if (candidate.return_at is None or candidate.returned
-                or generation != candidate.generation
-                or reading is None or mode is not None
-                or reading.score is not None or reading.ex_score is not None):
+                or generation != candidate.generation or reading is None):
+            self._completion = None
+            return
+        first_stage = candidate.puc and candidate.interlude is None
+        # Both R34 and stage two reject a readable HUD, even on a stale call.
+        if not first_stage and (mode is not None or reading.score is not None or reading.ex_score is not None):
             self._completion = None
             return
         previous = candidate.last_blank
+        if first_stage and candidate.echo_end is not None:
+            previous = max(previous, candidate.echo_end)
         if previous is not None and sample <= previous:
+            if first_stage:
+                self._completion = None
             return
         if ((previous is None and now - candidate.return_at >= FRAME_TIMEOUT)
                 or (previous is not None and sample - previous >= FRAME_TIMEOUT)):
             self._completion = None
+            return
+        if first_stage:
+            if not candidate.observe_first_stage(reading, mode, sample):
+                self._completion = None
             return
         if previous is None:
             candidate.first_blank = sample
@@ -424,23 +467,34 @@ class DeveloperApiState:
         candidate = self._completion
         if candidate is None:
             return
-        elapsed = now - candidate.departure
-        if (old == "init" and mode == "play" and candidate.return_at is None
-                and 0 <= elapsed < CAPTURE_GAP):
-            candidate.return_at = now
+        if old == "init" and mode == "play" and candidate.return_at is None:
+            if candidate.interlude is None and candidate.departure <= now < candidate.departure + PUC_FIRST_RETURN_LIMIT:
+                candidate.puc = now >= candidate.departure + CAPTURE_GAP
+                candidate.return_at = now
+                return
+            if candidate.interlude is not None and candidate.interlude <= now < candidate.interlude + FRAME_TIMEOUT:
+                candidate.return_at = now
+                return
         elif (old == "play" and mode == "init" and candidate.return_at is not None
                 and not candidate.returned and candidate.first_blank is not None
-                and candidate.last_blank - candidate.first_blank >= FRAME_TIMEOUT
                 and 0 <= now - candidate.last_blank < FRAME_TIMEOUT
                 and now <= candidate.departure + RESULT_BRIDGE):
-            candidate.returned = True
+            if candidate.puc and candidate.interlude is None:
+                if (candidate.echo_start is not None and candidate.echo_end > candidate.echo_start
+                        and candidate.last_blank > candidate.echo_end
+                        and now < candidate.return_at + CAPTURE_GAP):
+                    candidate.interlude = now
+                    candidate.return_at = candidate.first_blank = candidate.last_blank = None
+                    return
+            elif candidate.last_blank - candidate.first_blank >= FRAME_TIMEOUT:
+                candidate.returned = True
+                candidate.finished = now
+                return
         elif (old == "init" and mode == "result" and candidate.returned
-                and candidate.departure + RESULT_BRIDGE < now
-                <= candidate.departure + LATE_COMPLETION_WINDOW):
+                and candidate.departure + RESULT_BRIDGE < now <= candidate.deadline):
             # Move into the result context below. Pending still has null ID.
-            pass
-        else:
-            self._completion = None
+            return
+        self._completion = None
 
     def _invalidate_completion(self):
         self._completion = self._completion_live = None
@@ -568,7 +622,7 @@ class DeveloperApiState:
         if self._live_sample_at is not None and now >= self._live_sample_at + FRAME_TIMEOUT:
             self._invalid_live(now)
         completion = self._completion or (self._result.late_completion if self._result else None)
-        if completion is not None and (now > completion.departure + LATE_COMPLETION_WINDOW
+        if completion is not None and (now > completion.deadline
                                       or self.transport.play_generation() != completion.generation):
             self._invalidate_completion()
         if not available:
@@ -792,12 +846,15 @@ class DeveloperApiState:
                                    or _number(row.score) == expected[0]))
             if (full_recognition and self.capture_ready
                     and candidate.departure + RESULT_BRIDGE < monotonic()
-                    <= candidate.departure + LATE_COMPLETION_WINDOW
+                    <= candidate.deadline
                     and self.transport.play_generation() == candidate.generation
                     and _identity(music) == _identity(candidate.chart)
                     and (context.recognized_key is None or context.recognized_key == (
                         row.title, row.difficulty, row.score, row.lamp))
                     and _lamp(row.lamp) in ("clear", "exc", "maxxive", "uc", "puc")
+                    and (not candidate.puc or (
+                        _lamp(row.lamp) == "puc" and _number(row.score) == 10_000_000
+                        and context.recognized_key is not None))
                     and matched_scores):
                 context.play_id, context.provisional = candidate.play_id, candidate.chart
         before = _identity(context.provisional)
