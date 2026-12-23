@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 
 from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
+from stream_helper_core.network_info import IPv4Discovery
 
 
 @dataclass(frozen=True)
@@ -37,11 +38,40 @@ def get_local_ipv4_interfaces() -> list[NetworkInterface]:
     return list(by_name.values())
 
 
-def get_mobile_score_url(port: int, interface_name: str = "", host: str = "0.0.0.0") -> str | None:
+def get_mobile_score_url(
+    port: int, interface_name: str = "", host: str = "0.0.0.0", *, interfaces=None,
+) -> str | None:
     # NICは表示先の選択。特定のIPv4で待ち受けている場合は実際のアドレスを表示する。
     if host != "0.0.0.0":
         return f"http://{IPv4Address(host)}:{port}/"
-    for interface in get_local_ipv4_interfaces():
+    if interfaces is None:
+        interfaces = get_local_ipv4_interfaces()
+    for interface in interfaces:
         if not interface_name or interface.name == interface_name:
             return f"http://{interface.address}:{port}/"
     return None
+
+
+class MobileScoreURLDiscovery:
+    """UIのポーリングと、保存済みQt NIC識別子の選択を分離する。"""
+
+    def __init__(self, *, enumerate_interfaces=get_local_ipv4_interfaces, **options):
+        self._discovery = IPv4Discovery(enumerate_interfaces=enumerate_interfaces, **options)
+        self._selection = None
+
+    def disable(self):
+        if self._selection is not None:
+            self._selection = None
+            self._discovery.poll(enabled=False)
+
+    def url(self, port, interface_name="", host="0.0.0.0"):
+        if host != "0.0.0.0":
+            self.disable()
+            return get_mobile_score_url(port, interface_name, host)
+        key = port, interface_name
+        interfaces = self._discovery.poll(refresh=key != self._selection)
+        self._selection = key
+        return get_mobile_score_url(port, interface_name, host, interfaces=interfaces)
+
+    def close(self):
+        self._discovery.close()
