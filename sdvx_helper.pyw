@@ -858,6 +858,7 @@ class MainWindow(MainWindowUI):
             return
         self._developer_api_port = port
         self._developer_api_state = None  # Retire the producer before requesting stop.
+        self._developer_play_reader = None
         if self._developer_api_server is not None:
             self._developer_api_server.stop(timeout=0)
         self._poll_developer_api()
@@ -867,6 +868,7 @@ class MainWindow(MainWindowUI):
         if server is not None and (self._developer_api_state is None or server.start_error):
             if self._developer_api_state is not None:
                 self._developer_api_state = None
+                self._developer_play_reader = None
                 self._developer_api_failed(server.port, server.start_error)
             if not server.stop(timeout=0):
                 self._schedule_developer_api_poll()
@@ -892,6 +894,7 @@ class MainWindow(MainWindowUI):
             self._developer_play_reader = self._configured_play_reader()
             server.start(state.initial())
         except Exception as exc:
+            self._developer_play_reader = None
             self._developer_api_failed(port, str(exc))
             return
         self._developer_api_server = server
@@ -909,16 +912,25 @@ class MainWindow(MainWindowUI):
 
     @staticmethod
     def _configured_play_reader():
-        path = os.environ.get("SDVX_PLAY_SCORE_CALIBRATION")
-        if not path:
-            return None
+        from src.play_calibration_resource import bundled_profile_path, BUNDLED_PROFILE_SHA256
         from src.play_score_reader import PlayScoreCalibration, PlayScoreReader
 
+        override = os.environ.get("SDVX_PLAY_SCORE_CALIBRATION", "")
+        explicit = bool(override.strip())
+        source = "external" if explicit else "bundled"
         try:
-            return PlayScoreReader(PlayScoreCalibration.from_json(Path(path)))
-        except (OSError, ValueError, TypeError, KeyError):
-            logger.warning("ライブスコアの校正設定が無効です。ライブ値は配信しません")
+            path = Path(override) if explicit else bundled_profile_path()
+            calibration = PlayScoreCalibration.from_json(path)
+            if not explicit and calibration.sha256 != BUNDLED_PROFILE_SHA256:
+                raise ValueError("bundled play-score calibration SHA-256 mismatch")
+            reader = PlayScoreReader(calibration)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            logger.warning("ライブスコア校正 [%s] の読み込みに失敗しました (%s)。"
+                           "ライブ値は配信しません。SDVX_PLAY_SCORE_CALIBRATION と配布ファイルを確認してください",
+                           source, type(exc).__name__)
             return None
+        logger.info("ライブスコア校正 [%s] loaded SHA-256=%s", source, calibration.sha256)
+        return reader
 
     def _read_developer_play(self, api, fresh, sampled_at):
         if not fresh or self._developer_play_reader is None:
@@ -969,6 +981,7 @@ class MainWindow(MainWindowUI):
     def _stop_developer_api(self, *, timeout=0):
         self._developer_api_closing = True
         self._developer_api_state = None
+        self._developer_play_reader = None
         if self._developer_api_timer is not None:
             self._developer_api_timer.stop()
         server = self._developer_api_server

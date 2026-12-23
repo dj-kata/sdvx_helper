@@ -31,6 +31,10 @@ ZIPを差し替えます。通常の実行先や設定・DB・ログは消去し
 `test/sdvx-integration` のpush時に Windows x64 / Python 3.12 で回帰試験と
 クリーンビルドを行い、検証用 ZIP だけを Actions Artifact に保存します。
 Actions のシークレットは渡しません。Artifact の有効期間は7日、リリース公開は
-行いません。ダウンロードしたexeを起動するときは、同梱の公開校正JSONの
-絶対パスを `SDVX_PLAY_SCORE_CALIBRATION` に指定します。OBS・Spoutの
-Windows実機試験はこのCIには含みません。
+行いません。旧検証用 Artifact の `validation-profile.json` は明示的な評価用です。
+通常配布版では、公開・検証済みの標準校正 `play-score-calibration.json` を exe の隣に
+同梱します。APIの有効化と `play` の購読だけで認識でき、環境変数の指定は不要です。
+ビルド時に原本・出力のSHA-256を照合し、不一致・欠落時は正常な既存ZIPを維持します。
+個人校正は配布専用ファイル名とは別に保存し、必要な場合のみ
+`SDVX_PLAY_SCORE_CALIBRATION` で明示します。OBS・SpoutのWindows実機試験は
+CIとは区別します。

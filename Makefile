@@ -39,7 +39,7 @@ $(target_zip) build-sync dist:
 		$(RSYNC) -av -- "$$app/" "$(SYNC_DEST)/$(project_name)/"; \
 	elif [ "$@" = dist ]; then \
 		mkdir -p to_bin; \
-		cp -a html version.txt "$$app"/*.exe to_bin/; \
+		cp -a "$$app/." to_bin/; \
 	fi; \
 	mv -fT -- "$$stage/$(target_zip)" "$(target_zip)"
 
