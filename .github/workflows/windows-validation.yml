@@ -29,7 +29,10 @@ jobs:
           enable-cache: false
       - name: Run committed regression tests
         shell: pwsh
-        run: uv run --isolated --locked --python 3.12 python -B -m unittest discover -s misc
+        run: |
+          uv run --isolated --locked --python 3.12 python -B -m unittest discover -s misc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --isolated --locked --python 3.12 python -B -m unittest discover -s tests
       - name: Build a private-data-free validation executable
         id: freeze
         shell: pwsh
