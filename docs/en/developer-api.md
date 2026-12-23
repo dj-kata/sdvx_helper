@@ -96,6 +96,8 @@ A separate two-stage PUC sequence can recover an ID only after successful persis
 
 These limits conservatively describe an observed sequence. Animation images are not classified directly. Other sequences or incomplete observations can leave even a PUC unlinked.
 
+With capture diagnostics enabled, local `result_read` entries in `result-detect/frames.jsonl` include `correlation`. It reports elapsed time since departure, late candidate presence and discard reason at read time, and whether each field matches the last accepted value. Missing comparisons are null. Ordinary ten-second links do not require a late candidate. Reasons describe observed transitions or samples and cannot identify an animation or explain an OCR mismatch.
+
 A held score jump is not accepted just because time passes while the reading stays flat or fluctuates slightly. This also applies during an ambiguous play-screen return: the original allowance is retained, and resuming on valid growth in one field does not release an outstanding jump in the other. A misread within the allowed range can still be published temporarily. Use saved results for final scores in both modes.
 
 When live recognition is available, show the standard score only for `active && score_valid` and EX only for `active && ex_score_valid`. `valid` is true only when both are valid. `score_display` describes the large number on screen, never the meaning of `score` (standard) or `ex_score` (EX). Scores are integers; a detected zero is not `null`. `observed_at_ms` is the capture time of a valid observation in Unix milliseconds, not refreshed by replay or a heartbeat.

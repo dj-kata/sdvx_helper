@@ -258,6 +258,7 @@ class DeveloperApiState:
     def _reset_score_history(self):
         self._retry_evidence = self._resume_evidence = self._return_observation = None
         self._completion = self._completion_live = self._completion_chart = None
+        self._departure_at = self._completion_note = None
         self._retry_probe = None
         self._accepted = [None, None]
         self._score_floor = [None, None]
@@ -436,33 +437,52 @@ class DeveloperApiState:
         self._screen()
         return accepted
 
+    def _drop_completion(self, reason):
+        self._completion_note = reason
+        self._completion = None
+
+    def result_correlation_evidence(self, detected):
+        """Local diagnostic at read time, never part of an API envelope."""
+        if self._departure_at is None or self._result is None:
+            return None
+        def matches(index, key):
+            accepted = self._accepted[index]
+            value = detected.get(key)
+            return None if accepted is None or value is None else bool(accepted[0] == value)
+
+        return dict(elapsed_ms=round((self._mode_observed_at - self._departure_at) * 1000),
+                    late_candidate=self._result.late_completion is not None,
+                    discarded=self._completion_note,
+                    accepted_score_matches=matches(0, "score"),
+                    accepted_ex_matches=matches(1, "exscore"))
+
     def _observe_completion_return(self, reading, mode, generation, sample, now):
         candidate = self._completion
         if candidate is None:
             return
         if (candidate.return_at is None or candidate.returned
                 or generation != candidate.generation or reading is None):
-            self._completion = None
+            self._drop_completion("missing_or_invalid_sample")
             return
         first_stage = candidate.puc and candidate.interlude is None
         # Both R34 and stage two reject a readable HUD, even on a stale call.
         if not first_stage and (mode is not None or reading.score is not None or reading.ex_score is not None):
-            self._completion = None
+            self._drop_completion("unexpected_visible_hud")
             return
         previous = candidate.last_blank
         if first_stage and candidate.echo_end is not None:
             previous = max(previous, candidate.echo_end)
         if previous is not None and sample <= previous:
             if first_stage:
-                self._completion = None
+                self._drop_completion("reused_sample")
             return
         if ((previous is None and now - candidate.return_at >= FRAME_TIMEOUT)
                 or (previous is not None and sample - previous >= FRAME_TIMEOUT)):
-            self._completion = None
+            self._drop_completion("sample_gap")
             return
         if first_stage:
             if not candidate.observe_first_stage(reading, mode, sample):
-                self._completion = None
+                self._drop_completion("invalid_echo")
             return
         if previous is None:
             candidate.first_blank = sample
@@ -489,6 +509,8 @@ class DeveloperApiState:
     def _completion_transition(self, old, mode, now):
         if self._active:
             self._completion = None
+            self._departure_at = now
+            self._completion_note = None
             last = self._completion_live
             chart = self._completion_chart
             probe = self._retry_probe
@@ -502,6 +524,8 @@ class DeveloperApiState:
                     and 0 <= now-last[2] < CAPTURE_GAP):
                 self._completion = _Completion(self._play_id, chart, now, last[1], last[0], last[3],
                                                after_flash=probe is not None)
+            elif mode == "init":
+                self._completion_note = "no_decision" if chart is None else "no_recent_final_values"
             self._completion_live = None
             return
         candidate = self._completion
@@ -539,7 +563,12 @@ class DeveloperApiState:
                 and candidate.departure + RESULT_BRIDGE < now <= candidate.deadline):
             # Move into the result context below. Pending still has null ID.
             return
-        self._completion = None
+        if mode == "result" and now <= candidate.departure + RESULT_BRIDGE:
+            self._completion = None
+        elif old == "play" and mode == "init":
+            self._drop_completion("incomplete_first_return" if candidate.puc else "insufficient_blank_return")
+        else:
+            self._drop_completion("unexpected_transition")
 
     def _invalidate_completion(self):
         self._completion = self._completion_live = None
@@ -679,8 +708,11 @@ class DeveloperApiState:
         completion = self._completion or (self._result.late_completion if self._result else None)
         if completion is not None and (now > completion.deadline
                                       or self.transport.play_generation() != completion.generation):
+            self._completion_note = "deadline" if now > completion.deadline else "subscription_change"
             self._invalidate_completion()
         if not available:
+            if self._completion or (self._result and self._result.late_completion):
+                self._completion_note = "capture_unavailable"
             self._invalidate_completion()
             if self._play_gap is not None:
                 self._play_gap_interrupted = True
@@ -829,6 +861,7 @@ class DeveloperApiState:
                 self._candidate_until = now + (DETECT_HANDOFF if old == "detect" else CAPTURE_GAP)
 
         if mode in ("select", "detect"):
+            self._departure_at = self._completion_note = None
             self._play_gap = self._result_gap = self._candidate = self._candidate_until = None
         elif mode == "play":
             gap = self._play_gap
