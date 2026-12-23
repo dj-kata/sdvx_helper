@@ -9,14 +9,20 @@ musiclistv2.sdvxhの構造:
 diffキー: 'nov' / 'adv' / 'exh' / 'APPEND'  (MXM/INF両方ともAPPEND)
 """
 from __future__ import annotations
+
 import bz2
 import io
 import os
 import pickle
-import imagehash
 import traceback
 from pathlib import Path
-from typing import Dict, Optional
+from time import perf_counter_ns
+from typing import Dict, NamedTuple, Optional
+
+import imagehash
+
+from src.select_hybrid import Decision
+from src.select_shadow import Shadow, load_shadow
 
 try:
     import requests
@@ -26,6 +32,7 @@ except ImportError:
 
 from src.classes import difficulty
 from src.logger import get_logger
+
 logger = get_logger(__name__)
 
 _MUSICLIST_V2_PATH = Path('resources') / 'musiclistv2.sdvxh'
@@ -147,38 +154,45 @@ class OneSongInfo:
         return f"{self.title} [{self.artist}] BPM:{self.bpm} ({diffs})"
 
 
+class _Snapshot(NamedTuple):
+    master: dict
+    songs: dict[str, OneSongInfo]
+    aliases: dict[str, str]
+    shadow: Shadow | None
+
+
 class SongDatabase:
     """楽曲DBをロードし、ジャケット照合・楽曲情報提供を行うクラス"""
 
     def __init__(self):
-        self._musiclist: dict = {}
-        """楽曲DBの内容をそのまま保持"""
-        self._songs: Dict[str, OneSongInfo] = {}
-        """title → OneSongInfo のキャッシュ"""
-        self._v1_to_v2_titles: Dict[str, str] = {}
-        """v1表記 → v2(portal)表記 の変換キャッシュ"""
+        self._snapshot = _Snapshot({}, {}, {}, None)
         self.load()
 
+    @property
+    def _songs(self):
+        return self._snapshot.songs
+
     def load(self):
-        """musiclistv2.sdvxh を読み込む。"""
+        """Build the master and optional select index from the same bytes."""
         try:
-            with bz2.open(_MUSICLIST_V2_PATH, 'rb') as f:
-                self._musiclist = pickle.load(f)
-            self._build_song_cache()
-            logger.info(f"{_MUSICLIST_V2_PATH} 読み込み完了: {len(self._songs)} 曲")
+            payload = _MUSICLIST_V2_PATH.read_bytes()
+            master = pickle.loads(bz2.decompress(payload))
+            songs, aliases = self._build_song_cache(master)
+            shadow = load_shadow(payload, master.get('titles', {}), self._snapshot.shadow)
+            self._snapshot = _Snapshot(master, songs, aliases, shadow)
+            logger.info(f"{_MUSICLIST_V2_PATH} 読み込み完了: {len(songs)} 曲")
         except Exception:
             logger.error(f"楽曲DBの読み込みに失敗しました:\n{traceback.format_exc()}")
 
-    def _build_song_cache(self):
-        """titles セクションから OneSongInfo のキャッシュを構築する"""
-        self._songs = {}
-        self._v1_to_v2_titles = {}
-        for title, data in self._musiclist.get('titles', {}).items():
+    def _build_song_cache(self, master):
+        songs = {}
+        aliases = {}
+        for title, data in master.get('titles', {}).items():
             if len(data) < 7:
                 continue
             title_v1 = data[7] if len(data) > 7 else None
-            jacket_hashes = self._collect_hashes('jacket', title)
-            info_hashes = self._collect_hashes('info', title)
+            jacket_hashes = self._collect_hashes(master, 'jacket', title)
+            info_hashes = self._collect_hashes(master, 'info', title)
             info = OneSongInfo(
                 title=data[0], artist=data[1], bpm=data[2],
                 nov_lv=data[3], adv_lv=data[4], exh_lv=data[5], mxm_lv=data[6],
@@ -186,14 +200,15 @@ class SongDatabase:
                 jacket_hashes=jacket_hashes,
                 info_hashes=info_hashes,
             )
-            self._songs[title] = info
+            songs[title] = info
             if info.title_v1 and info.title_v1 != info.title:
-                self._v1_to_v2_titles[info.title_v1] = info.title
+                aliases[info.title_v1] = info.title
+        return songs, aliases
 
-    def _collect_hashes(self, section: str, title: str) -> Dict[difficulty, str]:
+    def _collect_hashes(self, master, section: str, title: str) -> Dict[difficulty, str]:
         """musiclistのhash辞書から指定曲の難易度別hashをコピーする。"""
         result: Dict[difficulty, str] = {}
-        section_data = self._musiclist.get(section, {})
+        section_data = master.get(section, {})
         for diff in difficulty:
             h = section_data.get(diff.to_db_key(), {}).get(title)
             if h:
@@ -211,7 +226,7 @@ class SongDatabase:
 
     def convert_v1_title(self, title: str) -> str:
         """v1表記の曲名をv2(portal)表記へ変換する。対応がなければ元の曲名を返す。"""
-        return self._v1_to_v2_titles.get(title, title)
+        return self._snapshot.aliases.get(title, title)
 
     def identify_jacket(self, jacket_img, diff: difficulty) -> Optional[str]:
         """ジャケット画像のaverage_hashで最近傍の曲名を返す。
@@ -223,11 +238,35 @@ class SongDatabase:
         Returns:
             str: 曲名。JACKET_MATCH_THRESHOLD以上離れていればNone。
         """
+        return self._match(self._songs, jacket_img, diff)
+
+    def identify_select(self, screen, jacket_img, diff, margin) -> Decision:
+        snapshot = self._snapshot
+        shadow = snapshot.shadow
+        if shadow is None:
+            return Decision(self.identify_jacket(jacket_img, diff), "legacy")
+
+        scores = []
+        start = perf_counter_ns()
+        title = self._match(snapshot.songs, jacket_img, diff, scores)
+        try:
+            shadow.last = None
+            return shadow.compare(screen, diff, margin, title, scores, perf_counter_ns() - start)
+        except Exception as exc:  # noqa: BLE001 - optional diagnostic boundary
+            # Comparison or diagnostic I/O must not suppress a legacy result.
+            error = type(exc).__name__
+            if shadow.log and shadow.last_error != error:
+                logger.warning("select shadow: comparison unavailable (%s)", error)
+            shadow.last_error = error
+        return Decision(title, "legacy_unavailable")
+
+    @staticmethod
+    def _match(songs, jacket_img, diff, scores=None):
         hash_jacket = imagehash.average_hash(jacket_img)
         min_dist = JACKET_MATCH_THRESHOLD
         best_title = None
 
-        for info in self._songs.values():
+        for info in songs.values():
             hash_hex = info.get_jacket_hash(diff)
             if not hash_hex:
                 continue
@@ -235,6 +274,8 @@ class SongDatabase:
                 dist = abs(imagehash.hex_to_hash(hash_hex) - hash_jacket)
             except Exception:
                 continue
+            if scores is not None:
+                scores.append((dist, info.title))
             if dist < min_dist:
                 min_dist = dist
                 best_title = info.title
@@ -244,7 +285,7 @@ class SongDatabase:
     def get_gradeS_titles(self, level: int) -> list[str]:
         """指定レベルのグレードS対象曲タイトルのリストを返す（lv17/18/19のみ収録）。"""
         key = f'gradeS_lv{level}'
-        raw: dict = self._musiclist.get(key, {})
+        raw: dict = self._snapshot.master.get(key, {})
         return [title for title, val in raw.items() if val == '1']
 
     def __len__(self):

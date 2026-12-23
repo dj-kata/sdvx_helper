@@ -540,6 +540,13 @@ class MainWindow(MainWindowUI):
 
         try:
             data = self.screen_reader.read_from_select()
+            if self.screen_reader.select_held:
+                self._hold_select(data)
+                message = ("選曲判定を保留中です。曲名を手動選択して追加してください"
+                           if data else "選曲判定を保留中です。スコアを再取得してください")
+                self.statusBar().showMessage(message, 3000)
+                return
+
             if not data:
                 logger.info("F7選曲登録スキップ: 選曲画面の読み取りに失敗")
                 self.statusBar().showMessage("選曲画面の読み取りに失敗しました", 3000)
@@ -1158,12 +1165,28 @@ class MainWindow(MainWindowUI):
 
     # ── 各モードの処理 ────────────────────────────────────────────────────────
 
+    def _hold_select(self, data):
+        """Discard automatic state, including a hidden viewer's pending retry."""
+        self.current_title = None
+        self.current_diff = None
+        self._last_select_cursong_key = None
+        data = data or {}
+        if self.score_viewer is not None:
+            self.score_viewer.update_select_data(
+                None, data.get('difficulty'), data.get('score'), data.get('exscore'),
+                data.get('lamp'), jacket_img=data.get('jacket_img'), held=True,
+                edit_token=self.screen_reader.select_edit_token,
+            )
+
     def _process_select(self):
         """選曲画面の処理: OBSテキスト更新 & スコアビューワ編集パネル更新。
         DB への登録はスコアビューワの「自動登録」モード有効時のみ行う。
         """
         api = self.__dict__.get("_developer_api_state")
         data = self.screen_reader.read_from_select()
+        if self.screen_reader.select_held:
+            self._hold_select(data)
+            return
         if not data:
             if api is not None:
                 api.selection()
