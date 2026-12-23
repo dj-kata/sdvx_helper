@@ -2,7 +2,11 @@
 
 Other processes on the same PC can subscribe to the screen state, selected chart, play state, and saved results from SDVX Helper. A match client can consume this data, but the display mode is not a scoring rule. Comparing charts, synchronizing players, calculating match outcomes, and forwarding data to a remote server are the external app's responsibilities. The values are observations of the game screen, not official game data.
 
-S2a does not read scores during gameplay. Live values and observation time are `null`; validity flags are `false`. Saved results are available.
+**S2b validation build:** The fixed test profile passed replay of four independent Spout recordings (two standard and two EX). It does not activate automatically. By default, live values and observation time are `null` and validity flags are `false`; saved results are still available. The R12 chart handoff and non-Spout capture routes still need Windows verification.
+
+For evaluation with your own verified two-mode JSON calibration, set the local file path in `SDVX_PLAY_SCORE_CALIBRATION` in the terminal that launches SDVX Helper before starting the API. Calibrate the markers, score locations and digit references independently for each display mode. Missing or invalid calibration disables live reading. Synthetic success is not game coverage. To compare images, run `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json`.
+
+Use `validation-profile.json` from the Windows integration validation Artifact for the current slot-specific calibration. The older fixed [R9 profile](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json) can still be downloaded (SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`). In a regular packaged build, set `SDVX_PLAY_SCORE_CALIBRATION` to its absolute path before launching the app. Enabling the API alone does not enable live recognition.
 
 ## Setup and connection
 
@@ -42,7 +46,7 @@ Each message is one UTF-8 JSON text frame.
 | `timestamp_ms` | Publication time in Unix milliseconds. Snapshots preserve the original sequence and timestamp. |
 | `data` | Topic-specific object, described below. |
 
-The play sequence can have gaps. After the last subscriber disconnects, invalidating the previous observation uses a new number; re-sending the same state keeps its number.
+The play sequence can have gaps. A fresh observation of an unchanged score is available to new subscribers and snapshot requests with a new sequence, without an extra broadcast. After the last subscriber disconnects, invalidating the previous observation uses a new number; re-sending the same state keeps its number.
 
 ### `screen` and `select`
 
@@ -64,16 +68,41 @@ Leaving the screen clears the public `select.music`. When capture remains contin
 
 ### `play`
 
+Live values come from image recognition and can be unavailable. After a single high misread, a new rising series can correct the previous live value downward. Use `result` to settle matches or save final scores.
+
 ~~~json
 {"version":1,"type":"play","session_id":"s-demo","play_id":"s-demo-3","sequence":1,"timestamp_ms":1797800380000,"data":{"active":true,"music":{"title":"Sample Song","difficulty":"EXH","level":16,"source":"detect"},"score_display":null,"score":null,"ex_score":null,"score_valid":false,"ex_score_valid":false,"valid":false,"observed_at_ms":null}}
 ~~~
 
 `active` identifies a play in progress. Start, end and state changes generate updates, and active plays produce a heartbeat about every two seconds. `music` is provisional; prefer the confirmed result when it is available.
 
-When capture remains continuous and a play screen returns after at least two seconds of unclassified frames near the end, a new ID is deferred while the return is ambiguous. `screen.mode=play` can coexist with `play.active=false`. A result entered within ten seconds of the original departure retains the original ID. A new selection or decision screen, capture source change or capture loss of at least two seconds still establishes a separate episode. This deferral requires continuous capture. A visually indistinguishable retry may remain unassigned until the original deadline.
+When capture remains continuous and a play screen returns after at least two seconds of unclassified frames near the end, a new ID is deferred while the return is ambiguous. `screen.mode=play` can coexist with `play.active=false`. A result entered within ten seconds of the original departure retains the original ID. A new selection or decision screen, capture source change or capture loss of at least two seconds still establishes a separate episode. This deferral requires continuous capture. A visually indistinguishable retry may remain unassigned until the original deadline. With prior valid live-score observations, even a short return waits for increasing score evidence before resuming the original play; the final plateau is not republished. A fresh zero after a previous positive value followed by two consecutive increasing observations identifies a new play. Resuming requires actual accepted growth in a score channel with its own prior value; a plateau in the other channel cannot validate a rejected jump.
 
-Decision-screen retries for the API do not change legacy result fallback, OBS display or notifications. With the API disabled, only the original first read runs. The ten-second deadline starts at the first departure and is not extended by a transient return. A result beyond that deadline may still be saved and confirmed, but with play_id=null.
+Decision-screen retries for the API do not change legacy result fallback, OBS display or notifications. With the API disabled, only the original first read runs. The ten-second deadline starts at the first departure and is not extended by a transient return. A result beyond that deadline may still be saved and confirmed, normally with play_id=null.
 
+For a narrow observed sequence consistent with the track-completion animation, a successful result settlement within fifteen seconds of the first departure may link the original ID. Even in this case, `pending` beyond ten seconds has `play_id=null`. Neither the live feed nor the ten-second deadline is restarted.
+
+This confirmed-only correlation requires a decided chart, continuous observations from the same capture source and subscription generation, valid scores observed less than two seconds before departure, exactly one play-screen return within two seconds with at least one second of continuously fresh but unclassified HUD observations before a second departure, and an independently recognized cleared result matching the title, difficulty, level and final score values exactly. Both scores must match in standard mode; only EX is compared in EX-only mode. A retry evidenced by zero followed by coherent growth gets a new ID; the preceding decision is retained privately for result verification only, without filling the new play's public `music`. Capture interruption, selection, an additional return, a subscription-generation change, numerical observations during the ambiguous return, a failed result or missing/conflicting evidence prevent late linking. This is a conservative sequence-based inference, not dedicated completion-animation image recognition; insufficient evidence leaves the ID unlinked.
+
+A separate two-stage PUC sequence can recover an ID only after successful persistence, within both 20 seconds of the first departure and 10 seconds of the end of the second stage. A pending result after the original ten seconds still has `play_id=null`.
+
+- The first return starts at least two but less than four seconds after departure and lasts less than two seconds. Fresh unclassified observations must bracket a single series of multiple observations of the identical final HUD and values spanning at most half a second. These scores are never republished.
+- The second return starts less than one second later. Fresh unclassified observations must span at least one second. This stage must end within ten seconds of the original departure.
+- Continuous capture with the same source and subscription generation, a matching decided title, difficulty and level, an independently recognized result, matching final values, a PUC lamp and a saved standard score of 10,000,000 are required. In EX mode only EX is compared with live scores. Selection, a new decision, retry, capture loss, another return or conflicting values retire the candidate.
+
+These limits conservatively describe an observed sequence. Animation images are not classified directly. Other sequences or incomplete observations can leave even a PUC unlinked.
+
+A held score jump is not accepted just because time passes while the reading stays flat or fluctuates slightly. This also applies during an ambiguous play-screen return: the original allowance is retained, and resuming on valid growth in one field does not release an outstanding jump in the other. A misread within the allowed range can still be published temporarily. Use saved results for final scores in both modes.
+
+When live recognition is available, show the standard score only for `active && score_valid` and EX only for `active && ex_score_valid`. `valid` is true only when both are valid. `score_display` describes the large number on screen, never the meaning of `score` (standard) or `ex_score` (EX). Scores are integers; a detected zero is not `null`. `observed_at_ms` is the capture time of a valid observation in Unix milliseconds, not refreshed by replay or a heartbeat.
+
+For an EX gameplay HUD without a standard-score field, explicitly set `modes.ex_score.score` to `null` in the calibration JSON. The reader skips that field and does not count it as a digit error. It does not substitute the MAX difference, maximum chain, a previous value, or an estimate. The main EX field is required. Use separate gameplay captures to check whether the standard HUD has a secondary score. Existing synthetic calibrations that define both fields still work.
+
+Example excerpt from `data` when EX zero is recognized. Check `active && ex_score_valid` and observation freshness, not `valid`, for EX-only display. If EX cannot be read, `ex_score` and `observed_at_ms` are `null` and all validity flags are false. An unknown display mode also sets `score_display` to `null`. Confirmed results continue to use the values successfully saved by the app.
+
+```json
+{"active":true,"score_display":"ex_score","score":null,"score_valid":false,"ex_score":0,"ex_score_valid":true,"valid":false,"observed_at_ms":1797800380100}
+```
 
 ### `result`
 
@@ -93,3 +122,5 @@ Decision-screen retries for the API do not change legacy result fallback, OBS di
 - Hide live scores on invalid input, play end, capture loss, disconnect, or five seconds after the last valid observation. Repeated heartbeats with an unchanged observation do not extend this deadline. The example computes the remaining time from the observation on the same PC, then uses a monotonic clock for elapsed time. Clock synchronization across players is not required.
 - Slow connections may have intermediate updates coalesced or may be disconnected. Reconnect to retrieve the latest state. This is not replay of events missed while disconnected and does not provide exactly-once delivery.
 - Player names, internal DB row IDs, rivals, tokens, connection configuration, paths, images, jackets and webhook URLs are not sent. HTTP APIs, daily aggregates, write operations and remote match connections are out of scope.
+
+The verifier reports raw OCR separately from the values accepted by the production play state when replayed using CSV `play_id` and `elapsed_ms`. To pass its minimum check, both reports must have no incorrect values or input errors, plus at least one exact match with a non-null main score (including zero) for each display mode. Missing frames remain in the accuracy denominator. A pass alone is not sufficient: evaluate the standard and EX displays independently on plays not used for calibration.

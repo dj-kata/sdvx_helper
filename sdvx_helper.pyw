@@ -146,6 +146,8 @@ class MainWindow(MainWindowUI):
 
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
+        self._developer_play_reader = None
+        self._developer_play_diagnostics = None
         self._developer_api_state = None
         self._developer_api_server = None
         self._developer_api_timer = None
@@ -894,13 +896,69 @@ class MainWindow(MainWindowUI):
 
             server = DeveloperApiServer(port)
             state = DeveloperApiState(server)
+            self._developer_play_reader = self._configured_play_reader()
             server.start(state.initial())
         except Exception as exc:
             self._developer_api_failed(port, str(exc))
             return
         self._developer_api_server = server
         self._developer_api_state = state
+        diagnostic_dir = os.environ.get("SDVX_PLAY_SCORE_DIAGNOSTICS")
+        if (diagnostic_dir and self._developer_play_reader is not None
+                and self._developer_play_diagnostics is None):
+            try:
+                from src.live_score_diagnostics import LiveScoreDiagnostics
+                self._developer_play_diagnostics = LiveScoreDiagnostics(
+                    diagnostic_dir, self._developer_play_reader.calibration)
+            except Exception:
+                logger.warning("ライブスコア診断を開始できませんでした", exc_info=True)
         self._schedule_developer_api_poll()
+
+    @staticmethod
+    def _configured_play_reader():
+        path = os.environ.get("SDVX_PLAY_SCORE_CALIBRATION")
+        if not path:
+            return None
+        from src.play_score_reader import PlayScoreCalibration, PlayScoreReader
+
+        try:
+            return PlayScoreReader(PlayScoreCalibration.from_json(Path(path)))
+        except (OSError, ValueError, TypeError, KeyError):
+            logger.warning("ライブスコアの校正設定が無効です。ライブ値は配信しません")
+            return None
+
+    def _read_developer_play(self, api, fresh, sampled_at):
+        if not fresh or self._developer_play_reader is None:
+            return
+        generation = api.transport.play_generation()
+        if generation is None:
+            return
+        now = monotonic()
+        if sampled_at is None or not 0 <= now - sampled_at < 1.0:
+            api.observe_live(None, None, generation, now=now)
+            return
+        observed = time_ns() // 1_000_000 - int((now - sampled_at) * 1000)
+        image = (self.screen_reader.corrected_screen
+                 if self.screen_reader.get_orientation() is not None else None)
+        raw = self._developer_play_reader.read(image)
+        finished = monotonic()
+        expired = finished - sampled_at >= 1.0
+        value = None if expired else raw
+        diagnostic = self.__dict__.get("_developer_play_diagnostics")
+        if diagnostic is None:
+            api.observe_live(value, observed, generation, sampled_at=sampled_at)
+            return
+        state = {}
+        api.observe_live(value, observed, generation, sampled_at=sampled_at, diagnostic=state)
+        try:
+            token = (self.obs_manager.capture_sample
+                     if self.obs_manager.is_spout_capture() else None)
+            diagnostic.capture(image, raw, state, token=token, observed_ms=observed,
+                               sampled_at=sampled_at, read_finished_at=finished,
+                               normalization=getattr(self.screen_reader, "normalization_evidence", None),
+                               expired_before_handoff=expired)
+        except Exception:
+            logger.warning("ライブスコア診断の記録に失敗しました", exc_info=True)
 
     def _schedule_developer_api_poll(self):
         # Use one coalescing timer, and only while an API bind/stop is pending.
@@ -963,11 +1021,12 @@ class MainWindow(MainWindowUI):
 
             if api is not None:
                 sampled_at = self.obs_manager.capture_sample_at if track_spout else capture_started
-                api.frame(True, token, sampled_at=sampled_at)
+                fresh = api.frame(True, token, sampled_at=sampled_at)
 
             diagnostic = self.__dict__.get("_chart_detect_diagnostics")
-            if diagnostic is not None and diagnostic.extended and (diagnostic.enabled or diagnostic.result_enabled
-                                                                  or diagnostic.terminal_enabled):
+            if (self.__dict__.get("_developer_play_diagnostics") is not None
+                    or (diagnostic is not None and diagnostic.extended
+                        and (diagnostic.enabled or diagnostic.result_enabled or diagnostic.terminal_enabled))):
                 self.screen_reader.update_screen(self.obs_manager.screen, diagnostics=True)
             else:
                 self.screen_reader.update_screen(self.obs_manager.screen)
@@ -1024,6 +1083,9 @@ class MainWindow(MainWindowUI):
             elif self.current_mode == detect_mode.detect:
                 self._detect_frame_token = token
                 self._process_detect()
+            elif self.current_mode == detect_mode.play:
+                if api is not None:
+                    self._read_developer_play(api, fresh, sampled_at)
             elif self.current_mode.is_result_screen():
                 # A cached Spout frame can outlive a timer tick. It must
                 # never count as a second OCR observation of the result.
@@ -1876,6 +1938,8 @@ class MainWindow(MainWindowUI):
             discovery.close()
         logger.info("アプリ終了処理開始")
         self._stop_developer_api()
+        if self._developer_play_diagnostics is not None:
+            self._developer_play_diagnostics.close()
         try:
             self.config.load_config()
             self.obs_manager.set_config(self.config)
