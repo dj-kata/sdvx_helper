@@ -25,7 +25,10 @@ protect existing settings and databases.
 They do not reuse an existing app directory or cached build output. The
 distribution ZIP is replaced only after packaging and any requested sync have
 succeeded. The normal runtime directory, settings, database and logs are not
-deleted. Do not upload credentials, private settings, databases, captures or
+deleted. The `dist` target also copies the clean packaged content to
+`to_bin/` rather than the obsolete, untracked `html/` directory. `build-sync`
+re-synchronizes the reserved standard profile if its bytes differ, even if
+metadata matches. Do not upload credentials, private settings, databases, captures or
 received logs to GitHub. If an older package is confirmed to contain credentials,
 revoke and rotate them and review the distribution history.
 
@@ -34,7 +37,11 @@ revoke and rotate them and review the distribution history.
 Pushes to `test/sdvx-integration` run the regression suite and a clean Windows
 x64 build with Python 3.12. Only the validation ZIP is uploaded as an Actions
 artifact; no Actions secrets are passed. Artifacts expire after seven days
-and are not published as releases. To launch a downloaded executable with
-calibration enabled, set `SDVX_PLAY_SCORE_CALIBRATION` to the absolute path of
-the bundled calibration JSON. CI does not replace real Windows testing with
-OBS and Spout.
+and are not published as releases. The old test-specific `validation-profile.json`
+is only for explicit evaluation. Regular distributions ship the evaluated public
+standard profile, `play-score-calibration.json`, next to the executable. Enable
+the API and subscribe to `play`; no environment variable is needed.
+Packaging checks the exact SHA-256 at input and output. A missing or changed
+profile fails the build before replacing the previous ZIP. Save custom profiles
+at a separate path, using `SDVX_PLAY_SCORE_CALIBRATION` only if needed.
+CI does not replace real Windows testing with OBS and Spout.

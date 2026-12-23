@@ -1,0 +1,57 @@
+name: Bundled calibration
+on:
+  pull_request:
+    paths:
+      - 'sdvx_helper.pyw'
+      - 'setup.py'
+      - 'Makefile'
+      - 'src/play_calibration_resource.py'
+      - 'misc/calibration/**'
+      - 'misc/test_bundled_calibration.py'
+      - 'misc/verify_bundled_distribution.py'
+      - '.github/workflows/bundled-calibration.yml'
+permissions:
+  contents: read
+jobs:
+  windows-regular-package:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.15'
+          enable-cache: false
+      - name: Windows fixed-dependency regressions
+        shell: pwsh
+        run: |
+          uv run --isolated --locked --python 3.12 python -B -m unittest discover -s misc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path tests) {
+            uv run --isolated --locked --python 3.12 python -B -m unittest discover -s tests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Freeze normal package (no validation launcher or profile injection)
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'regular-package'
+          $app = Join-Path $stage 'sdvx_helper'
+          uv run --isolated --locked --no-env-file --python 3.12 python setup.py build_exe "--build-exe=$app"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Path "$app/lib/PySide6/Qt6WebEngine*.dll" -ErrorAction SilentlyContinue
+          $archive = Join-Path $env:RUNNER_TEMP 'sdvx_helper.zip'
+          Compress-Archive -LiteralPath $app -DestinationPath $archive
+          uv run --isolated --locked --python 3.12 python -B -m misc.verify_bundled_distribution $archive --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PACKAGE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sdvx-helper-regular-${{ github.sha }}
+          path: ${{ env.PACKAGE_ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7

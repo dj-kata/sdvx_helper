@@ -10,6 +10,9 @@ from pathlib import Path
 
 from cx_Freeze import Executable, setup
 from cx_Freeze.command.build_exe import build_exe as cx_build_exe
+from src.play_calibration_resource import (
+    BUNDLED_PROFILE_NAME, SOURCE_PROFILE_PATH, verify_bundled_profile,
+)
 
 PROJECT_NAME = "sdvx_helper"
 ENTRY_POINT = "sdvx_helper.pyw"
@@ -55,7 +58,9 @@ def assert_private_files_absent(directory: Path) -> None:
         )
 
 
-include_files: list[tuple[str, str]] = []
+# Include only the pinned, public R26 profile, not its enclosing misc directory.
+verify_bundled_profile(SOURCE_PROFILE_PATH)
+include_files: list[tuple[str, str]] = [(str(SOURCE_PROFILE_PATH), BUNDLED_PROFILE_NAME)]
 
 # PySide6 needs the Qt plugin tree next to the frozen executable.
 try:
@@ -146,6 +151,7 @@ build_exe_options = {
         "src.obs_dialog",
         "src.obs_websocket_manager",
         "src.play_score_reader",
+        "src.play_calibration_resource",
         "src.portal_manager",
         "src.portal_uploaded_scores",
         "src.result",
@@ -214,6 +220,7 @@ class build_exe(cx_build_exe):
             assert_private_files_absent(Path(resource_dir))
         super().run()
         assert_private_files_absent(src)
+        verify_bundled_profile(src / BUNDLED_PROFILE_NAME)
         if spout_package:
             package = src / "lib" / "SpoutGL"
             if not (package / "Spout.dll").is_file() or not any(package.glob("_spoutgl*.pyd")):

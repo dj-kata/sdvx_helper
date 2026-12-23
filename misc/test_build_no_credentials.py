@@ -4,12 +4,17 @@ from io import StringIO
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sys
 import tempfile
 from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
+
+from src.play_calibration_resource import (
+    BUNDLED_PROFILE_NAME, SOURCE_PROFILE_PATH, verify_bundled_profile,
+)
 
 SETUP = Path(__file__).resolve().parents[1] / "setup.py"
 FIXTURE = "synthetic-test-data-not-a-credential"
@@ -24,6 +29,7 @@ class FakeFreezeCommand:
         stage = Path(self.build_exe)
         stage.mkdir(parents=True)
         (stage / "public-file.txt").write_text("built", encoding="utf-8")
+        shutil.copyfile(SOURCE_PROFILE_PATH, stage / BUNDLED_PROFILE_NAME)
 
 
 class BuildWithoutCredentialsTest(unittest.TestCase):
@@ -54,7 +60,7 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module, options = self.setup_module(root)
-            self.assertEqual(options["include_files"], [])
+            self.assertEqual(options["include_files"], [(str(SOURCE_PROFILE_PATH), BUNDLED_PROFILE_NAME)])
             self.assertTrue({"src.portal_secret", "src.credentials", "src.credentials_encrypted"}
                             <= set(options["excludes"]))
             self.assertNotIn("src.storage", options["includes"])
@@ -62,6 +68,7 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
             with chdir(root):
                 module["build_exe"]().run()
             self.assertTrue((root / "sdvx_helper/public-file.txt").is_file())
+            verify_bundled_profile(root / "sdvx_helper" / BUNDLED_PROFILE_NAME)
             self.assertFalse((root / "build/portal_secret.txt").exists())
             self.assertFalse((root / "build/jacket_webhooks.env").exists())
 
@@ -114,6 +121,33 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
                     command.run()
                 self.assertFalse(command.called)
                 self.assertEqual(bad.read_text(encoding="utf-8"), FIXTURE)
+
+    def test_missing_or_changed_bundled_origin_fails_before_build(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "profile.json"
+                if corrupt:
+                    path.write_text("{}")
+                with patch("src.play_calibration_resource.SOURCE_PROFILE_PATH", path):
+                    with self.assertRaises((OSError, ValueError)):
+                        self.setup_module(root)
+                self.assertFalse((root / "build").exists())
+
+    def test_missing_or_changed_frozen_profile_is_not_copied(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                module, _ = self.setup_module(root)
+                def incomplete(command):
+                    path = root / command.build_exe
+                    path.mkdir(parents=True)
+                    if corrupt:
+                        (path / BUNDLED_PROFILE_NAME).write_text("{}")
+                with chdir(root), patch.object(FakeFreezeCommand, "run", incomplete):
+                    with self.assertRaises((OSError, ValueError)):
+                        module["build_exe"]().run()
+                self.assertFalse((root / "sdvx_helper").exists())
 
     def test_private_freezer_output_not_copied(self):
         with tempfile.TemporaryDirectory() as directory:

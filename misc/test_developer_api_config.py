@@ -93,10 +93,31 @@ class DeveloperApiLifecycleTests(TestCase):
         self.app.config.developer_api_enabled = True
         self.app._sync_developer_api()
         self.servers[0].start.assert_called_once_with(self.initial)
+        from src.play_calibration_resource import BUNDLED_PROFILE_SHA256
+        self.assertEqual(self.app._developer_play_reader.calibration.sha256, BUNDLED_PROFILE_SHA256)
         state = self.app._developer_api_state
         self.app._sync_developer_api()
         self.server_factory.assert_called_once_with(8770)
         self.assertIs(self.app._developer_api_state, state)
+
+    def test_enabled_at_start_and_reenabled_invalid_override(self):
+        import os
+        from src.play_calibration_resource import BUNDLED_PROFILE_SHA256
+        self.app.config.developer_api_enabled = True
+        self.app._sync_developer_api()
+        self.assertEqual(self.app._developer_play_reader.calibration.sha256, BUNDLED_PROFILE_SHA256)
+        self.app.config.developer_api_enabled = False
+        self.app._sync_developer_api()
+        self.assertIsNone(self.app._developer_play_reader)
+        self.assertIsNone(self.app._developer_api_state)
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "SDVX_PLAY_SCORE_CALIBRATION": str(Path(directory) / "missing.json")
+        }):
+            self.app.config.developer_api_enabled = True
+            self.app._sync_developer_api()
+            self.assertIsNone(self.app._developer_play_reader)
+            self.assertIsNotNone(self.app._developer_api_state)
+        self.app._developer_api_failed.assert_not_called()
 
     def test_new_port_waits_for_old_listener_and_close_retires_state(self):
         self.app.config.developer_api_enabled = True

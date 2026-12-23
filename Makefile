@@ -37,9 +37,13 @@ $(target_zip) build-sync dist:
 	if [ "$@" = build-sync ]; then \
 		mkdir -p -- "$(SYNC_DEST)/$(project_name)"; \
 		$(RSYNC) -av -- "$$app/" "$(SYNC_DEST)/$(project_name)/"; \
+		if ! cmp -s "$$app/play-score-calibration.json" "$(SYNC_DEST)/$(project_name)/play-score-calibration.json"; then \
+			$(RSYNC) -av --checksum -- "$$app/play-score-calibration.json" "$(SYNC_DEST)/$(project_name)/"; \
+			cmp -s "$$app/play-score-calibration.json" "$(SYNC_DEST)/$(project_name)/play-score-calibration.json"; \
+		fi; \
 	elif [ "$@" = dist ]; then \
 		mkdir -p to_bin; \
-		cp -a html version.txt "$$app"/*.exe to_bin/; \
+		cp -a "$$app/." to_bin/; \
 	fi; \
 	mv -fT -- "$$stage/$(target_zip)" "$(target_zip)"
 

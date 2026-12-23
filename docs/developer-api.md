@@ -2,11 +2,13 @@
 
 sdvx_helper の画面状態、選曲した譜面、プレー状態、保存済みリザルトを同じPCのアプリから購読できます。対戦アプリへ渡すこともできますが、表示モードと対戦の採点ルールは別です。参加者の同期・勝敗判定・サーバー転送は外部アプリの役割です。値は画面の認識結果で、ゲームの公式データではありません。
 
-**S2b検証版:** 固定の試験用校正で、Spoutの独立収録4プレー（通常・EX各2本）を再生検証しました。校正は自動では有効化しません。既定ではライブ値と観測時刻は `null`、有効フラグは `false` です。保存済みリザルトの配信は使えます。WindowsではR12の曲情報引き継ぎと、Spout以外の取得経路が未確認です。
+**ライブスコア:** 通常配布版には検証済みの標準校正（R26）を同梱しています。キャプチャ設定済みの環境で開発者向けAPIをONにし、WebSocketの `play` を購読してからプレーを開始するだけでライブ値を取得できます。JSONの取得・配置や環境変数の設定は不要です。画面の読取に失敗したときはライブ値を `null`、有効フラグを `false` とします。EX表示の通常スコア欄は非表示なので `score=null`、`score_valid=false` です。EXスコアの0は有効値です。
 
-評価者が用意した両モードの校正JSONで検証する場合は、SDVX Helperを起動する端末で環境変数 `SDVX_PLAY_SCORE_CALIBRATION` にそのローカルファイルを指定してからAPIを起動してください。両モードのラベル・座標・数字参照値を実画面で別々に校正します。未指定・不正な設定ではライブ読取をしません。合成画像の成功は実機対応を意味しません。画像比較は `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json` で実行できます。
+標準校正は exe と同じディレクトリの `play-score-calibration.json`（ソースでは `misc/calibration/s2b-r26.json`、SHA-256: `9936ec5f19980678a23a88e955e67536316a9f53080b6c992faf60e0116b2eb0`）です。独立収録4プレーの再生とWindows実機確認に使った固定データであり、全解像度・取得方式での認識を保証するものではありません。
 
-桁別の補正を含む最新版の校正には、Windows統合検証Artifactの `validation-profile.json` を使ってください。固定の[旧R9校正JSON](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json)をローカルに保存できます（SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`）。通常配布版でも、保存したファイルの絶対パスを環境変数 `SDVX_PLAY_SCORE_CALIBRATION` に指定して起動したときだけ読み取りが有効になります。APIをONにするだけでは無校正のままです。
+上級者は起動前に環境変数 `SDVX_PLAY_SCORE_CALIBRATION` に別の検証済みJSONへの絶対パスを指定できます。未設定・空白のみなら同梱版、明示指定が不正なら同梱版へ切り替えずライブ値のみ無効になります。同梱版の欠落・破損でも同様で、結果保存・確定通知等は継続します。初期化時の `log/sdvx_helper.log` の `ライブスコア校正 [bundled]` または `[external]` で読み込み元と成否を確認してください。標準ファイル名は配布専用で、個人の校正は別名・別の場所へ保存してください。
+
+比較用の[旧R9校正JSON](https://raw.githubusercontent.com/dj-kata/sdvx_helper/83e3bff86191ff52c661f40aa9467c3b15fcc5b5/misc/calibration/s2b-r9.json)（SHA-256: `80d562f9f95e2780debacfdbd43ca5dde967402d0d0b281f834be9d68ced6350`）も引き続き外部指定できます。評価用の画像比較は `python misc/verify_play_scores.py --images ./samples --expected ./samples/expected.csv --calibration ./samples/calibration.json` を使ってください。
 
 ## 設定と接続
 
