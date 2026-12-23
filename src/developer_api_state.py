@@ -23,6 +23,7 @@ PUC_WINDOW = 20.0
 PUC_FIRST_RETURN_LIMIT = 4.0
 PUC_ECHO_LIMIT = 0.5
 RESULT_RESUME = 1.0
+RETRY_FLASH_LIMIT = 0.5
 HEARTBEAT = 2.0
 DIFFICULTIES = {"novice": "NOV", "advanced": "ADV", "exhaust": "EXH", "maximum": "MXM"}
 RESULT_DISPLAYS = {"result": "score", "result_exscore": "ex_score"}
@@ -83,6 +84,7 @@ class _Completion:
     echo_end: float | None = None
     interlude: float | None = None
     finished: float | None = None
+    after_flash: bool = False
 
     @property
     def deadline(self):
@@ -109,6 +111,37 @@ class _Completion:
         elif self.last_blank > self.echo_start or sample > self.echo_start + PUC_ECHO_LIMIT:
             return False
         self.echo_end = sample
+        return True
+
+
+@dataclass
+class _RetryProbe:
+    """One unrecognized result flash. Never carry a play ID into a retry."""
+    chart: dict
+    generation: int
+    ceiling: tuple
+    departure: float
+    entered: float
+    started: float | None = None
+    last_sample: float | None = None
+    previous: tuple | None = None
+    verified: bool = False
+
+    def observe(self, sample, mode, values):
+        # Demand a fresh zero and two consecutive increases below BOTH
+        # previous values. Heartbeats and rejected OCR cannot prove a reset.
+        if mode != "score" or None in values or sample < self.started:
+            return False
+        if self.last_sample is None:
+            if sample >= self.started + FRAME_TIMEOUT or values != (0, 0):
+                return False
+        elif not self.last_sample < sample < self.last_sample + FRAME_TIMEOUT:
+            return False
+        elif values != (0, 0) or self.previous != (0, 0):
+            if not all(a < b < cap for a, b, cap in zip(self.previous, values, self.ceiling)):
+                return False
+            self.verified = self.previous != (0, 0)
+        self.previous, self.last_sample = values, sample
         return True
 
 
@@ -225,6 +258,7 @@ class DeveloperApiState:
     def _reset_score_history(self):
         self._retry_evidence = self._resume_evidence = self._return_observation = None
         self._completion = self._completion_live = self._completion_chart = None
+        self._retry_probe = None
         self._accepted = [None, None]
         self._score_floor = [None, None]
         self._rejoin_ceiling = [None, None]
@@ -444,7 +478,7 @@ class DeveloperApiState:
                 self._completion_live = None
             return
         fields = (0, 1) if mode == "score" else (1,)
-        if (self._completion_chart is not None
+        if ((self._completion_chart is not None or self._retry_probe and self._retry_probe.verified)
                 and all(self._live_values[i] is not None and self._live_values[i] > 0
                         and self._rejoin_ceiling[i] is None and self._suspect[i] is None
                         and self._recovery[i] is None for i in fields)):
@@ -457,16 +491,27 @@ class DeveloperApiState:
             self._completion = None
             last = self._completion_live
             chart = self._completion_chart
+            probe = self._retry_probe
+            self._retry_probe = None
+            if (probe and probe.verified and last and last[0] == "score"
+                    and all(v > cap for v, cap in zip(last[3], probe.ceiling))):
+                chart = probe.chart
             if (old == "play" and mode == "init" and last is not None
                     and _identity(chart) is not None
                     and last[1] == self.transport.play_generation()
                     and 0 <= now-last[2] < CAPTURE_GAP):
-                self._completion = _Completion(self._play_id, chart, now, last[1], last[0], last[3])
+                self._completion = _Completion(self._play_id, chart, now, last[1], last[0], last[3],
+                                               after_flash=probe is not None)
             self._completion_live = None
             return
         candidate = self._completion
         if candidate is None:
             return
+        if (old == "init" and mode == "result" and candidate.return_at is None
+                and not candidate.after_flash and candidate.display == "score"
+                and candidate.departure < now < candidate.departure + CAPTURE_GAP):
+            self._retry_probe = _RetryProbe(candidate.chart, candidate.generation, candidate.values,
+                                            candidate.departure, now)
         if old == "init" and mode == "play" and candidate.return_at is None:
             if candidate.interlude is None and candidate.departure <= now < candidate.departure + PUC_FIRST_RETURN_LIMIT:
                 candidate.puc = now >= candidate.departure + CAPTURE_GAP
@@ -539,6 +584,12 @@ class DeveloperApiState:
         elif mode is not None:
             self._live_values = (self._validated_score(0, reading.score, now),
                                  self._validated_score(1, reading.ex_score, now))
+        probe = self._retry_probe
+        if probe is not None and not probe.verified:
+            if (probe.started is None or generation != probe.generation or now > probe.departure + RESULT_BRIDGE
+                    or any(x is not None for x in self._rejoin_ceiling)
+                    or not probe.observe(sample, mode, self._live_values)):
+                self._retry_probe = None
         self._record_completion_live(mode, generation, sample, reading)
         self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
         self._live_sample_at = sample if self._live_observed is not None else None
@@ -621,6 +672,10 @@ class DeveloperApiState:
             self._invalid_live(now)
         if self._live_sample_at is not None and now >= self._live_sample_at + FRAME_TIMEOUT:
             self._invalid_live(now)
+        probe = self._retry_probe
+        if probe is not None and (not available or self.transport.play_generation() != probe.generation
+                                  or not probe.verified and now > probe.departure + RESULT_BRIDGE):
+            self._retry_probe = None
         completion = self._completion or (self._result.late_completion if self._result else None)
         if completion is not None and (now > completion.deadline
                                       or self.transport.play_generation() != completion.generation):
@@ -740,6 +795,19 @@ class DeveloperApiState:
             self._screen()
             return
 
+        # The only admissible path across an unconfirmed flash is
+        # result -> init -> a new play. Do not reopen the aborted play.
+        retry = None
+        probe = self._retry_probe
+        if probe is not None and not self._active:
+            short_unread = (old == "result" and mode == "init" and self._result is not None
+                            and not self._result.handled and self._result.recognized_key is None
+                            and now < probe.entered + RETRY_FLASH_LIMIT)
+            if not short_unread:
+                if (old == "init" and mode == "play" and self._result_gap
+                        and self._result_gap[1] + CAPTURE_GAP <= now < probe.departure + DETECT_HANDOFF):
+                    retry = probe
+                self._retry_probe = None
         self._completion_transition(old, mode, now)
         if self._active:
             self._active = False
@@ -767,6 +835,9 @@ class DeveloperApiState:
             resumed = gap is not None and old == "init" and now-gap[2] < CAPTURE_GAP
             if not (old == "init" and self._defer_play_return(now)):
                 self._start_play(now, resumed=resumed)
+                if retry is not None and not resumed and self._play_music is None:
+                    retry.started = now
+                    self._retry_probe = retry
         elif mode == "result":
             resume = self._result_gap
             gap = self._play_gap
@@ -801,6 +872,8 @@ class DeveloperApiState:
 
     @_guard
     def observe_result_identity(self, title, difficulty, score, lamp):
+        if self.mode == "result" and (title or score is not None or lamp is not None):
+            self._retry_probe = None
         # An independently recognized result before a flicker supplies a
         # stronger constraint than the provisional chart (which can misread).
         context = self._result
@@ -855,6 +928,8 @@ class DeveloperApiState:
                     and (not candidate.puc or (
                         _lamp(row.lamp) == "puc" and _number(row.score) == 10_000_000
                         and context.recognized_key is not None))
+                    and (not candidate.after_flash or (
+                        not candidate.puc and context.recognized_key is not None))
                     and matched_scores):
                 context.play_id, context.provisional = candidate.play_id, candidate.chart
         before = _identity(context.provisional)
