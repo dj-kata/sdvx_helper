@@ -1105,6 +1105,9 @@ class MainWindow(MainWindowUI):
 
     def _hold_select(self, data):
         """Discard automatic state, including a hidden viewer's pending retry."""
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.selection()
         self.current_title = None
         self.current_diff = None
         self._last_select_cursong_key = None
