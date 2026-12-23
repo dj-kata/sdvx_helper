@@ -28,6 +28,7 @@ def inspect_members(z, depth=0):
         assert not DENIED.search(name.name), "unexpected private file name"
         assert not any(p.casefold() in {"log", "logs", "sdvx-captures"} for p in name.parts[:-1])
         assert name.name.casefold() not in {"s2b-r9.json", "s2b-r26.json", "validation-profile.json", "validation-revision.txt"}
+        assert not (depth and name.name.casefold() == BUNDLED_PROFILE_NAME.casefold()), "nested calibration copy"
         members.append(str(name))
         if depth < 2 and name.suffix.casefold() == ".zip":
             assert entry.file_size <= 512 * 2**20
@@ -108,6 +109,39 @@ def smoke(zip_path, unrelated=False):
                 proc.wait(timeout=15)
 
 
+
+def check_update_copy(zip_path):
+    """Exercise the existing updater's robocopy flags, with dummy runtime data.
+
+    No updater restart, installation, or real existing environment is involved.
+    """
+    with ZipFile(zip_path) as archive:
+        profile = archive.read(f"sdvx_helper/{BUNDLED_PROFILE_NAME}")
+    for old_profile in (None, b"old-package-profile"):
+        with tempfile.TemporaryDirectory(prefix="sdvx-update-copy-") as tmp:
+            root = Path(tmp)
+            source, dest = root / "new source", root / "old dest"
+            source.mkdir()
+            dest.mkdir()
+            (source / BUNDLED_PROFILE_NAME).write_bytes(profile)
+            (source / "version.txt").write_text("v.2.1.0")
+            (dest / "version.txt").write_text("old")
+            if old_profile is not None:
+                (dest / BUNDLED_PROFILE_NAME).write_bytes(old_profile)
+            personal = dest / "custom calibration.json"
+            personal.write_bytes(b"dummy-user-calibration")
+            # Same replacement options as src/update.py on #58. version.txt
+            # is copied separately by the existing restart script.
+            copied = subprocess.run(["robocopy", str(source), str(dest), "/E",
+                                     "/COPY:DAT", "/IS", "/IT", "/R:5", "/W:2",
+                                     "/XF", "version.txt"], capture_output=True, timeout=30)
+            assert copied.returncode < 8, f"robocopy failure: {copied.returncode}"
+            assert (dest / BUNDLED_PROFILE_NAME).read_bytes() == profile
+            assert personal.read_bytes() == b"dummy-user-calibration"
+            assert (dest / "version.txt").read_text() == "old"
+    print("Updater copy flags: old/absent standard replaced; separate external profile preserved")
+
+
 def main():
     assert __debug__
     parser = argparse.ArgumentParser(description=__doc__)
@@ -116,6 +150,7 @@ def main():
     args = parser.parse_args()
     inspect(args.archive)
     if args.smoke:
+        check_update_copy(args.archive)
         smoke(args.archive)
         smoke(args.archive, unrelated=True)
 

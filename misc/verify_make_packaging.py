@@ -68,11 +68,23 @@ if os.getenv("STUB_FAILURE") == "archive":
     raise SystemExit(18)
 """)
         self.stub("sync", """import os, shutil, sys
-if sys.argv[1:3] != ["-av", "--"] or len(sys.argv) != 5:
+from pathlib import Path
+if sys.argv[1:4] == ["-av", "--checksum", "--"] and len(sys.argv) == 6:
+    shutil.copy2(sys.argv[4], sys.argv[5])
+elif sys.argv[1:3] == ["-av", "--"] and len(sys.argv) == 5:
+    if os.getenv("STUB_FAILURE") == "sync":
+        raise SystemExit(19)
+    # Simulate rsync quick-check skipping a corrupt same-size/same-mtime profile.
+    dest = Path(sys.argv[4]) / "play-score-calibration.json"
+    if os.getenv("STUB_FAILURE") == "same-size-time":
+        assert dest.stat().st_size == (Path(sys.argv[3]) / dest.name).stat().st_size
+        data = dest.read_bytes()
+        shutil.copytree(sys.argv[3], sys.argv[4], dirs_exist_ok=True)
+        dest.write_bytes(data)
+    else:
+        shutil.copytree(sys.argv[3], sys.argv[4], dirs_exist_ok=True)
+else:
     raise SystemExit(9)
-if os.getenv("STUB_FAILURE") == "sync":
-    raise SystemExit(19)
-shutil.copytree(sys.argv[3], sys.argv[4], dirs_exist_ok=True)
 """)
 
     def stub(self, name, body):
@@ -125,6 +137,17 @@ shutil.copytree(sys.argv[3], sys.argv[4], dirs_exist_ok=True)
         self.assertEqual((self.dest / "sdvx_helper.exe").read_bytes(), b"new-dummy-exe")
         self.assertFalse((self.dest / "config.json").exists())
         self.assertFalse((self.dest / "log").exists())
+
+    def test_sync_quick_check_cannot_leave_corrupt_standard(self):
+        reserved = self.dest / PROFILE_NAME
+        reserved.write_bytes(b"x" * len(PROFILE.read_bytes()))
+        personal = self.dest / "my-external.json"
+        personal.write_bytes(b"my profile")
+        result = self.make("build-sync", "same-size-time")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reserved.read_bytes(), PROFILE.read_bytes())
+        self.assertEqual(personal.read_bytes(), b"my profile")
+        self.assert_clean_zip()
 
     def test_dist_includes_pinned_profile_and_exe(self):
         result = self.make("dist")

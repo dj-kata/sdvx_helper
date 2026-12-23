@@ -25,7 +25,10 @@ protect existing settings and databases.
 They do not reuse an existing app directory or cached build output. The
 distribution ZIP is replaced only after packaging and any requested sync have
 succeeded. The normal runtime directory, settings, database and logs are not
-deleted. Do not upload credentials, private settings, databases, captures or
+deleted. The `dist` target also copies the clean packaged content to
+`to_bin/` rather than the obsolete, untracked `html/` directory. `build-sync`
+re-synchronizes the reserved standard profile if its bytes differ, even if
+metadata matches. Do not upload credentials, private settings, databases, captures or
 received logs to GitHub. If an older package is confirmed to contain credentials,
 revoke and rotate them and review the distribution history.
 
