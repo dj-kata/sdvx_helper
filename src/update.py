@@ -10,14 +10,20 @@ import tempfile
 import threading
 import webbrowser
 from pathlib import Path
-from urllib.parse import quote
 from packaging import version
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 import traceback
+from stream_helper_core.github_update import (
+    GitHubReleases, GitHubUpdateError, download_verified_asset, parse_release_version,
+)
 from src.logger import get_logger
 logger = get_logger(__name__)
+
+class UpdateCancelled(Exception):
+    """Stop preparing an update without treating the cancellation as an error."""
+
 
 class GitHubUpdater:
     def __init__(self, github_author='', github_repo='', zipfile_basename='', current_version='', main_exe_name=None, updator_exe_name=None, include_prerelease_updates=False):
@@ -49,11 +55,10 @@ class GitHubUpdater:
         self.last_release_notes = ''
         self.last_release_url = ''
         self.last_release_is_prerelease = False
+        self.last_release_blocked = False
+        self._verified_asset = None
 
-    @staticmethod
-    def parse_version(tag):
-        """v.付きの既存タグを含め、PEP 440の順序で比較する。"""
-        return version.Version(tag.removeprefix('v.'))
+    parse_version = staticmethod(parse_release_version)
 
     def get_latest_release(self):
         """GitHub Releasesから更新設定に合う配布ZIPを選ぶ。"""
@@ -65,12 +70,16 @@ class GitHubUpdater:
         response.raise_for_status()
         payload = response.json()
         releases = payload if self.include_prerelease_updates else [payload]
+        if not isinstance(releases, list):
+            raise ValueError('GitHubから取得したリリース一覧の形式が不正です')
         archive = f"{self.zipfile_basename}.zip"
 
         candidates = []
         for release in releases:
-            tag = release.get('tag_name') or ''
-            if release.get('draft'):
+            if not isinstance(release, dict) or release.get('draft'):
+                continue
+            tag = release.get('tag_name')
+            if not isinstance(tag, str) or not tag:
                 continue
             try:
                 parsed = self.parse_version(tag)
@@ -80,7 +89,11 @@ class GitHubUpdater:
             prerelease = bool(release.get('prerelease')) or parsed.is_prerelease
             if prerelease and not self.include_prerelease_updates:
                 continue
-            if not any(asset.get('name') == archive for asset in release.get('assets', [])):
+            # Keep SDVX's historical rule: choose the newest release *with
+            # the ZIP name*. Validate metadata only after choosing; a bad
+            # newest ZIP must not silently downgrade to an older asset.
+            if not any(isinstance(asset, dict) and asset.get('name') == archive
+                       for asset in release.get('assets') or ()):
                 continue
             candidates.append((parsed, not prerelease, release))
 
@@ -93,20 +106,28 @@ class GitHubUpdater:
         self.last_release_notes = ''
         self.last_release_url = ''
         self.last_release_is_prerelease = False
+        self.last_release_blocked = False
+        self._verified_asset = None
         try:
-            latest, stable, release = self.get_latest_release()
-            tag = release['tag_name']
-            current = self.parse_version(self.current_version)
-            if latest <= current:
-                return False, tag, None
+            _latest, _stable, release = self.get_latest_release()
+            checked = GitHubReleases(self.github_author, self.github_repo).inspect(
+                release,
+                current_version=self.current_version,
+                asset_name=f"{self.zipfile_basename}.zip",
+            )
+            if not checked.newer:
+                return False, checked.tag, None
 
-            repo = f"https://github.com/{self.github_author}/{self.github_repo}/releases"
-            tag_path = quote(tag, safe='')
-            self.last_release_notes = release.get('body') or ''
-            self.last_release_url = f"{repo}/tag/{tag_path}"
-            self.last_release_is_prerelease = not stable
-            archive = quote(f"{self.zipfile_basename}.zip", safe='')
-            return True, tag, f"{repo}/download/{tag_path}/{archive}"
+            self.last_release_notes = checked.notes
+            self.last_release_url = checked.page_url
+            self.last_release_is_prerelease = checked.prerelease
+            self._verified_asset = checked.asset
+            if checked.asset is None:
+                self.last_release_blocked = True
+                logger.warning("配布ZIPのアップロード状態・公式URL・SHA-256を確認できません: %s",
+                               self.last_release_url)
+                return False, checked.tag, None
+            return True, checked.tag, checked.asset.url
         except Exception:
             logger.exception("アップデート情報を取得できませんでした")
             return False, None, None
@@ -252,20 +273,38 @@ class GitHubUpdater:
             self.root.update_idletasks()
         return should_update
 
+    @staticmethod
+    def _check_cancelled(cancelled):
+        if cancelled.is_set():
+            raise UpdateCancelled()
+
     def download_file(self, url, filepath, events, cancelled):
-        """ZIPをダウンロードし、進捗をGUIスレッドへ送る。"""
-        with requests.get(url, stream=True, timeout=30) as response:
-            response.raise_for_status()
-            total = int(response.headers.get('content-length', 0))
-            downloaded = 0
-            with filepath.open('wb') as target:
-                for chunk in response.iter_content(chunk_size=65536):
-                    if cancelled.is_set():
-                        return
-                    target.write(chunk)
-                    downloaded += len(chunk)
-                    if total:
-                        events.put(('progress', (downloaded * 50 / total, downloaded // 1024)))
+        """配布元が公開したSHA-256と一致した場合だけステージングする。"""
+        self._check_cancelled(cancelled)
+        asset = self._verified_asset
+        if asset is None or asset.url != url:
+            raise GitHubUpdateError("確認済みの配布ZIPがありません。")
+
+        def progress(downloaded, total):
+            self._check_cancelled(cancelled)
+            # Unknown Content-Length still reports downloaded KiB and uses
+            # the same cancellation path, without inventing a percentage.
+            percent = min(50, downloaded * 50 / total) if total else None
+            events.put(('progress', (percent, downloaded // 1024)))
+
+        download_verified_asset(url, filepath, asset.digest, on_progress=progress)
+        self._check_cancelled(cancelled)
+
+    def validate_staged_version(self, release_tag):
+        """A valid digest identifies the asset, not the version it contains."""
+        staged = self.temp_dir / self.zipfile_basename / "version.txt"
+        try:
+            archive_version = self.parse_version(staged.read_text(encoding="utf-8").strip())
+            release_version = self.parse_version(release_tag)
+        except (OSError, UnicodeError, version.InvalidVersion) as exc:
+            raise GitHubUpdateError("更新用ZIP内の version.txt がないか、形式が不正です。") from exc
+        if archive_version != release_version:
+            raise GitHubUpdateError("更新用ZIP内のバージョンがリリースタグと一致しません。")
 
     def create_restart_script(self):
         """終了後に全ファイルを更新する。失敗時は再起動せず展開元を残す。"""
@@ -336,7 +375,13 @@ exit /b 1
         """更新を確認し、終了後のインストールを予約した場合はTrueを返す。"""
         available, latest, download_url = self.check_for_updates()
         if not available:
-            if show_no_update_message:
+            if self.last_release_blocked:
+                messagebox.showwarning(
+                    "アップデート確認",
+                    f"{latest} の配布ZIPのアップロード状態・公式URL・SHA-256を確認できないため、"
+                    f"自動更新を中止しました。\n正規リリースページ: {self.last_release_url}",
+                )
+            elif show_no_update_message:
                 if latest:
                     messagebox.showinfo(
                         "アップデート確認",
@@ -353,12 +398,12 @@ exit /b 1
             if sys.platform != 'win32':
                 messagebox.showerror("アップデート確認", "自動更新はWindowsでのみ利用できます。", parent=self.root)
                 return False
-            return self.prepare_update(download_url)
+            return self.prepare_update(download_url, latest)
         finally:
             self.root.destroy()
             self.root = None
 
-    def prepare_update(self, download_url):
+    def prepare_update(self, download_url, release_tag):
         events = queue.SimpleQueue()
         self.cancelled = threading.Event()
         self.status_var.set("最新版をダウンロード中...")
@@ -367,9 +412,18 @@ exit /b 1
             try:
                 zip_path = self.temp_dir / 'update.zip'
                 self.download_file(download_url, zip_path, events, self.cancelled)
-                if not self.cancelled.is_set():
-                    events.put(('status', '更新用ファイルを展開中...'))
-                    shutil.unpack_archive(zip_path, self.temp_dir)
+                self._check_cancelled(self.cancelled)
+                events.put(('status', '更新用ファイルを展開中...'))
+                shutil.unpack_archive(zip_path, self.temp_dir)
+                self._check_cancelled(self.cancelled)
+                self.validate_staged_version(release_tag)
+            except UpdateCancelled:
+                pass
+            except requests.RequestException as exc:
+                # A failed GitHub asset redirect can include its signed query
+                # in RequestException. Do not emit that URL to logs or Tk.
+                logger.warning("配布ZIPの通信エラー: %s", type(exc).__name__)
+                events.put(('error', '配布ZIPのダウンロードを完了できませんでした。'))
             except Exception as exc:
                 logger.exception("更新の準備に失敗しました")
                 events.put(('error', str(exc)))
@@ -395,7 +449,8 @@ exit /b 1
                 elif not self.cancelled.is_set():
                     if kind == 'progress':
                         progress, kib = data
-                        self.progress_var.set(progress)
+                        if progress is not None:
+                            self.progress_var.set(progress)
                         self.status_var.set(f"ダウンロード中... {kib} KB")
                     elif kind == 'status':
                         self.status_var.set(data)
@@ -419,6 +474,7 @@ exit /b 1
             )
         except Exception as exc:
             logger.exception("更新を開始できませんでした")
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
             messagebox.showerror("更新エラー", str(exc), parent=self.root)
             return False
         return True
