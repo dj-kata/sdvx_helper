@@ -39,3 +39,77 @@ class MobileNetworkInfoTests(unittest.TestCase):
 
     def test_explicit_bind_address_reports_the_running_listener(self):
         self.assertEqual(get_mobile_score_url(3123, 'wifi', '127.0.0.1'), 'http://127.0.0.1:3123/')
+
+
+class BackgroundMobileNetworkInfoTests(unittest.TestCase):
+    def test_pending_old_selection_never_overwrites_new_address(self):
+        from threading import Event
+        from time import monotonic, sleep
+        from src.network_info import MobileScoreURLDiscovery, NetworkInterface
+
+        first_entered, first_release, second_entered, second_release = (Event() for _ in range(4))
+        calls = []
+        def query():
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                first_entered.set()
+                first_release.wait(2)
+                return [NetworkInterface("wifi", "Wi-Fi", "192.168.1.7"),
+                        NetworkInterface("vm", "Virtual", "10.0.0.1")]
+            second_entered.set()
+            second_release.wait(2)
+            return [NetworkInterface("vm", "Virtual", "10.0.0.2")]
+
+        discovery = MobileScoreURLDiscovery(enumerate_interfaces=query)
+        try:
+            self.assertIsNone(discovery.url(8787, "wifi"))
+            self.assertTrue(first_entered.wait(1))
+            self.assertIsNone(discovery.url(9000, "vm"))
+            self.assertEqual(len(calls), 1)
+            first_release.set()
+            deadline = monotonic() + 1
+            while not second_entered.is_set() and monotonic() < deadline:
+                self.assertIsNone(discovery.url(9000, "vm"))
+                sleep(.002)
+            self.assertTrue(second_entered.is_set())
+            self.assertIsNone(discovery.url(9000, "vm"))
+            second_release.set()
+            deadline = monotonic() + 1
+            url = None
+            while not url and monotonic() < deadline:
+                url = discovery.url(9000, "vm")
+                sleep(.002)
+            self.assertEqual(url, "http://10.0.0.2:9000/")
+            self.assertEqual(calls, [1, 2])
+        finally:
+            first_release.set()
+            second_release.set()
+            discovery.close()
+
+    def test_fixed_bind_and_disable_do_not_wait_or_launch_a_second_lookup(self):
+        from threading import Event
+        from src.network_info import MobileScoreURLDiscovery
+        entered, release, done = Event(), Event(), Event()
+        calls = []
+        def query():
+            calls.append(True)
+            entered.set()
+            try:
+                release.wait(2)
+                raise OSError
+            finally:
+                done.set()
+
+        discovery = MobileScoreURLDiscovery(enumerate_interfaces=query)
+        self.addCleanup(release.set)
+        self.assertEqual(discovery.url(9000, "missing", "127.0.0.1"), "http://127.0.0.1:9000/")
+        self.assertEqual(calls, [])
+        self.assertIsNone(discovery.url(9000))
+        self.assertTrue(entered.wait(1))
+        discovery.disable()
+        discovery.close()
+        self.assertFalse(done.is_set())
+        self.assertIsNone(discovery.url(9000))
+        self.assertEqual(calls, [True])
+        release.set()
+        self.assertTrue(done.wait(1))
