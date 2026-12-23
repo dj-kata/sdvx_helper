@@ -123,25 +123,35 @@ class _RetryProbe:
     departure: float
     entered: float
     started: float | None = None
+    start_sample: float | None = None
     last_sample: float | None = None
     previous: tuple | None = None
     verified: bool = False
 
-    def observe(self, sample, mode, values):
-        # Demand a fresh zero and two consecutive increases below BOTH
-        # previous values. Heartbeats and rejected OCR cannot prove a reset.
-        if mode != "score" or None in values or sample < self.started:
+    def observe(self, sample, mode, values, reading):
+        # The capture that triggered play can precede the decision timestamp.
+        # Only that exact fresh frame is admissible before started.
+        if reading is None or (sample < self.started and sample != self.start_sample):
             return False
-        if self.last_sample is None:
-            if sample >= self.started + FRAME_TIMEOUT or values != (0, 0):
+        if self.last_sample is not None and not self.last_sample < sample < self.last_sample + FRAME_TIMEOUT:
+            return False
+        self.last_sample = sample
+        if self.previous is None:
+            if sample >= self.started + FRAME_TIMEOUT:
                 return False
-        elif not self.last_sample < sample < self.last_sample + FRAME_TIMEOUT:
+            # A fresh but unreadable HUD is not zero. Wait for the first
+            # actual pair within the original start window, not a later reset.
+            if (mode in (None, "score") and reading.score is None and reading.ex_score is None):
+                return True
+            if mode != "score" or values != (0, 0):
+                return False
+        elif mode != "score" or None in values:
             return False
         elif values != (0, 0) or self.previous != (0, 0):
             if not all(a < b < cap for a, b, cap in zip(self.previous, values, self.ceiling)):
                 return False
             self.verified = self.previous != (0, 0)
-        self.previous, self.last_sample = values, sample
+        self.previous = values
         return True
 
 
@@ -177,7 +187,7 @@ class DeveloperApiState:
         self._play_gap_interrupted = False
         self._result = None
         self._mode_observed_at = None
-        self._last_frame_at = self._token = None
+        self._last_frame_at = self._token = self._fresh_frame_at = None
         self._capture_input_key = None
         self._live_generation = self._live_display = None
         self._live_values = (None, None)
@@ -578,6 +588,10 @@ class DeveloperApiState:
     @_guard
     def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None,
                      diagnostic=None):
+        # One OCR observation may use the current fresh capture for retry
+        # evidence; another call without frame() cannot reuse that evidence.
+        fresh_frame = self._fresh_frame_at
+        self._fresh_frame_at = None
         if self.mode != "play" or not self.capture_ready:
             return
         if generation is None or generation != self.transport.play_generation():
@@ -617,7 +631,8 @@ class DeveloperApiState:
         if probe is not None and not probe.verified:
             if (probe.started is None or generation != probe.generation or now > probe.departure + RESULT_BRIDGE
                     or any(x is not None for x in self._rejoin_ceiling)
-                    or not probe.observe(sample, mode, self._live_values)):
+                    or sample != fresh_frame
+                    or not probe.observe(sample, mode, self._live_values, reading)):
                 self._retry_probe = None
         self._record_completion_live(mode, generation, sample, reading)
         self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
@@ -669,7 +684,7 @@ class DeveloperApiState:
         if old_play_snapshot:
             self._play(now, ordered=True)
         self._set_selection(None)
-        self._last_frame_at = self._token = None
+        self._last_frame_at = self._token = self._fresh_frame_at = None
         self.mode, self.capture_ready, self.score_display = "init", False, None
         self._screen()
 
@@ -692,6 +707,9 @@ class DeveloperApiState:
             self._clear_identity(now)
             self._set_selection(None)
             self._last_frame_at = last = None
+        # Keep the existing public capture semantics. For retry evidence,
+        # even a direct capture with a repeated timestamp is not a new frame.
+        self._fresh_frame_at = at if fresh and (last is None or at > last) else None
         if fresh:
             self._last_frame_at = last = at
             self._token = token
@@ -804,6 +822,9 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         if mode != "play":
+            # A capture classified outside play cannot later become the
+            # fresh start frame without a new acquisition.
+            self._fresh_frame_at = None
             if self._return_observation is not None:
                 self._clear_live()
             else:
@@ -868,8 +889,10 @@ class DeveloperApiState:
             resumed = gap is not None and old == "init" and now-gap[2] < CAPTURE_GAP
             if not (old == "init" and self._defer_play_return(now)):
                 self._start_play(now, resumed=resumed)
-                if retry is not None and not resumed and self._play_music is None:
+                if (retry is not None and not resumed and self._play_music is None
+                        and self._fresh_frame_at is not None and self._fresh_frame_at <= now):
                     retry.started = now
+                    retry.start_sample = self._fresh_frame_at
                     self._retry_probe = retry
         elif mode == "result":
             resume = self._result_gap
@@ -904,8 +927,12 @@ class DeveloperApiState:
         self._screen()
 
     @_guard
-    def observe_result_identity(self, title, difficulty, score, lamp):
-        if self.mode == "result" and (title or score is not None or lamp is not None):
+    def observe_result_identity(self, title, difficulty, score, lamp, *, exscore=None):
+        # A title or score is positive evidence even if the result was
+        # partially read. The default played lamp alone is not: the reader
+        # returns it both on a genuine failure and on a failed lamp match.
+        if self.mode == "result" and (title or score is not None or exscore is not None
+                                      or (lamp is not None and _lamp(lamp) != "played")):
             self._retry_probe = None
         # An independently recognized result before a flicker supplies a
         # stronger constraint than the provisional chart (which can misread).
