@@ -17,7 +17,7 @@ except ImportError:
 
 from src.classes import detect_mode
 from src.logger import get_logger
-from src.network_info import get_mobile_score_url
+from src.network_info import MobileScoreURLDiscovery
 from src.funcs import load_ui_text
 logger = get_logger(__name__)
 
@@ -45,7 +45,7 @@ class MainWindowUI(QMainWindow):
         self.vf_label = None
         self.last_song_label = None
         self.save_image_button = None
-        self._next_mobile_url_update = 0.0
+        self._mobile_url_discovery = MobileScoreURLDiscovery()
 
     def init_ui(self):
         """UI初期化"""
@@ -238,22 +238,24 @@ class MainWindowUI(QMainWindow):
                 logger.error(f"グローバルホットキー解除エラー: {e}")
 
     def update_mobile_score_url(self):
-        self._next_mobile_url_update = time.monotonic() + 5
+        discovery = self._mobile_url_discovery
+        if discovery is None:
+            return
         label = self.mobile_score_url_label
         if not self.config.mobile_score_server_enabled:
-            label.setText(self.ui.main.mobile_score_url_disabled)
-            return
-        server = self.result_database.mobile_http_server
-        if server is None or server.httpd is None:
-            label.setText(self.ui.main.mobile_score_url_stopped)
-            return
-
-        host, port = server.httpd.server_address
-        url = get_mobile_score_url(port, self.config.mobile_score_server_interface, host)
-        if url:
-            label.setText(f'<a href="{url}">{url}</a>')
+            discovery.disable()
+            text = self.ui.main.mobile_score_url_disabled
         else:
-            label.setText(self.ui.main.mobile_score_url_unavailable)
+            server = self.result_database.mobile_http_server
+            if server is None or server.httpd is None:
+                discovery.disable()
+                text = self.ui.main.mobile_score_url_stopped
+            else:
+                host, port = server.httpd.server_address
+                url = discovery.url(port, self.config.mobile_score_server_interface, host)
+                text = f'<a href="{url}">{url}</a>' if url else self.ui.main.mobile_score_url_unavailable
+        if label.text() != text:
+            label.setText(text)
 
     def update_display(self):
         """表示更新（サブクラスから呼ばれる）"""
@@ -272,8 +274,7 @@ class MainWindowUI(QMainWindow):
             else:
                 self.obs_status_label.setStyleSheet("color: red; font-weight: bold;")
 
-            if time.monotonic() >= self._next_mobile_url_update:
-                self.update_mobile_score_url()
+            self.update_mobile_score_url()
 
             # モード表示
             mode_names = {
