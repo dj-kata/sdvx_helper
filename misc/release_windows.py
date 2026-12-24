@@ -234,6 +234,9 @@ def verify_package(path, version, *, smoke=False, publishing=False):
         verifier.check_update_copy(path)
         verifier.smoke(path)
         verifier.smoke(path, unrelated=True)
+        if not publishing:
+            verifier.smoke(path, unrelated=True, cleanup_case="different")
+            verifier.smoke(path, unrelated=True, cleanup_case="invalid")
     check_updater(path, version, digest)
     if smoke and not publishing:
         verify_formal_copy(path, version)

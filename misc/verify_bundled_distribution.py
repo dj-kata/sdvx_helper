@@ -91,7 +91,7 @@ def inspect(path, *, portal_required=False):
           f"CRC and private-path checks passed (including nested ZIPs). ZIP SHA-256={digest}")
 
 
-def smoke(zip_path, unrelated=False):
+def smoke(zip_path, unrelated=False, cleanup_case=None):
     from websockets.sync.client import connect
 
     with tempfile.TemporaryDirectory(prefix="sdvx-standard-") as tmp:
@@ -101,12 +101,39 @@ def smoke(zip_path, unrelated=False):
         with ZipFile(zip_path) as z:
             z.extractall(install)
         app = install / "sdvx_helper"
-        # In verify-only CI exercise the frozen reader in a throwaway copy.
+        # Synthetic cases only on a verification archive with no resource.
+        # Never materialize a real bundled value as a plaintext legacy file.
         client = app / CLIENT_FILE
-        if unrelated and not client.exists():
-            client.write_bytes(encode_client("smoke-test-only-portal-value"))
+        if cleanup_case is not None and client.exists():
+            raise ValueError("Cleanup fixtures require a verify-only package")
+        if cleanup_case is None and not client.exists():
+            cleanup_case = "matching" if unrelated else "absent"
         work = root / "別 作業" if unrelated else app
         work.mkdir(exist_ok=True)
+        legacy = app / "portal_secret.txt"
+        expected_legacy = None
+        expected_resource = None
+        if cleanup_case is not None:
+            fixture = "smoke-test-only-portal-value"
+            old = fixture.encode() + b"\r\n"
+            if cleanup_case in ("matching", "different"):
+                expected_resource = encode_client(fixture)
+                if cleanup_case == "different":
+                    old = b"other-synthetic-legacy-value"
+            elif cleanup_case == "invalid":
+                expected_resource = b"invalid-synthetic-resource"
+            elif cleanup_case != "absent":
+                raise ValueError("Unknown cleanup fixture")
+            if expected_resource is not None:
+                client.write_bytes(expected_resource)
+            legacy.write_bytes(old)
+            if cleanup_case != "matching":
+                expected_legacy = old
+            protected = app / "portal_secret.txt.bak"
+            protected.write_bytes(old)
+            if unrelated:
+                cwd_legacy = work / legacy.name
+                cwd_legacy.write_bytes(old)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -142,10 +169,27 @@ def smoke(zip_path, unrelated=False):
             text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
             assert connected, f"normal executable did not expose play endpoint (unrelated_cwd={unrelated}, exit={proc.poll()})"
             assert f"[bundled] loaded SHA-256={BUNDLED_PROFILE_SHA256}" in text
+            if cleanup_case is not None:
+                if expected_legacy is None:
+                    assert not legacy.exists(), "duplicate legacy file remains"
+                else:
+                    assert legacy.read_bytes() == expected_legacy, "nonmatching legacy file changed"
+                if expected_resource is None:
+                    assert not client.exists(), "absent bundled resource created"
+                else:
+                    assert client.read_bytes() == expected_resource, "bundled client changed"
+                assert protected.read_bytes() == old, "backup legacy file changed"
+                if unrelated:
+                    assert cwd_legacy.read_bytes() == old, "other working directory changed"
+                print(f"Frozen Portal legacy cleanup: {cleanup_case} passed")
             if client.exists():
                 portal_log = (work / "log/portal_manager.log").read_text(encoding="utf-8", errors="replace")
-                assert "Portal client resource loaded" in portal_log, "frozen Portal resource was not loaded"
-                print("Frozen Portal client resource loaded (value not logged)")
+                if cleanup_case == "invalid":
+                    assert "Portal client resource invalid" in portal_log
+                    assert "Portal client resource loaded" not in portal_log
+                else:
+                    assert "Portal client resource loaded" in portal_log, "frozen Portal resource was not loaded"
+                    print("Frozen Portal client resource loaded (value not logged)")
             print(f"Normal exe started; play subscribed; [bundled] hash matched; unrelated_cwd={unrelated}")
         finally:
             if proc.poll() is None:
@@ -210,6 +254,9 @@ def main():
         check_update_copy(args.archive)
         smoke(args.archive)
         smoke(args.archive, unrelated=True)
+        if not args.portal_required:
+            smoke(args.archive, unrelated=True, cleanup_case="different")
+            smoke(args.archive, unrelated=True, cleanup_case="invalid")
 
 
 if __name__ == "__main__":

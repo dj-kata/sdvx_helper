@@ -21,7 +21,10 @@ signed requests. Frozen builds recheck the resource before signing each upload
 or deletion. Once detected in a process, a missing or damaged resource cannot
 fall back to legacy credentials. Restoring a valid resource permits requests
 again. Compatibility with older and validation builds initially lacking the
-resource remains. See the [release procedure](release-maintainer.md).
+resource remains. At startup the Windows release automatically removes a
+matching `portal_secret.txt` next to the executable, including manually placed
+copies. Missing or invalid bundled data leaves the old file untouched.
+See the [release procedure](release-maintainer.md).
 
 - For builds without the resource, authorized users can provide the
   credentials **at runtime** through environment variables, a local `.env`

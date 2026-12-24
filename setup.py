@@ -154,6 +154,7 @@ build_exe_options = {
         "src.play_calibration_resource",
         "src.portal_manager",
         "src.portal_distribution",
+        "src.portal_cleanup",
         "src.portal_uploaded_scores",
         "src.result",
         "src.result_database",

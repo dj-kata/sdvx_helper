@@ -18,6 +18,8 @@ on:
       - 'src/play_calibration_resource.py'
       - 'src/portal_manager.py'
       - 'src/portal_distribution.py'
+      - 'src/portal_cleanup.py'
+      - 'misc/test_portal_cleanup.py'
       - 'misc/stage_portal_distribution.py'
       - 'misc/test_portal_distribution.py'
       - 'misc/test_build_no_credentials.py'

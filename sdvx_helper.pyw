@@ -52,6 +52,7 @@ from src.game_overlay import GameOverlay
 from src.html_catalog import HtmlCatalog
 from src.official_csv_import import read_score_csv
 from src.rival_data import RivalManager
+from src.portal_cleanup import cleanup_legacy_portal_file
 from src.portal_manager import PortalManager
 from src.summary_generator import (
     capture_summary_item_from_screen,
@@ -2014,6 +2015,8 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 
+    if cleanup_legacy_portal_file():
+        logger.info("同梱値と一致する旧Portalファイルを削除しました")
     window = MainWindow()
     icon_path = Path('src/icon.ico')
     if icon_path.exists():

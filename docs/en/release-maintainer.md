@@ -21,8 +21,11 @@ does not revoke previously distributed values.
   PRs, ordinary main pushes, verify-only runs and normal local builds omit it.
   The verification smoke test uses synthetic data in a disposable extracted copy;
   CI also repackages a temporary formal copy and checks it without uploading it.
-- Updates can leave an old `portal_secret.txt` in place. The release uses its bundled
-  value first and leaves old files untouched. Verify uploads and deletions in a clean install.
+- On startup, the Windows release automatically removes `portal_secret.txt` beside
+  the executable if its contents match the valid bundled value, allowing one trailing
+  LF or CRLF. This includes manually placed copies with the same content. Different
+  values, links and files in other working directories are left alone. Startup continues
+  if deletion fails. This does not change old archives or revoke distributed values.
 
 ## Prepare a release
 
