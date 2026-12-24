@@ -1,0 +1,345 @@
+"""Build/publish gates for the *same* tested Windows package.
+
+Only the publish subcommand mutates GitHub; it runs in the separate write job.
+No credentials are needed by the application or the build itself.
+"""
+import argparse
+from dataclasses import dataclass
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+from zipfile import ZipFile
+
+ARCHIVE = "sdvx_helper.zip"
+ROOT = "sdvx_helper"
+FORMAL = re.compile(r"v\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+class ReleaseError(RuntimeError):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise ReleaseError(reason)
+
+
+def version_text(data):
+    # Permit exactly one optional LF/CRLF, not spaces, BOM or extra lines.
+    result = data.decode("utf-8")
+    if result.endswith("\r\n"):
+        result = result[:-2]
+    elif result.endswith("\n"):
+        result = result[:-1]
+    require(FORMAL.fullmatch(result), "version.txt must contain one formal v.X.Y.Z version")
+    return result
+
+
+def number(tag):
+    return tuple(map(int, FORMAL.fullmatch(tag).groups()))
+
+
+@dataclass(frozen=True)
+class Plan:
+    mode: str
+    commit: str
+    version: str
+    event_after: str = ""
+
+    @property
+    def publishing(self):
+        return self.mode != "verify"
+
+
+def plan_for(event_name, ref, event, publish_requested, commit, version):
+    require(SHA.fullmatch(commit), "invalid checked-out commit")
+    require(FORMAL.fullmatch(version), "not a formal version")
+    if event_name == "push" and ref.startswith("refs/tags/"):
+        require(event.get("ref") == ref and event.get("created") is True
+                and event.get("deleted") is False and event.get("forced") is False,
+                "only a new tag push is eligible")
+        require(ref == f"refs/tags/{version}", "tag/version mismatch")
+        after = event.get("after", "")
+        require(SHA.fullmatch(after) and after != "0" * 40, "invalid push SHA")
+        return Plan("tag", commit, version, after)
+    if event_name == "workflow_dispatch" and publish_requested:
+        require(ref == "refs/heads/main", "select main for manual publishing")
+        return Plan("manual", commit, version)
+    require(event_name in {"push", "pull_request", "workflow_dispatch"},
+            "unexpected workflow event")
+    return Plan("verify", commit, version)
+
+
+class GitHub:
+    """Minimal REST client; never retries a write with an uncertain outcome."""
+    def __init__(self, repo, token):
+        require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "invalid repository")
+        require(bool(token), "missing GitHub token")
+        self.repo = repo
+        self.token = token
+
+    def request(self, method, path, *, payload=None, missing_ok=False, archive=None):
+        base = "https://api.github.com/repos/" + self.repo
+        headers = {"Authorization": "Bearer " + self.token,
+                   "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28",
+                   "User-Agent": "sdvx-helper-release"}
+        data = None
+        if archive is not None:
+            base = "https://uploads.github.com/repos/" + self.repo
+            headers.update({"Content-Type": "application/zip",
+                            "Content-Length": str(archive.stat().st_size)})
+        elif payload is not None:
+            data = json.dumps(payload).encode()
+            headers["Content-Type"] = "application/json"
+        try:
+            if archive is not None:
+                with archive.open("rb") as data:
+                    with urlopen(Request(base + path, data=data, headers=headers,
+                                         method=method), timeout=180) as reply:
+                        return json.load(reply)
+            with urlopen(Request(base + path, data=data, headers=headers,
+                                 method=method), timeout=60) as reply:
+                return json.load(reply)
+        except HTTPError as exc:
+            if missing_ok and exc.code == 404:
+                return None
+            raise ReleaseError(f"GitHub {method} {path}: HTTP {exc.code}") from None
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def tag(self, tag):
+        ref = self.get("/git/ref/tags/" + quote(tag, safe=""), missing_ok=True)
+        if ref is None:
+            return None
+        obj = ref["object"]
+        original = obj["sha"]
+        seen = set()
+        while obj["type"] == "tag":
+            require(obj["sha"] not in seen and len(seen) < 16, "invalid annotated tag chain")
+            seen.add(obj["sha"])
+            obj = self.get("/git/tags/" + obj["sha"])["object"]
+        require(obj["type"] == "commit" and SHA.fullmatch(obj["sha"]),
+                "tag does not resolve to a commit")
+        return original, obj["sha"]
+
+    def releases(self):
+        # Includes drafts when authenticated with write access. Pagination
+        # matters for this repository's long release history.
+        page = 1
+        while True:
+            rows = self.get(f"/releases?per_page=100&page={page}")
+            require(isinstance(rows, list), "unexpected release list")
+            yield from rows
+            if len(rows) < 100:
+                break
+            page += 1
+
+
+def check_remote(plan, api, *, expected_tag=None, own_draft=None):
+    """Read-only preflight and final gate, shared by build and publish."""
+    require(plan.publishing, "verification cannot publish")
+    main = api.get("/git/ref/heads/main")["object"]["sha"]
+    require(SHA.fullmatch(main), "invalid main SHA")
+    comparison = api.get(f"/compare/{plan.commit}...{main}")
+    require(comparison["status"] in {"ahead", "identical"},
+            "release commit is not an ancestor of main")
+    ref = api.tag(plan.version)
+    if plan.mode == "manual" and expected_tag is None:
+        require(ref is None, "manual release requires a new tag")
+    else:
+        require(ref is not None and ref[1] == plan.commit, "remote tag/commit mismatch")
+        if expected_tag is not None:
+            require(ref[0] == expected_tag, "remote tag object changed")
+        if plan.mode == "tag":
+            require(plan.event_after in ref, "push SHA differs from remote tag")
+    for release in api.releases():
+        if release.get("id") == own_draft and own_draft is not None:
+            require(release["draft"] and release["tag_name"] == plan.version,
+                    "our release is no longer the expected draft")
+            continue
+        tag = release["tag_name"]
+        require(tag != plan.version, "a release with this tag already exists (including drafts)")
+        if release["draft"] or release["prerelease"]:
+            continue
+        # All existing formal tags use v.X.Y.Z; accept historical numeric
+        # aliases too. v.1.0.7b is a legacy beta, not a formal release.
+        match = re.fullmatch(r"(?:v\.?)?([0-9]+)\.([0-9]+)\.([0-9]+)", tag)
+        if not match:
+            require(re.fullmatch(r"(?:v\.?)?[0-9]+\.[0-9]+\.[0-9]+(?:a|b|rc|pre)[0-9]*", tag, re.I),
+                    "unrecognized historical stable release tag; review manually")
+            continue
+        require(number(plan.version) > tuple(map(int, match.groups())),
+                "release version is not newer than every published formal version")
+    return ref[0] if ref else ""
+
+
+def package_digest(path, version):
+    require(path.name == ARCHIVE and path.is_file(), "expected the inner sdvx_helper.zip")
+    with ZipFile(path) as archive:
+        names = archive.namelist()
+        require(all(n.startswith(ROOT + "/") for n in names), "unexpected ZIP root / double archive")
+        require(not any(n.replace("\\", "/").rsplit("/", 1)[-1].casefold() == ARCHIVE
+                        for n in names), "nested distribution ZIP")
+        for name in ("sdvx_helper.exe", "version.txt", "play-score-calibration.json"):
+            require(names.count(f"{ROOT}/{name}") == 1, f"missing or repeated {name}")
+        require(any(n.startswith(f"{ROOT}/lib/") and not n.endswith("/") for n in names),
+                "missing lib contents")
+        require(version_text(archive.read(f"{ROOT}/version.txt")) == version,
+                "ZIP version differs from source version")
+    with path.open("rb") as source:
+        return file_digest(source, "sha256").hexdigest()
+
+
+def check_updater(path, version, digest):
+    """Feed the actual normal package through the unchanged updater's gates."""
+    from unittest.mock import patch
+    from src.update import GitHubUpdater
+
+    asset_url = f"https://github.com/dj-kata/sdvx_helper/releases/download/{version}/{ARCHIVE}"
+    release = {"tag_name": version, "draft": False, "prerelease": False,
+               "assets": [{"name": ARCHIVE, "state": "uploaded", "digest": "sha256:" + digest,
+                           "browser_download_url": asset_url, "size": path.stat().st_size}]}
+    with tempfile.TemporaryDirectory(prefix="sdvx-updater-verify-") as tmp:
+        updater = GitHubUpdater("dj-kata", "sdvx_helper", ROOT, "0.0.0")
+        updater.temp_dir = Path(tmp)
+        with patch("src.update.requests.get") as request:
+            request.return_value.json.return_value = release
+            require(updater.check_for_updates() == (True, version, asset_url),
+                    "current updater did not select the package")
+            require(updater._verified_asset.digest == "sha256:" + digest,
+                    "current updater did not recognize the asset digest")
+        shutil.unpack_archive(path, tmp)
+        updater.validate_staged_version(version)
+    print("Current updater: asset selection and extracted version matched (mock Release).")
+
+
+def verify_package(path, version, *, smoke=False):
+    from misc import verify_bundled_distribution as verifier
+
+    digest = package_digest(path, version)
+    verifier.inspect(path)  # CRC, x64 PE, bundled hash and private files
+    if smoke:
+        verifier.check_update_copy(path)
+        verifier.smoke(path)
+        verifier.smoke(path, unrelated=True)
+    check_updater(path, version, digest)
+    require(package_digest(path, version) == digest, "package changed during verification")
+    return digest
+
+
+def checked_asset(api, draft_id, plan, path, digest):
+    release = api.get(f"/releases/{draft_id}")
+    require(release["draft"] and not release["prerelease"]
+            and release["tag_name"] == plan.version, "draft changed before publication")
+    assets = release["assets"]
+    require(len(assets) == 1, "draft must contain exactly one uploaded asset")
+    asset = assets[0]
+    require(asset["name"] == ARCHIVE and asset["state"] == "uploaded"
+            and asset["size"] == path.stat().st_size and asset.get("digest") == "sha256:" + digest
+            and asset.get("browser_download_url") ==
+            f"https://github.com/{api.repo}/releases/download/{plan.version}/{ARCHIVE}",
+            "uploaded asset name/state/size/SHA-256 mismatch")
+    require(package_digest(path, plan.version) == digest, "local ZIP digest changed")
+
+
+def publish(plan, api, path, digest, tag_object):
+    require(plan.publishing and DIGEST.fullmatch(digest), "invalid publication plan/digest")
+    require((plan.mode == "manual" and not tag_object) or
+            (plan.mode == "tag" and SHA.fullmatch(tag_object)), "invalid planned tag object")
+    require(package_digest(path, plan.version) == digest, "verified artifact SHA-256 mismatch")
+    require(check_remote(plan, api, expected_tag=tag_object or None) == tag_object,
+            "tag changed since verification")
+    if plan.mode == "manual":
+        api.request("POST", "/git/refs",
+                    payload={"ref": f"refs/tags/{plan.version}", "sha": plan.commit})
+        tag_object = plan.commit
+        print("Created new tag at", plan.commit, flush=True)
+    check_remote(plan, api, expected_tag=tag_object)
+    draft = api.request("POST", "/releases", payload={
+        "tag_name": plan.version, "target_commitish": plan.commit,
+        "name": plan.version, "draft": True, "prerelease": False,
+        "generate_release_notes": True, "make_latest": "false",
+    })
+    draft_id = int(draft["id"])
+    require(draft["draft"] and draft["tag_name"] == plan.version, "unexpected draft response")
+    print("Created draft release ID", draft_id, flush=True)
+    api.request("POST", f"/releases/{draft_id}/assets?name={ARCHIVE}", archive=path)
+    # Global workflow concurrency serializes both paths and all versions.
+    # Re-read remote state and the actual uploaded asset immediately before
+    # switching the draft to public. Never overwrite or delete on failure.
+    check_remote(plan, api, expected_tag=tag_object, own_draft=draft_id)
+    checked_asset(api, draft_id, plan, path, digest)
+    published = api.request("PATCH", f"/releases/{draft_id}",
+                            payload={"draft": False, "make_latest": "true"})
+    require(not published["draft"] and not published["prerelease"]
+            and published["tag_name"] == plan.version, "unexpected published release response")
+    latest = api.get("/releases/latest")
+    require(latest["id"] == draft_id and latest["tag_name"] == plan.version,
+            "published release is not reported as Latest; review remote state")
+    print("Published", plan.version, "SHA-256", digest, flush=True)
+
+
+def environment_plan():
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    event_sha = os.environ["GITHUB_SHA"]
+    require(SHA.fullmatch(event_sha), "invalid GitHub SHA")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    # Annotated tag events may describe the tag object rather than its
+    # commit. The remote peel is also required by check_remote.
+    require(sha == event_sha or (os.environ["GITHUB_EVENT_NAME"] == "push"
+            and os.environ["GITHUB_REF"].startswith("refs/tags/")
+            and event_sha == event.get("after")), "checkout differs from triggering commit")
+    version = version_text(subprocess.check_output(["git", "show", sha + ":version.txt"]))
+    require(version_text(Path("version.txt").read_bytes()) == version,
+            "working version.txt differs from the triggering commit")
+    return plan_for(os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"], event,
+                    os.environ.get("PUBLISH_REQUESTED") == "true", sha, version)
+
+
+def output(**values):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+        for key, value in values.items():
+            file.write(f"{key}={value}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("plan", "verify", "publish"))
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    require(__debug__, "Python optimization disables existing verification")
+    plan = environment_plan()
+    if args.command == "plan":
+        ref = check_remote(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])) if plan.publishing else ""
+        output(mode=plan.mode, commit=plan.commit, version=plan.version, tag_object=ref)
+    elif args.command == "verify":
+        digest = verify_package(args.archive, plan.version, smoke=args.smoke)
+        output(digest=digest)
+        print("Verified inner ZIP SHA-256:", digest)
+    else:
+        require(plan.publishing and plan.commit == os.environ["EXPECTED_COMMIT"]
+                and plan.version == os.environ["EXPECTED_VERSION"]
+                and plan.mode == os.environ["EXPECTED_MODE"], "publication plan changed")
+        publish(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"]),
+                args.archive, os.environ["EXPECTED_DIGEST"], os.environ["EXPECTED_TAG_OBJECT"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        raise SystemExit(f"Release gate failed: {exc}\n"
+                         "No automatic rollback. Inspect remote tag/draft/assets before retrying.") from None
