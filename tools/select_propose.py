@@ -264,14 +264,24 @@ def page(root, rows, counts):
         group[0]["source"]))
     for group in ordered:
         pending = any(r["status"] in ("review", "invalid") for r in group)
+        # An unverified badge is not evidence of conflict, so a proposal
+        # can survive. Mark it even while the group is collapsed.
+        badge_review = sum(r.get("proposal_key") is not None
+                           and r.get("right_check", {}).get("status") == "unverified"
+                           for r in group)
         labels = sorted({str(r.get("proposal_title") or r.get("proposal_song") or "曲名未確定") for r in group})
         # Expand suspect groups first, collapse routine proposals by default.
         # Detailed per-digit confidence lives in the machine-readable JSON;
         # avoid duplicating megabytes of every intermediate statistic in HTML.
         chunks.append(("<details open>" if pending else "<details>") + "<summary><h2>"
-                      + escape(" / ".join(labels)) + f" ({len(group)})</h2></summary>")
+                      + escape(" / ".join(labels)) + f" ({len(group)})"
+                      + (f" — 右欄未照合・要目視確認 {badge_review}件" if badge_review else "")
+                      + "</h2></summary>")
         for row in group:
             chunks.append("<article><h3>" + escape(row["source"] + " — " + row["status"]) + "</h3>")
+            if (row.get("proposal_key") is not None
+                    and row.get("right_check", {}).get("status") == "unverified"):
+                chunks.append("<p>右欄未照合・要目視確認（仮提案・未承認）</p>")
             for name in row["available_images"]:
                 path = root / row["source"] / name
                 # Files were validated during this run. Avoid linking a path

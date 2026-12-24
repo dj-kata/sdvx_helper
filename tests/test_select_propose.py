@@ -244,6 +244,61 @@ class ProposalCLITests(unittest.TestCase):
             self.assertIsNone(rows[f"chart_A_{slot}"]["proposal_key"])
         self.assertEqual(rows["chart_B_nov"]["status"], "direct")
 
+    def test_partial_right_calibration_cli_separates_unknown_and_conflict(self):
+        # A's actual left level is 6, while the right can be on 8 during
+        # selection switch. 8 is deliberately absent from right templates.
+        levels = (6, 8, 14, 17)
+        master = json.loads(self.master.read_text(encoding="utf-8"))
+        master["titles"]["A"][3:7] = levels
+        demo.write_json(self.master, master)
+        for slot in demo.SLOTS:
+            folder = self.root / f"chart_A_{slot}"
+            demo.levels_image(levels, slot).save(folder / "levels.png")
+        def dim(slot, level):
+            return demo.difficulty_image(slot, level).point(lambda x: round(x*205/255))
+        spec = json.loads(self.calibration.read_text(encoding="utf-8"))
+        spec["right"] = []
+        for slot, level in (("nov", 6), ("adv", 13), ("exh", 15), ("APPEND", 18)):
+            name = f"reference/r12_{slot}_{level}.png"
+            dim(slot, level).save(self.base / name)
+            spec["right"].append({"image": name, "slot": slot, "level": level})
+        demo.write_json(self.calibration, spec)
+        anchor = self.root / "chart_A_nov" / "difficulty.png"
+        dim("nov", 6).save(anchor)
+        control = rows_by_source(self.cli(self.base / "r12-known"))
+        self.assertEqual(control["chart_A_nov"]["right_check"]["status"], "match")
+        self.assertEqual(control["chart_A_nov"]["status"], "direct")
+        # Unknown right glyph does not falsely match 6, but the other
+        # evidence still permits an explicitly unapproved proposal.
+        dim("nov", 8).save(anchor)
+        out = self.base / "r12-unknown"
+        result = self.cli(out)
+        rows = rows_by_source(result)
+        check = rows["chart_A_nov"]["right_check"]
+        self.assertEqual(result["approval"], "unapproved")
+        self.assertEqual(check["status"], "unverified", check)
+        self.assertIsNone(check["matched_level"])
+        self.assertTrue(check["visual_review_required"])
+        self.assertEqual(rows["chart_A_nov"]["status"], "direct")
+        self.assertEqual(rows["chart_A_nov"]["proposal_key"], demo.chart_key("A", "nov"))
+        self.assertEqual(result["calibration"]["settings"]["right_level_max_mse"], .010)
+        self.assertEqual(result["calibration"]["settings"]["right_level_max_relative_mse"], .04)
+        html = (out / "proposals.html").read_text(encoding="utf-8")
+        self.assertIn("右欄未照合・要目視確認", html)
+        # Adding the right glyph from another slot makes this a trustworthy
+        # level contradiction. This time A cannot seed any other slot.
+        name = "reference/r12_adv_8.png"
+        dim("adv", 8).save(self.base / name)
+        spec["right"].append({"image": name, "slot": "adv", "level": 8})
+        demo.write_json(self.calibration, spec)
+        rows = rows_by_source(self.cli(self.base / "r12-conflict"))
+        check = rows["chart_A_nov"]["right_check"]
+        self.assertEqual(check["status"], "conflict", check)
+        self.assertEqual(check["matched_level"], 8)
+        self.assertIn("right_conflict", rows["chart_A_nov"]["reasons"])
+        for slot in demo.SLOTS:
+            self.assertIsNone(rows[f"chart_A_{slot}"]["proposal_key"])
+
     def test_known_no_image_region_and_disqualified_anchor(self):
         with Image.open(self.root / "chart_A_nov" / "jacket.png") as image:
             sample = demo.new_hash(image)

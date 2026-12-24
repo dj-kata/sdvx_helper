@@ -40,7 +40,12 @@ DIGIT_MIN_INK = .008
 DIGIT_MIN_PEAK = .20
 DIGIT_MAX_MSE = .025
 DIGIT_MIN_MARGIN = .01
-RIGHT_MAX_MSE = .015
+RIGHT_MAX_MSE = .015  # Slot-name limit (unchanged).
+RIGHT_LEVEL_MAX_MSE = .010
+# Symmetric white-ink energy error: sum((a-b)^2) / sum(max(a,b)^2).
+# Prevent dim/sparse missing glyphs from passing a whole-ROI MSE cap.
+RIGHT_LEVEL_MAX_RELATIVE_MSE = .04
+RIGHT_LEVEL_MIN_MEAN = .04
 RIGHT_MIN_MARGIN = .006
 RIGHT_MIN_PEAK = .20
 RIGHT_MIN_CONTRAST = .20
@@ -76,7 +81,12 @@ def settings():
         "right_floor": 155, "right_scale": 85,
         "right_min_ink": RIGHT_MIN_INK, "right_blank_max": RIGHT_BLANK_MAX,
         "right_max_ink_fraction": RIGHT_MAX_INK_FRACTION,
-        "right_max_mse": RIGHT_MAX_MSE, "right_min_margin": RIGHT_MIN_MARGIN,
+        "right_max_mse": RIGHT_MAX_MSE, "right_slot_max_mse": RIGHT_MAX_MSE,
+        "right_level_max_mse": RIGHT_LEVEL_MAX_MSE,
+        "right_level_max_relative_mse": RIGHT_LEVEL_MAX_RELATIVE_MSE,
+        "right_level_min_mean": RIGHT_LEVEL_MIN_MEAN,
+        "right_level_relative_mse": "sum_squared_error/sum_squared_pixelwise_max",
+        "right_min_margin": RIGHT_MIN_MARGIN,
         "right_min_peak": RIGHT_MIN_PEAK, "right_min_contrast": RIGHT_MIN_CONTRAST,
         "max_references": MAX_REFERENCES,
     }
@@ -183,17 +193,18 @@ def _right_region(feature, box):
     return feature[y0:y1, x0:x1]
 
 
-def _right_region_valid(region):
+def _right_region_valid(region, *, min_mean=RIGHT_MIN_INK):
     return (float(region.max()) >= RIGHT_MIN_PEAK
             and float(np.ptp(region)) >= RIGHT_MIN_CONTRAST
-            and float(region.mean()) >= RIGHT_MIN_INK
+            and float(region.mean()) >= min_mean
             and int(np.count_nonzero(region > RIGHT_BLANK_MAX))
             < RIGHT_MAX_INK_FRACTION * int(region.size))
 
 
 def _right_valid(feature):
-    return any(_right_region_valid(_right_region(feature, box))
-               for box in (RIGHT_LEVEL_BOX, RIGHT_SLOT_BOX))
+    return (_right_region_valid(_right_region(feature, RIGHT_LEVEL_BOX),
+                                min_mean=RIGHT_LEVEL_MIN_MEAN)
+            or _right_region_valid(_right_region(feature, RIGHT_SLOT_BOX)))
 
 
 def load_calibration(path, read_png, *, read_bytes=None, decode_png=None):
@@ -273,7 +284,8 @@ def load_calibration(path, read_png, *, read_bytes=None, decode_png=None):
         identity["templates"].append({
             "right": True, **ref, "sha256": raw_hash, "pixels_sha256": pixels_hash,
             "valid_slot": _right_region_valid(_right_region(feature, RIGHT_SLOT_BOX)),
-            "valid_level": _right_region_valid(_right_region(feature, RIGHT_LEVEL_BOX)),
+            "valid_level": _right_region_valid(_right_region(feature, RIGHT_LEVEL_BOX),
+                                               min_mean=RIGHT_LEVEL_MIN_MEAN),
         })
     identity["complete_digits"] = set(digits) == set(range(10))
     identity["right_labels"] = len(right)
@@ -355,33 +367,51 @@ def levels_measure(image, digits):
 def _right_component(feature, references, box, label_index):
     """Rank independent labels, not individual samples or slot/level pairs."""
     region = _right_region(feature, box)
+    is_level = label_index == 1
+    mse_limit = RIGHT_LEVEL_MAX_MSE if is_level else RIGHT_MAX_MSE
+    relative_limit = RIGHT_LEVEL_MAX_RELATIVE_MSE if is_level else None
+    min_mean = RIGHT_LEVEL_MIN_MEAN if is_level else RIGHT_MIN_INK
     groups = {}
     for label, samples in references.items():
         for sample in samples:
             template = _right_region(sample, box)
-            if _right_region_valid(template):
+            if _right_region_valid(template, min_mean=min_mean):
                 groups.setdefault(label[label_index], []).append(template)
     details = {"status": "unverified", "reason": None, "value": None,
                "best_label": None, "mse": None, "margin": None,
+               "mse_limit": mse_limit, "relative_mse": None,
+               "relative_mse_limit": relative_limit, "min_mean": min_mean,
                "runner_up_label": None, "runner_up_mse": None,
                "label_count": len(groups), "best_reference_count": 0,
                "mean": float(region.mean()), "peak": float(region.max())}
-    if not _right_region_valid(region):
+    if not _right_region_valid(region, min_mean=min_mean):
         details["reason"] = "right_low_signal"
         return details
     if len(groups) < 2:
         details["reason"] = ("right_calibration_incomplete" if references
                              else "right_calibration_missing")
         return details
-    ranked = sorted((min(float(np.mean((region - template)**2, dtype=np.float64))
-                         for template in templates), label)
+    def distance(template):
+        mse = float(np.mean((region - template)**2, dtype=np.float64))
+        if not is_level:
+            return mse, 0.0
+        # Both regions passed the ink check. Normalizing by their union
+        # energy catches small/dim glyph differences that are diluted over
+        # the ROI. Use the *same* template for absolute and relative error.
+        energy = float(np.mean(np.maximum(region, template)**2, dtype=np.float64))
+        return mse, mse / energy
+
+    ranked = sorted((min(distance(template) for template in templates), label)
                     for label, templates in groups.items())
-    best, label = ranked[0]
-    gap = ranked[1][0] - best
+    (best, relative), label = ranked[0]
+    runner_mse = ranked[1][0][0]
+    gap = runner_mse - best
     details.update(best_label=label, mse=best, margin=gap,
-                   runner_up_label=ranked[1][1], runner_up_mse=ranked[1][0],
+                   relative_mse=relative if is_level else None,
+                   runner_up_label=ranked[1][1], runner_up_mse=runner_mse,
                    best_reference_count=len(groups[label]))
-    if best <= RIGHT_MAX_MSE and gap >= RIGHT_MIN_MARGIN:
+    if (best <= mse_limit and gap >= RIGHT_MIN_MARGIN
+            and (relative_limit is None or relative <= relative_limit)):
         details.update(status="recognized", value=label)
     else:
         details["reason"] = "right_uncertain"
@@ -407,6 +437,7 @@ def right_measure(image, references, slot, level):
         details["reason"] = "right_calibration_missing"
     elif slot is None or level is None:
         details["reason"] = "left_unverified"
+    details["visual_review_required"] = details["status"] != "match"
     return details
 
 
@@ -433,7 +464,8 @@ def analyze_images(images, calibration):
     """
     calibration = calibration if calibration is not None else empty_calibration()
     result = {"slot": None, "levels": [None] * 4, "slot_details": {},
-              "level_details": [], "right_check": {"status": "unverified", "reason": "images_unverified"},
+              "level_details": [], "right_check": {"status": "unverified", "reason": "images_unverified",
+                                                       "visual_review_required": True},
               "hash8": None, "hash16": None, "features": None, "reasons": []}
     bad = [name for name, size in DIMENSIONS.items() if name not in images or images[name].size != size]
     if bad:
