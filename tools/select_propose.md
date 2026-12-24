@@ -1,0 +1,174 @@
+# 選曲ジャケットの仮提案（PR 4 / #61）
+
+これは撮影済み画像を**オフラインで比較する未承認の補助ツール**です。登録ツール、
+決定・承認ファイル、アプリの legacy / shadow / hybrid、API・OBS・スコア保存とは接続しません。
+候補が正しそうでも、人が確認するまで譜面登録に使用しないでください。アプリの既定は8×8のままです。
+
+## 実行方法（Windows PowerShell）
+
+リポジトリ直下で行います。従来どおり `.env` の WUV は Windows 版 uv です。既存の `.venv`
+は作り直さず、一時環境を使用します。Python 3.12、固定依存の Pillow・NumPy が必要です。
+GUI/OBS/外部APIへの接続は不要です。初回に依存を取得する場合を除きネット接続は不要です。
+
+```powershell
+$uv = ((Get-Content .env | Where-Object { $_ -match '^WUV=' }) -split '=',2)[1].Trim().Trim('"').Trim("'")
+function Invoke-ProposePython {
+  & $uv run --isolated --locked --python 3.12 python @args
+  if ($LASTEXITCODE) { throw "proposal failed" }
+}
+$d = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+Invoke-ProposePython -m tools.demo_select_propose $d
+Invoke-ProposePython -m tools.select_propose "$d/captures" "$d/proposals" --calibration "$d/calibration.json" --synthetic-master "$d/master.json"
+Invoke-Item "$d/proposals/proposals.html"
+```
+
+デモは合成パターンのみで、実登録には流用しません。通常の収集データでは `--synthetic-master`
+を指定しません。リポジトリに含まれる信頼済みマスタ `resources/musiclistv2.sdvxh` を読み、
+実際に読んだバイト列のSHA-256で版を識別します。任意のpickleを外部から入力する機能はありません。
+
+```powershell
+$root = '..\captures'
+$out = '..\proposals-01'   # 存在しないディレクトリ（親は作成済み）
+$cal = '..\private-calibration\calibration.json'
+Invoke-ProposePython -m tools.select_propose $root $out --calibration $cal
+Invoke-Item "$out/proposals.html"
+```
+
+登録済みの検証済み addon を照合する場合のみ、追加で `--addon '..\review\addon.json' --condition jp`
+のように指定します。条件名は既存addonのconditionと合わせてください。条件未指定で既知の例外に
+近い場合は保守的に照合します。addon未指定の場合は例外未照合であり、通常画像の保証ではありません。
+マスタ版不一致、不正なaddon、重複JSONキー、競合例外は開始時に停止します。
+収集元や登録作業先と異なる新しい出力先を指定します。リンク/ジャンクション・UNC経由や入出力の重なりは拒否します。ローカルディスク上で実行し、実行中は入力・出力先を他の操作で変更しないでください。
+再実行時は新しい出力先（例 `proposals-02`）を使います。旧結果は変更しません。失敗時の出力を今回の
+成功結果と取り違えないよう、終了コードと新しい出力先を確認してください。
+
+## 私用校正
+
+撮影済みの5枚のPNGを使います。寸法・領域は既存収集形式に固定され、リサイズや正解曲からの補完を行いません。
+
+| ファイル | 寸法 | 観測 |
+|---|---:|---|
+| jacket.png | 384×384 | 旧ROI (16,17,368,369) の8×8、新ROI (59,36,339,316) の16×16 |
+| levels.png | 488×112 | 4枠の選択タブと2桁レベル |
+| difficulty.png | 84×72 | 選択行の補助照合 |
+| title.png | 384×68 | 左曲名とアーティスト |
+| title_right.png | 408×42 | 右曲名 |
+
+`calibration.json` のあるフォルダー以下に、自分で確認した参考PNGを置きます。
+0〜9それぞれの実際の数字を、枠（nov/adv/exh/APPEND）と桁（tens/ones）で指定してください。
+複数画像を参照できます。以下は形式だけの例です（実際の見本に置換し、全10数字を揃える必要があります）。
+
+```json
+{
+  "digits": {
+    "0": [{"image": "reference/a/levels.png", "slot": "nov", "position": "tens"}],
+    "1": [{"image": "reference/b/levels.png", "slot": "exh", "position": "tens"}]
+  },
+  "right": [
+    {"image": "reference/a/difficulty.png", "slot": "nov", "level": 5},
+    {"image": "reference/b/difficulty.png", "slot": "exh", "level": 18}
+  ]
+}
+```
+
+左タブは x=44,158,273,387、幅62の y=4..15（両端含む）でRGB総和を比較します。
+数字は x=47,162,276,391 から27pxずつ2桁、y=20..69（両端含む）、最小RGBの
+`clip((min(R,G,B)-155)/85,0,1)` とテンプレートの平均二乗誤差を、左右±1pxの
+ゼロパディングずれ込みで比較します。最小誤差と次点差の暫定閾値を記録します。
+全10数字がないと視認できる数字を未校正と判定します。空欄、欠損、曖昧、先頭0は別扱いです。
+右側は独立に確認した `slot` と `level` の組の見本を2種類以上指定して補助比較します。
+一致・未照合・矛盾を区別します。見本不足、未知表示、低信頼は未照合であり、一致を裏付けません。
+明確な矛盾は保留します。右欄の未照合を許す提案は後続の目視確認が必須です。
+校正のJSON・参考PNGの識別子、暫定しきい値を結果に持たせます。校正用と独立評価用の撮影は分離してください。
+
+## 判定方針
+
+- 旧8×8候補は選択枠の実在譜面を曲単位で距離順位付け（レベルで絞る前）。
+  首位距離9以下、異曲次点差4以上、4枠のレベル/空欄完全一致が直接提案の必要条件です。
+  同点や次点なし、マスタ不一致では首位を落として次の候補を採用しません。
+- 左曲名、アーティスト、右曲名の3領域の輝度 `clip(L-90,0,145)` のコサイン類似度が
+  各0.96以上、4枠表示一致の異なる枠の有効な直接根拠とだけ比較します。
+  引き継ぐのは曲識別子のみ。各撮影から求めた枠・レベル・16×16を維持します。
+- 競合、既知例外、曖昧表示、同じ枠の矛盾は保留します。仮提案を次の推定元にせず、
+  同曲らしい未知画像をグループにしても曲名を確定しません。
+- 16×16近接距離16は目視確認の目安です。未登録曲・未知の共通画像・似た曲名や長いスクロールを
+  完全には区別できません。誤提案件数を減らすため条件を厳しくしており、未提案は正常な結果です。
+
+## 出力
+
+`proposals.json` が機械可読な記録で、スキーマは `select-jacket-proposals-v1`。
+`approval: "unapproved"` とし、登録用addon・decisionsには使用できません。
+最小概念例（実際はマスタ、校正、設定、候補・根拠・信頼度を含む）：
+
+```json
+{
+  "schema": "select-jacket-proposals-v1",
+  "approval": "unapproved",
+  "counts": {"total": 1, "direct": 0, "inferred": 0, "review": 1, "invalid": 0},
+  "rows": [{"source": "chart_001", "status": "review", "proposal_key": null,
+            "proposal_song": null, "reasons": ["title_unverified"]}]
+}
+```
+
+`direct` は直接候補、`inferred` は別枠の直接根拠による仮提案、`review` は要確認、
+`invalid` は入力・遷移等で無効。review/invalidは最終キーを持ちません。
+`source` とPR1互換の `digest` で目視結果と突き合わせます。メタのハッシュは独立しています。
+撮影総数と各状態の合計、重複を除く提案譜面数・要確認グループ数は別集計です。
+`proposals.html` は閲覧専用、要確認グループを先頭に開いて並べ、通常の仮提案グループは折りたたみます。元画像のローカルリンクを表示し、桁ごとの詳細な信頼度はJSONを参照してください。
+ファイルは外部に送らず、原寸画像を埋め込みません。校正・撮影画像・JSON/HTMLは個人データとして
+公開リポジトリに登録しないでください。
+
+### 主な理由コード
+
+複数の理由を同時に記録します。理由のない直接・推定も未承認です。
+
+| コード | 意味 |
+|---|---|
+| `linked_or_unreadable_capture`, `unreadable_png` | リンク・読めない撮影/PNG。digestが不明な撮影は重複計上しない |
+| `missing_*`, `invalid_*`, `image_analysis_failed` | 必須PNG欠損、寸法・形式・内容不正、画像判定不能 |
+| `transition`, `invalid_meta`, `invalid_meta_flag` | 遷移期間・メタ破損・不明フラグ |
+| `flat_jacket`, `jacket_unavailable` | 構造のないジャケット・特徴量なし |
+| `slot_tie`, `slot_dark`, `slot_ambiguous`, `slot_unavailable` | 選択枠の同点・暗転・僅差・不明 |
+| `digit_calibration_incomplete`, `level_partial`, `level_zero`, `level_uncertain`, `levels_unavailable`, `selected_level_unverified`, `selected_level_blank` | レベルを独立判定できない |
+| `right_conflict`, `title_unverified`, `title_unavailable` | 左右表示矛盾またはタイトル情報不足（右欄未照合は right_check に別記） |
+| `legacy_no_candidate`, `legacy_distance`, `legacy_no_runner_up`, `legacy_ambiguous`, `legacy_level_mismatch` | 旧8×8候補なし・遠距離・次点なし・僅差/同点・表示とマスタ不一致 |
+| `strong_legacy_conflict`, `ambiguous_title_evidence`, `no_eligible_direct_evidence`, `inferred_chart_missing`, `inferred_level_mismatch` | 推定根拠不足、競合、存在しない対象譜面/レベル不一致 |
+| `known_exception`, `addon_near_other_song`, `addon_same_key_conflict` | 既知例外、addon内の異曲近接・同一キー異値 |
+| `title_song_conflict`, `same_slot_conflict`, `batch_same_key_conflict`, `batch_near_other_song` | 撮影間の曲候補・枠・画像の矛盾 |
+
+## 回帰・独立評価
+
+合成デモから得た正解ラベルを通常CLIに渡さないでください。テスト用の
+`tools.select_propose.calculate(..., exclude_songs=(曲キー,))` は指定曲の旧8×8を全枠で
+検索対象外にする負例評価用の入口です。通常CLIはこの引数を公開しません。
+マスタに存在しない譜面と旧値の未登録を別扱いとし、同じ標本を校正に使った結果を独立評価としません。
+
+既存登録ツールのPillowだけでの利用は[従来の手順](select_register.md)のままです。
+全回帰はプロジェクトの固定依存環境で `python -B -m unittest discover -s tests`。
+PR 5の編集・承認、PR 6の収集自動化は含みません。
+
+### 規模試験の再現（合成データのみ）
+
+次はCIとは独立したローカル計測です。最初の2つは特徴量からの照合、最後は7種類の
+合成画像を9000撮影として繰り返すPNG読込・判定・出力込みの測定です。入力生成時間を区別し、
+ピークRSSはプロセス全体、出力サイズは生成したJSON/HTML（特徴量測定では行のJSON）を示します。
+同じPCで他の高負荷処理を止め、BLASスレッド数を固定してください。
+
+```powershell
+$env:OPENBLAS_NUM_THREADS = '1'
+Invoke-ProposePython -m tools.benchmark_select_propose --count 9000 --scenario spread
+Invoke-ProposePython -m tools.benchmark_select_propose --count 9000 --scenario concentrated
+Invoke-ProposePython -m tools.benchmark_select_propose --ambiguity
+$env:OPENBLAS_NUM_THREADS = '2'
+Invoke-ProposePython -m tools.benchmark_select_propose --count 9000 --png-inclusive
+```
+
+負例の `--ambiguity` は、正解曲の旧値を全枠から除外すると、別曲の近い旧値と全レベルが一致して
+誤った直接根拠が成立し、他枠にも誤提案が及び得ることを測る意図的な識別不能例です。
+これを正答率に混ぜたり、閾値を緩めて補正したりしません。仮提案は必ず人が確認してください。
+
+`--ambiguity` は距離のみ（同点保留）、次点差追加、4レベル照合追加、最終提案の
+正答/誤提案/保留を別々に出力します。独立した確認表がある場合も、候補生成後に
+`tools.benchmark_select_propose.stage_counts(result["rows"], master, labels)`
+（labelsは相対source→`{"digest": "撮影digest", "song": "正解曲キー"}` の辞書。digest不一致なら停止）で同じ比較ができます。
+ラベルや私用結果はローカルでのみ扱い、提出ファイルには含めません。

@@ -23,6 +23,7 @@ from src.select_addon import (
     validate,
 )
 from src.select_ahash16 import ALGORITHM, registration_hash
+from tools.select_capture import capture_digest
 
 MASTER = Path("resources/musiclistv2.sdvxh")
 NEAR = 16
@@ -101,16 +102,12 @@ def scan(root, work):
         if not folder.is_dir():
             continue
         files = sorted(folder.glob("*.png"))
-        digest = sha256()
-        for path in files:
-            digest.update(
-                path.name.encode() + b"\\0" + sha256(path.read_bytes()).digest()
-            )
+        digest = capture_digest((path.name, path.read_bytes()) for path in files)
         source = folder.relative_to(root).as_posix()
         row = {
             "status": "pending",
             "source": source,
-            "digest": digest.hexdigest(),
+            "digest": digest,
             "missing_titles": [
                 n
                 for n in ("title.png", "title_right.png")
