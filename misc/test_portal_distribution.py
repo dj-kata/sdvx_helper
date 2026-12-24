@@ -154,14 +154,19 @@ class DistributionTests(unittest.TestCase):
         (self.app / "portal_secret.txt").write_text("synthetic-legacy")
         stage(self.app)
         original_open = Path.open
+        removals = []
 
         def lose_resource(path, *args, **kwargs):
-            if path == self.resource:
-                path.unlink(missing_ok=True)
+            # Windows resolves the executable via the long path even when the
+            # temporary directory was supplied in short (8.3) form.
+            if path.name == CLIENT_FILE and path.samefile(self.resource):
+                path.unlink()
+                removals.append(path)
             return original_open(path, *args, **kwargs)
 
         with patch.object(Path, "open", lose_resource):
             self.load_portal()
+        self.assertEqual(len(removals), 1)
         self.assertEqual(self.pm._HMAC_KEY, "")
         self.assertFalse(self.resource.exists())
         self.assertEqual(self.writes(), [])
