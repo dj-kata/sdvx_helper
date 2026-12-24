@@ -9,6 +9,10 @@ on:
         description: 'Publish a new formal Windows release from main (default: verify only)'
         type: boolean
         default: false
+      dry_run:
+        description: 'Verify with Portal secret on main (no upload or release, leave Publish OFF)'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'version.txt'
@@ -34,6 +38,7 @@ on:
       - 'misc/verify_bundled_distribution.py'
       - 'misc/release_windows.py'
       - 'misc/test_release_windows.py'
+      - 'misc/test_release_dry_run.py'
       - '.github/workflows/bundled-calibration.yml'
 permissions:
   contents: read
@@ -64,6 +69,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
         shell: pwsh
         run: uv run --isolated --no-project --python 3.12 python -B -m misc.release_windows plan
       - name: Windows fixed-dependency regressions
@@ -83,19 +89,50 @@ jobs:
           uv run --isolated --locked --no-env-file --python 3.12 python setup.py build_exe "--build-exe=$app"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Path "$app/lib/PySide6/Qt6WebEngine*.dll" -ErrorAction SilentlyContinue
-      - name: Stage the distributable Portal client value for formal releases only
+      - name: Prepare isolated dry-run dependencies without Portal value
         if: >-
-          (github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag') ||
-          (github.event_name == 'workflow_dispatch' && inputs.publish &&
-           github.ref == 'refs/heads/main' && steps.plan.outputs.mode == 'manual')
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          !inputs.publish && inputs.dry_run && steps.plan.outputs.mode == 'dry-run'
+        shell: pwsh
+        run: |
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP 'sdvx-dry-venv'
+          uv sync --locked --python 3.12
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage the distributable Portal client value for release or dry run
+        id: portal
+        if: >-
+          (github.event_name == 'push' && github.ref_type == 'tag' && !inputs.publish && !inputs.dry_run && steps.plan.outputs.mode == 'tag') ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+           ((inputs.publish && !inputs.dry_run && steps.plan.outputs.mode == 'manual') ||
+            (!inputs.publish && inputs.dry_run && steps.plan.outputs.mode == 'dry-run')))
         env:
           SDVX_PORTAL_DISTRIBUTABLE_VALUE: ${{ secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE }}
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
+          EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}
+          PLAN_MODE: ${{ steps.plan.outputs.mode }}
         shell: pwsh
-        run: uv run --isolated --no-project --no-env-file --python 3.12 python -B -m misc.stage_portal_distribution
+        run: |
+          if ($env:PLAN_MODE -eq 'dry-run') {
+            $python = Join-Path $env:RUNNER_TEMP 'sdvx-dry-venv/Scripts/python.exe'
+            if (!(Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Dry run interpreter missing' }
+            & $python -B -m misc.release_windows dry-run
+          } elseif ($env:PLAN_MODE -in @('manual', 'tag')) {
+            uv run --isolated --no-project --no-env-file --python 3.12 python -B -m misc.stage_portal_distribution
+          } else {
+            throw "Invalid Portal staging mode"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Require a completed dry run
+        if: inputs.dry_run && (steps.plan.outputs.mode != 'dry-run' || steps.portal.outcome != 'success')
+        shell: pwsh
+        run: throw 'Portal dry run did not run'
       - name: Package and verify the Windows distribution
+        if: ${{ !inputs.dry_run && steps.plan.outputs.mode != 'dry-run' }}
         id: package
         env:
           PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
           EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}
         shell: pwsh
         run: |
@@ -106,6 +143,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PACKAGE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !inputs.dry_run && steps.plan.outputs.mode != 'dry-run' && steps.package.outcome == 'success' }}
         with:
           name: sdvx-helper-regular-${{ github.sha }}
           path: ${{ env.PACKAGE_ARCHIVE }}
@@ -116,7 +154,7 @@ jobs:
     name: Publish verified Windows ZIP
     needs: windows-regular-package
     if: >-
-      success() && ((github.event_name == 'push' && github.ref_type == 'tag' &&
+      success() && !inputs.dry_run && ((github.event_name == 'push' && github.ref_type == 'tag' &&
        needs.windows-regular-package.outputs.mode == 'tag') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish &&
        github.ref == 'refs/heads/main' &&
@@ -142,6 +180,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
           EXPECTED_MODE: ${{ needs.windows-regular-package.outputs.mode }}
           EXPECTED_COMMIT: ${{ needs.windows-regular-package.outputs.commit }}
           EXPECTED_VERSION: ${{ needs.windows-regular-package.outputs.version }}

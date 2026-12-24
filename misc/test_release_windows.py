@@ -383,7 +383,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_workflow_input_is_forwarded_to_verification_and_secret_only_to_staging(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/bundled-calibration.yml").read_text(encoding="utf-8")
-        staging = workflow.split("- name: Stage the distributable Portal client value for formal releases only", 1)[1].split("- name: Package and verify", 1)[0]
+        staging = workflow.split("- name: Stage the distributable Portal client value for release or dry run", 1)[1].split("- name: Package and verify", 1)[0]
         package = workflow.split("- name: Package and verify the Windows distribution", 1)[1].split("- uses: actions/upload-artifact", 1)[0]
         self.assertIn("steps.plan.outputs.mode == 'tag'", staging)
         self.assertIn("steps.plan.outputs.mode == 'manual'", staging)

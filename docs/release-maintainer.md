@@ -6,7 +6,7 @@
 
 ## Portal 連携の暫定対応
 
-タグ push と手動の `publish=true` では、凍結後の専用ステップだけに
+タグ push、手動公開、手動の配布前検証では、凍結後の専用ステップだけに
 Actions Secret `SDVX_PORTAL_DISTRIBUTABLE_VALUE` を渡します。
 Portal が受け付ける配布用のアプリ共通値を、前後空白・改行なしの1行で指定してください。
 **配布先で復元できる値です。** 利用者のトークンや秘匿が必要な鍵は指定しないでください。
@@ -16,8 +16,8 @@ Portal が受け付ける配布用のアプリ共通値を、前後空白・改�
 - 値が未設定・不正なら公開前に停止します。検査ではリソースの形式と破損、元の値の
   UTF-8・UTF-16 列の混入を確認します。Portal での有効性は判定できません。
 - 正式版の Artifact と Release の両方に、同じ `sdvx_helper/portal-client.dat` を含めます。
-  PR、main への通常の push、手動の検証のみ、ローカルの通常ビルドには含めません。
-  検証時の exe 読み込み試験では一時展開先だけに合成データを配置します。
+  PR、main への通常の push、両チェックOFFの手動実行、ローカルの通常ビルドには含めません。
+  通常検証時の exe 読み込み試験では一時展開先だけに合成データを配置します。
   CIでは正式版相当の一時コピーも再梱包・検査しますが、アップロードしません。
 - 正式版の起動時に、exe 隣の `portal_secret.txt` の内容が有効な同梱値と一致すれば
   確認なしで削除します。末尾の改行は LF または CRLF を1つまで許容します。
@@ -46,6 +46,30 @@ Portal が受け付ける配布用のアプリ共通値を、前後空白・改�
    Gitの確定内容との差異はPR・通常push・検証専用の実行でも失敗します。
 3. レビュー後に PR を main にマージします。以下の方法は**どちらか一方**だけを選択します。
    既存タグ・Release（下書きも含む）を再利用して公開することはできません。
+
+## 公開せずに Portal の組み込みを確認する
+
+[Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml)
+の **Run workflow** で、確認済みの **main** を選択します。初期設定は両方OFFです。
+
+| Publish | Verify with Portal secret | 結果 |
+| --- | --- | --- |
+| OFF | OFF | 合成値で検証し、配布用の値を含まない検証用 Artifact を作成 |
+| OFF | ON | 配布前検証。実値を一時コピーのみに使用。アップロード・タグ作成・公開なし |
+| ON | OFF | 正式公開。タグと Release を作成 |
+| ON | ON | 設定エラー。Secret を渡す前に停止 |
+
+配布前検証は **Verify with Portal secret**（`dry_run`）だけを選びます。
+Windows ジョブの **Stage the distributable Portal client value for release or dry run** で
+`Portal dry run PASS` を確認してください。公開ジョブはスキップされます。
+登録した値と ZIP 内のデータの一致、平文混入検査、展開した exe による読み込み、
+起動とローカル API の購読を確認します。値や検証用 ZIP はログや Artifact に残しません。
+通常の失敗時も一時コピーを削除します。強制キャンセルやランナー障害時は
+GitHub ホストランナーの破棄に依存します。未設定・不正時は失敗し、合成値には切り替えません。
+配布前検証では依存の準備を Secret を渡す前に済ませ、検証用子プロセスに値を継承させません。
+
+Portal 側による受理と公開権限は確認できません。正式公開では再ビルドするので、
+検証後に対象のコミットや登録値が変わった場合は検証をやり直してください。
 
 ## 方法A：PowerShell でタグを push
 
@@ -77,12 +101,12 @@ git push origin "refs/tags/$tag"
 
 [Actions の Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml)
 で **Run workflow** を開き、ブランチを **main** にします。
-公開用のチェックボックス（`publish`）をONにして実行します。
+**Verify with Portal secret** をOFFにし、公開用のチェックボックス（`publish`）だけをONにして実行します。
 タグ名は開始時のコミットの `version.txt` から取得するため入力不要です。
 リリースノートもそのコミットの対応する `release-notes/v.X.Y.Z.md` を使用します。
 検証後に同じ SHA に新規タグを作り、その実行内でリリースします。
-チェックボックスOFF（既定）は読み取り専用の検証・Artifact作成のみです。
-**初回導入後はOFFで実行**して、新しいフローの通常版を確認してから公開してください。
+両チェックOFF（既定）は読み取り専用の検証・Artifact作成のみです。
+**初回導入後は両方OFFで実行**して、新しいフローの通常版を確認してから公開してください。
 
 ## 配布・失敗時の扱い
 
