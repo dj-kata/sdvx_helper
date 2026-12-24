@@ -4,9 +4,11 @@ Only the publish subcommand mutates GitHub; it runs in the separate write job.
 A formal ZIP requires the distributable Portal client resource.
 """
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -60,7 +62,7 @@ class Plan:
 
     @property
     def publishing(self):
-        return self.mode != "verify"
+        return self.mode in {"manual", "tag"}
 
 
 # Conservative UTF-8 byte limit, below the Release body API limit.
@@ -140,9 +142,17 @@ def check_notes(plan, notes, expected_digest):
             f"{plan.version}: {notes_path(plan)}: verified Markdown SHA-256 mismatch")
 
 
-def plan_for(event_name, ref, event, publish_requested, commit, version):
+def plan_for(event_name, ref, event, publish_requested, commit, version, *, dry_run=False):
     require(SHA.fullmatch(commit), "invalid checked-out commit")
     require(FORMAL.fullmatch(version), "not a formal version")
+    require(type(publish_requested) is bool and type(dry_run) is bool, "invalid release input")
+    require(event_name == "workflow_dispatch" or not (publish_requested or dry_run),
+            "manual inputs require workflow_dispatch")
+    if dry_run:
+        require(not publish_requested, "publish and dry_run are mutually exclusive")
+        require(event_name == "workflow_dispatch" and ref == "refs/heads/main",
+                "Portal dry run requires manual dispatch on main")
+        return Plan("dry-run", commit, version)
     if event_name == "push" and ref.startswith("refs/tags/"):
         require(event.get("ref") == ref and event.get("created") is True
                 and event.get("deleted") is False and event.get("forced") is False,
@@ -331,27 +341,75 @@ def verify_formal_copy(path, version, body):
     The normal verified archive is read-only. Neither this temporary archive
     nor the generated resource is handed to upload-artifact or the API.
     """
-    from unittest.mock import patch
-    from misc.stage_portal_distribution import stage
-
     with tempfile.TemporaryDirectory(prefix="sdvx-formal-copy-") as directory:
         root = Path(directory)
         with ZipFile(path) as archive:
             archive.extractall(root)
-        app = root / ROOT
-        with patch.dict(os.environ, {
-            "SDVX_PORTAL_DISTRIBUTABLE_VALUE": "synthetic-formal-copy-test-client-value"
-        }):
-            stage(app)
-        formal = root / ARCHIVE
-        # Use the same Windows compressor and top-level folder as the workflow.
-        env = dict(os.environ, SDVX_TEST_APP=str(app), SDVX_TEST_ZIP=str(formal))
-        subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command",
-                        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath "
-                        "$env:SDVX_TEST_APP -DestinationPath $env:SDVX_TEST_ZIP"],
-                       check=True, env=env, timeout=180)
-        verify_package(formal, version, publishing=True, body=body)
+        verify_disposable_package(root, version, body, "synthetic-formal-copy-test-client-value")
     print("Synthetic formal Windows package verified in temporary copy; not uploaded.")
+
+
+def verify_disposable_package(root, version, body, value):
+    from misc.stage_portal_distribution import stage_value
+    from src.portal_distribution import CLIENT_FILE, MAX_SIZE, decode_client
+
+    app, formal = root / ROOT, root / ARCHIVE
+    stage_value(app, value)
+    env = dict(os.environ, SDVX_TEST_APP=str(app), SDVX_TEST_ZIP=str(formal))
+    env.pop("SDVX_PORTAL_DISTRIBUTABLE_VALUE", None)
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath "
+                    "$env:SDVX_TEST_APP -DestinationPath $env:SDVX_TEST_ZIP"],
+                   check=True, env=env, timeout=180,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    original_digest = package_digest(formal, version)
+    with ZipFile(formal) as archive:
+        resource_path = f"{ROOT}/{CLIENT_FILE}"
+        entries = [entry for entry in archive.infolist() if entry.filename == resource_path]
+        require(len(entries) == 1 and entries[0].file_size <= MAX_SIZE,
+                "Invalid Portal resource in temporary ZIP")
+        resource = archive.read(entries[0])
+        require(decode_client(resource) == value, "Portal resource mismatch in temporary ZIP")
+    require(verify_package(formal, version, publishing=True, body=body, smoke=True) == original_digest,
+            "Temporary ZIP changed after matching Portal resource")
+
+
+def dry_run(plan, notes, value):
+    require(plan.mode == "dry-run" and not plan.publishing, "expected a non-publishing dry run")
+    require(value, "Portal dry run: missing SDVX_PORTAL_DISTRIBUTABLE_VALUE")
+    from src.portal_distribution import encode_client
+    try:
+        encode_client(value)
+    except (ValueError, UnicodeError):
+        raise ReleaseError("Portal dry run: invalid distributable value") from None
+    root = Path(os.environ["RUNNER_TEMP"])
+    stage = "staging"
+    # Keep the original freeze and every upload path entirely free of real data.
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix="sdvx-dry-") as tmp:
+            copy = Path(tmp)
+            shutil.copytree(root / "regular-package" / ROOT, copy / ROOT)
+            # Suppress routine archive diagnostics (including the temporary ZIP hash).
+            with (open(os.devnull, "w", encoding="utf-8") as sink,
+                  redirect_stdout(sink), redirect_stderr(sink)):
+                # The verification helpers use TemporaryDirectory themselves.
+                # Keep their copies (including exe logs) inside this private tree.
+                previous_temp = tempfile.tempdir
+                previous_logging = logging.root.manager.disable
+                tempfile.tempdir = str(copy)
+                logging.disable(logging.CRITICAL)
+                try:
+                    stage = "ZIP checks or frozen exe smoke"
+                    verify_disposable_package(copy, plan.version, notes.body, value)
+                finally:
+                    tempfile.tempdir = previous_temp
+                    logging.disable(previous_logging)
+                stage = "cleanup"
+    except Exception:
+        raise ReleaseError(f"Portal dry run failed during {stage}") from None
+    check_notes(plan, committed_notes(plan), notes.digest)
+    print("Portal dry run PASS: ZIP value matched, package checks passed, frozen client loaded. "
+          "No Portal request, artifact upload, tag or release.")
 
 
 def checked_release(release, draft_id, plan, notes, *, draft):
@@ -416,6 +474,12 @@ def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
     print("Published", plan.version, "SHA-256", digest, flush=True)
 
 
+def boolean_input(name):
+    value = os.environ.get(name, "false")
+    require(value in {"true", "false"}, f"Invalid boolean input: {name}")
+    return value == "true"
+
+
 def environment_plan():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     event_sha = os.environ["GITHUB_SHA"]
@@ -430,7 +494,8 @@ def environment_plan():
     require(version_text(Path("version.txt").read_bytes()) == version,
             "working version.txt differs from the triggering commit")
     return plan_for(os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"], event,
-                    os.environ.get("PUBLISH_REQUESTED") == "true", sha, version)
+                    boolean_input("PUBLISH_REQUESTED"), sha, version,
+                    dry_run=boolean_input("DRY_RUN_REQUESTED"))
 
 
 def output(**values):
@@ -441,18 +506,25 @@ def output(**values):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "verify", "publish"))
+    parser.add_argument("command", choices=("plan", "verify", "publish", "dry-run"))
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     require(__debug__, "Python optimization disables existing verification")
+    # Remove the value before launching Git, PowerShell, robocopy or the frozen app.
+    value = os.environ.pop("SDVX_PORTAL_DISTRIBUTABLE_VALUE", "")
+    require(not value or args.command == "dry-run", "Unexpected Portal value outside dry run")
     plan = environment_plan()
     notes = committed_notes(plan)
     if args.command == "plan":
         ref = check_remote(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])) if plan.publishing else ""
         output(mode=plan.mode, commit=plan.commit, version=plan.version, tag_object=ref,
                notes_digest=notes.digest)
+    elif args.command == "dry-run":
+        check_notes(plan, notes, os.environ.get("EXPECTED_NOTES_DIGEST", ""))
+        dry_run(plan, notes, value)
     elif args.command == "verify":
+        require(plan.mode != "dry-run", "use the dedicated dry-run command")
         check_notes(plan, notes, os.environ.get("EXPECTED_NOTES_DIGEST", ""))
         digest = verify_package(args.archive, plan.version, smoke=args.smoke,
                                 publishing=plan.publishing, body=notes.body)

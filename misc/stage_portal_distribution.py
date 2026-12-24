@@ -6,9 +6,12 @@ from src.portal_distribution import CLIENT_FILE, encode_client, read_client
 
 
 def stage(app: Path) -> None:
+    stage_value(app, os.environ.get("SDVX_PORTAL_DISTRIBUTABLE_VALUE", ""))
+
+
+def stage_value(app: Path, value: str) -> None:
     if app.name != "sdvx_helper" or not (app / "sdvx_helper.exe").is_file():
         raise ValueError("No frozen application")
-    value = os.environ.get("SDVX_PORTAL_DISTRIBUTABLE_VALUE", "")
     blob = encode_client(value)
     with (app / CLIENT_FILE).open("xb") as target:
         target.write(blob)

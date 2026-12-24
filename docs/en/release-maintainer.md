@@ -6,7 +6,7 @@ does not bump a version, create a tag, or publish a release.
 
 ## Interim Portal support
 
-For a tag push or manual `publish=true`, the post-freeze staging step alone receives
+For a tag push, manual release or manual dry run, the post-freeze staging step alone receives
 the Actions secret `SDVX_PORTAL_DISTRIBUTABLE_VALUE`. Supply the Portal-compatible
 client value on one line without leading or trailing spaces. **It is recoverable
 from every distribution.** Never supply user tokens or keys requiring confidentiality.
@@ -18,8 +18,8 @@ does not revoke previously distributed values.
 - Missing or invalid input stops publication. Checks cover format, corruption and
   accidental UTF-8 and UTF-16 plaintext copies. They cannot verify Portal acceptance.
 - Both the formal Artifact and Release contain the same `sdvx_helper/portal-client.dat`.
-  PRs, ordinary main pushes, verify-only runs and normal local builds omit it.
-  The verification smoke test uses synthetic data in a disposable extracted copy;
+  PRs, ordinary main pushes, runs with both boxes off and normal local builds omit it.
+  The ordinary verification smoke test uses synthetic data in a disposable extracted copy;
   CI also repackages a temporary formal copy and checks it without uploading it.
 - On startup, the Windows release automatically removes `portal_secret.txt` beside
   the executable if its contents match the valid bundled value, allowing one trailing
@@ -51,6 +51,31 @@ does not revoke previously distributed values.
 3. Merge the reviewed preparation PR into main. Choose **one** of the two methods
    below; existing tags and releases (including drafts) are not reused.
 
+## Check the Portal resource without publishing
+
+Open [Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml)
+and choose **Run workflow** on a reviewed **main** commit. Both inputs default to off.
+
+| Publish | Verify with Portal secret | Result |
+| --- | --- | --- |
+| Off | Off | Use synthetic data and upload a verification artifact without the resource |
+| Off | On | Dry run in a temporary copy. No upload, tag or release |
+| On | Off | Publish a release and create a tag |
+| On | On | Fail before passing the secret to staging |
+
+For a dry run, select only **Verify with Portal secret** (`dry_run`). Look for
+`Portal dry run PASS` in **Stage the distributable Portal client value for release or dry run**.
+The publish job is skipped. This checks the configured value against the ZIP resource,
+scans for plaintext, starts the extracted executable, checks resource loading and
+subscribes to the local API. Normal failures also remove the temporary copy.
+Forced cancellation or runner failure relies on GitHub-hosted runner disposal.
+A missing or invalid value fails the run without a synthetic fallback.
+Dry-run dependencies are prepared before the secret is supplied, and the value
+is not inherited by verification subprocesses.
+
+This does not test Portal acceptance or publishing permissions. A real release
+builds again. Repeat the dry run if the commit or configured value changes.
+
 ## Method A: push a tag in PowerShell
 
 Ensure there are no unintended local changes and update main first.
@@ -79,11 +104,11 @@ non-main commits, version mismatches, test tags and prerelease tags cannot publi
 ## Method B: run Actions manually
 
 Open [Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml),
-choose **Run workflow**, select **main**, and enable the `publish` checkbox.
+choose **Run workflow**, select **main**, and enable only the `publish` checkbox.
 The version is read from the commit at startup; no version entry is needed.
 The corresponding committed `release-notes/v.X.Y.Z.md` supplies the Release body.
 After verification the run creates a new tag at that commit and publishes in the
-same run. Leaving the checkbox off (default) only builds, verifies and uploads an Artifact.
+same run. Leaving both checkboxes off (default) only builds, verifies and uploads an Artifact.
 **Use the off setting for the first run after merging this workflow.**
 
 ## Package and recovery

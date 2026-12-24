@@ -152,7 +152,11 @@ def smoke(zip_path, unrelated=False, cleanup_case=None):
         env.update(QT_QPA_PLATFORM="offscreen", HTTPS_PROXY="http://127.0.0.1:1",
                    HTTP_PROXY="http://127.0.0.1:1", ALL_PROXY="http://127.0.0.1:1",
                    NO_PROXY="localhost,127.0.0.1")
-        proc = subprocess.Popen([str(app / "sdvx_helper.exe")], cwd=work, env=env)
+        # Never forward native output (which bypasses Python stream redirection).
+        # Only fixed, checked smoke results are printed by this verifier.
+        env.pop("SDVX_PORTAL_DISTRIBUTABLE_VALUE", None)
+        proc = subprocess.Popen([str(app / "sdvx_helper.exe")], cwd=work, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 35
             connected = False
