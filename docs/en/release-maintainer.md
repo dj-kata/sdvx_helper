@@ -29,11 +29,25 @@ does not revoke previously distributed values.
 
 ## Prepare a release
 
-1. Update `version.txt` in a version-bump PR. Use a single formal `v.X.Y.Z`
+1. Update `version.txt` and the corresponding `release-notes/v.X.Y.Z.md`
+   in a version-bump PR. Use a single formal `v.X.Y.Z`
    line (for example, `v.2.3.0`, illustrative only). No extra lines, spaces,
    or prerelease suffixes. The version must be newer than every published stable version.
+   The matching Markdown must be a regular file in UTF-8 without BOM, use LF endings,
+   and be no larger than 64 KiB in bytes. Blank files, links and control characters
+   other than LF/tab are rejected. For example:
+
+   ```markdown
+   # Updates
+   - Explain a new feature.
+   - Explain a bug fix.
+   ```
+
+   Name it exactly for the version (for example, `release-notes/v.2.3.0.md`).
+   There is no fallback or automatic note generation, and no workflow source change is needed.
 2. Check the PR's Bundled calibration run (locked regressions, normal build,
    ZIP checks and startup). Download its Artifact and test in an isolated directory.
+   Missing, invalid or dirty Markdown also fails PR, ordinary push and verify-only runs.
 3. Merge the reviewed preparation PR into main. Choose **one** of the two methods
    below; existing tags and releases (including drafts) are not reused.
 
@@ -67,6 +81,7 @@ non-main commits, version mismatches, test tags and prerelease tags cannot publi
 Open [Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml),
 choose **Run workflow**, select **main**, and enable the `publish` checkbox.
 The version is read from the commit at startup; no version entry is needed.
+The corresponding committed `release-notes/v.X.Y.Z.md` supplies the Release body.
 After verification the run creates a new tag at that commit and publishes in the
 same run. Leaving the checkbox off (default) only builds, verifies and uploads an Artifact.
 **Use the off setting for the first run after merging this workflow.**
@@ -81,12 +96,22 @@ automatic source archives are separate). The verification log records its SHA-25
 The publish job downloads that exact ZIP, rechecks the hash, version, tag and main
 ancestry without rebuilding or repacking it, then verifies the uploaded asset's
 size and GitHub digest before making the draft the public Latest stable release.
+Both verification and publish jobs read the Markdown blob from the same commit
+and compare its SHA-256. The exact Markdown becomes the Release body with
+automatic generation disabled. The body is checked immediately after draft
+creation, before publishing, and after publishing.
+After publication, check the Release title, tag, body against the matching Markdown,
+and the single `sdvx_helper.zip` asset against the recorded ZIP hash.
 
 Both routes and all versions share one publication concurrency group. Avoid
 queuing multiple releases at once (Actions can cancel pending jobs), or manually
 changing tags/releases while publication is running. Pull requests, ordinary
 pushes and verify-only runs do not receive write permission.
 
+- Invalid Markdown: read the version, expected file and reason in the error.
+  Correct the matching file in a PR and pass CI. Manual publishing fails before
+  creating a tag. If a tag already exists, do not force-move it; decide recovery
+  explicitly or prepare a new version. A changed draft body also stops publication.
 - Build/test failure: the publish job does not run. A tag pushed manually remains.
   If there is no draft, the original tag-push run may be rerun at the same tag/commit.
 - Manual run failure after tag creation: another manual run refuses the existing
