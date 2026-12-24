@@ -7,6 +7,7 @@ from base64 import b64decode, b64encode
 from binascii import crc32
 from pathlib import Path
 from stat import S_ISREG
+from threading import RLock
 
 CLIENT_FILE = "portal-client.dat"
 MAX_SIZE = 8192
@@ -48,3 +49,42 @@ def read_client(app: Path, *, missing_ok: bool = False) -> str | None:
         raise ValueError("Invalid Portal resource file")
     with path.open("rb") as source:
         return decode_client(source.read(MAX_SIZE + 1))
+
+
+# Runtime observation state is shared by the frozen startup cleanup and both
+# signing paths. The generic encoder/reader used by packaging never alters it.
+runtime_resource_lock = RLock()
+_runtime_required = False
+
+
+def runtime_resource_required():
+    with runtime_resource_lock:
+        return _runtime_required
+
+
+def runtime_resource_stat(app: Path):
+    """Remember a resource seen even if invalid or ineligible for cleanup."""
+    global _runtime_required
+    with runtime_resource_lock:
+        try:
+            info = (app / CLIENT_FILE).lstat()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            _runtime_required = True
+            raise
+        _runtime_required = True
+        return info
+
+
+def read_runtime_client(app: Path):
+    global _runtime_required
+    with runtime_resource_lock:
+        try:
+            value = read_client(app, missing_ok=not _runtime_required)
+        except (OSError, ValueError):
+            _runtime_required = True
+            raise
+        if value is not None:
+            _runtime_required = True
+        return value

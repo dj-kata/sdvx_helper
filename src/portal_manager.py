@@ -23,7 +23,8 @@ except ImportError:
 
 from src.classes import difficulty, clear_lamp
 from src.logger import get_logger
-from src.portal_distribution import read_client
+from src.portal_distribution import (read_runtime_client, runtime_resource_lock,
+                                     runtime_resource_required)
 from src.portal_uploaded_scores import ManageUploadedScores, OneUploadedScore
 
 if TYPE_CHECKING:
@@ -34,8 +35,6 @@ logger = get_logger(__name__)
 PORTAL_URL = 'https://sh-portal.maya2silence.com'
 HMAC_KEY_ENV_NAME = 'maya2_key'
 _env_loaded = False
-_distribution_required = False
-_distribution_lock = Lock()
 
 
 def _load_dotenv_once(path: str | Path = '.env') -> None:
@@ -81,20 +80,16 @@ def _read_secret_text(path: Path) -> str:
 
 def _resolve_hmac_key() -> str:
     """正式配布版は旧版のファイルよりも同梱データを優先する。"""
-    global _distribution_required
     if getattr(sys, 'frozen', False):
+        was_required = runtime_resource_required()
         try:
-            value = read_client(Path(sys.executable).resolve().parent,
-                                missing_ok=not _distribution_required)
+            value = read_runtime_client(Path(sys.executable).resolve().parent)
         except (OSError, ValueError):
-            # 一度でも同梱データを検出したら、同じプロセスで旧設定に戻さない。
-            _distribution_required = True
             logger.warning('Portal client resource invalid; signed requests disabled')
             return ''
         if value is not None:
-            if not _distribution_required:
+            if not was_required:
                 logger.info('Portal client resource loaded')
-            _distribution_required = True
             return value
 
     _load_dotenv_once()
@@ -132,7 +127,7 @@ def _signing_key_for_write() -> str:
     """配布版では送信・削除の直前にもファイルの破損・消失を確認する。"""
     if getattr(sys, 'frozen', False):
         # Serialize resolution of the sticky resource requirement across workers.
-        with _distribution_lock:
+        with runtime_resource_lock:
             return _resolve_hmac_key()
     return _HMAC_KEY or _resolve_hmac_key()
 
@@ -503,7 +498,7 @@ class PortalManager:
             logger.warning(
                 'HMAC キー未設定のため portal 送信をスキップします。' +
                 ('正式配布版は portal-client.dat を含む配布ZIPを再展開してください。'
-                 if getattr(sys, 'frozen', False) and _distribution_required else
+                 if getattr(sys, 'frozen', False) and runtime_resource_required() else
                  '実行時の .env、環境変数、またはポータル設定ファイルを確認してください。')
             )
             return None
@@ -593,7 +588,7 @@ class PortalManager:
             logger.warning(
                 'HMAC キー未設定のため portal 削除送信をスキップします。' +
                 ('正式配布版は portal-client.dat を含む配布ZIPを再展開してください。'
-                 if getattr(sys, 'frozen', False) and _distribution_required else
+                 if getattr(sys, 'frozen', False) and runtime_resource_required() else
                  '実行時の .env、環境変数、またはポータル設定ファイルを確認してください。')
             )
             return None

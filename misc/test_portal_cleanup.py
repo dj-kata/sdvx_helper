@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from src import portal_cleanup as cleanup
+from src import portal_distribution
 from src.portal_distribution import CLIENT_FILE, encode_client, MAX_SIZE
 
 
@@ -21,6 +22,7 @@ DATA = FIXTURE.encode()
 
 class PortalCleanupTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(portal_distribution, "_runtime_required", False))
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.app = root / "日本語 配布"
         self.app.mkdir()

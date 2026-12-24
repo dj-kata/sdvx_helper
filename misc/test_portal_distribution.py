@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import src
+from src import portal_distribution
 from src.portal_distribution import CLIENT_FILE, decode_client, encode_client, read_client
 from misc.stage_portal_distribution import stage
 
@@ -22,6 +23,7 @@ DUMMY = "temporary-client-fixture-配布"
 
 class DistributionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(portal_distribution, "_runtime_required", False))
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.app = self.root / "regular-package" / "sdvx_helper"
         self.app.mkdir(parents=True)

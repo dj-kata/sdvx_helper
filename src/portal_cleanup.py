@@ -4,7 +4,7 @@ from pathlib import Path
 import stat
 import sys
 
-from src.portal_distribution import CLIENT_FILE, MAX_SIZE, read_client
+from src.portal_distribution import MAX_SIZE, read_client, runtime_resource_stat
 
 _LEGACY = "portal_secret.txt"
 
@@ -61,10 +61,9 @@ def _remove_windows(path, identity, value):
 
 
 def _client_bytes(app):
-    resource = app / CLIENT_FILE
-    identity = _file_id(resource.lstat())
+    identity = _file_id(runtime_resource_stat(app))
     value = read_client(app)
-    if _file_id(resource.lstat()) != identity or not value:
+    if _file_id(runtime_resource_stat(app)) != identity or not value:
         raise ValueError("Missing Portal client data")
     return value.encode("utf-8")
 
@@ -81,6 +80,8 @@ def cleanup_legacy_portal_file() -> bool:
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             return False
         app = exe.resolve(strict=True).parent
+        # Detection is shared even when no eligible legacy file exists.
+        runtime_resource_stat(app)
         path = app / _LEGACY
         identity = _file_id(path.lstat())
         value = _client_bytes(app)
