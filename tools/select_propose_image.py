@@ -44,6 +44,11 @@ RIGHT_MAX_MSE = .015
 RIGHT_MIN_MARGIN = .006
 RIGHT_MIN_PEAK = .20
 RIGHT_MIN_CONTRAST = .20
+RIGHT_LEVEL_BOX = (15, 6, 67, 49)
+RIGHT_SLOT_BOX = (4, 50, 80, 64)
+RIGHT_MIN_INK = .008
+RIGHT_BLANK_MAX = .05
+RIGHT_MAX_INK_FRACTION = .95
 TITLE_MIN_PIXELS = 6
 TITLE_MAX_FRACTION = .95
 TITLE_MIN_PEAK = 10
@@ -67,6 +72,10 @@ def settings():
         "title_floor": 90, "title_ceiling": 145,
         "title_min_pixels": TITLE_MIN_PIXELS, "title_max_fraction": TITLE_MAX_FRACTION,
         "title_min_peak": TITLE_MIN_PEAK,
+        "right_level_box": list(RIGHT_LEVEL_BOX), "right_slot_box": list(RIGHT_SLOT_BOX),
+        "right_floor": 155, "right_scale": 85,
+        "right_min_ink": RIGHT_MIN_INK, "right_blank_max": RIGHT_BLANK_MAX,
+        "right_max_ink_fraction": RIGHT_MAX_INK_FRACTION,
         "right_max_mse": RIGHT_MAX_MSE, "right_min_margin": RIGHT_MIN_MARGIN,
         "right_min_peak": RIGHT_MIN_PEAK, "right_min_contrast": RIGHT_MIN_CONTRAST,
         "max_references": MAX_REFERENCES,
@@ -163,15 +172,28 @@ def _check_reference(root, name):
 
 
 def _right_feature(image):
-    return np.asarray(image.convert("RGB"), dtype=np.float32) / np.float32(255)
+    # Suppress colored backgrounds using the same white-ink transform as
+    # the left-side digits; do not compare whole-badge RGB.
+    rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
+    return np.clip((rgb.min(axis=2) - np.float32(155)) / np.float32(85), 0, 1)
+
+
+def _right_region(feature, box):
+    x0, y0, x1, y1 = box
+    return feature[y0:y1, x0:x1]
+
+
+def _right_region_valid(region):
+    return (float(region.max()) >= RIGHT_MIN_PEAK
+            and float(np.ptp(region)) >= RIGHT_MIN_CONTRAST
+            and float(region.mean()) >= RIGHT_MIN_INK
+            and int(np.count_nonzero(region > RIGHT_BLANK_MAX))
+            < RIGHT_MAX_INK_FRACTION * int(region.size))
 
 
 def _right_valid(feature):
-    # Different channels in a flat saturated field do not constitute a
-    # visible badge. Require spatial contrast within at least one channel.
-    spatial = np.ptp(feature, axis=(0, 1))
-    return (float(feature.max()) >= RIGHT_MIN_PEAK
-            and float(spatial.max()) >= RIGHT_MIN_CONTRAST)
+    return any(_right_region_valid(_right_region(feature, box))
+               for box in (RIGHT_LEVEL_BOX, RIGHT_SLOT_BOX))
 
 
 def load_calibration(path, read_png, *, read_bytes=None, decode_png=None):
@@ -244,11 +266,15 @@ def load_calibration(path, read_png, *, read_bytes=None, decode_png=None):
             raise ValueError("invalid right label")
         image, raw_hash, pixels_hash = reference(ref["image"], DIMENSIONS["difficulty.png"])
         feature = _right_feature(image)
-        if not _right_valid(feature):
-            raise ValueError("right template lacks evidence")
+        # A legacy JSON may contain colored badges without usable white ink
+        # in either new region. Preserve the input and record which parts
+        # can actually serve as evidence; never use low-signal templates.
         right.setdefault((ref["slot"], ref["level"]), []).append(feature)
-        identity["templates"].append({"right": True, **ref, "sha256": raw_hash,
-                                      "pixels_sha256": pixels_hash})
+        identity["templates"].append({
+            "right": True, **ref, "sha256": raw_hash, "pixels_sha256": pixels_hash,
+            "valid_slot": _right_region_valid(_right_region(feature, RIGHT_SLOT_BOX)),
+            "valid_level": _right_region_valid(_right_region(feature, RIGHT_LEVEL_BOX)),
+        })
     identity["complete_digits"] = set(digits) == set(range(10))
     identity["right_labels"] = len(right)
     return {"identity": identity, "digits": digits, "right": right}
@@ -326,30 +352,61 @@ def levels_measure(image, digits):
     return values, details, reasons
 
 
-def right_measure(image, references, slot, level):
-    details = {"status": "unverified", "reason": "right_calibration_missing",
-               "matched_slot": None, "matched_level": None, "mse": None, "margin": None}
-    if len(references) < 2:
-        if references:
-            details["reason"] = "right_calibration_incomplete"
-        return details
-    feature = _right_feature(image)
-    if not _right_valid(feature):
+def _right_component(feature, references, box, label_index):
+    """Rank independent labels, not individual samples or slot/level pairs."""
+    region = _right_region(feature, box)
+    groups = {}
+    for label, samples in references.items():
+        for sample in samples:
+            template = _right_region(sample, box)
+            if _right_region_valid(template):
+                groups.setdefault(label[label_index], []).append(template)
+    details = {"status": "unverified", "reason": None, "value": None,
+               "best_label": None, "mse": None, "margin": None,
+               "runner_up_label": None, "runner_up_mse": None,
+               "label_count": len(groups), "best_reference_count": 0,
+               "mean": float(region.mean()), "peak": float(region.max())}
+    if not _right_region_valid(region):
         details["reason"] = "right_low_signal"
         return details
-    ranked = sorted((min(float(np.mean((feature - template)**2, dtype=np.float64))
-                        for template in templates), label) for label, templates in references.items())
+    if len(groups) < 2:
+        details["reason"] = ("right_calibration_incomplete" if references
+                             else "right_calibration_missing")
+        return details
+    ranked = sorted((min(float(np.mean((region - template)**2, dtype=np.float64))
+                         for template in templates), label)
+                    for label, templates in groups.items())
     best, label = ranked[0]
     gap = ranked[1][0] - best
-    details.update(matched_slot=label[0], matched_level=label[1], mse=best, margin=gap)
-    if best > RIGHT_MAX_MSE or gap < RIGHT_MIN_MARGIN:
+    details.update(best_label=label, mse=best, margin=gap,
+                   runner_up_label=ranked[1][1], runner_up_mse=ranked[1][0],
+                   best_reference_count=len(groups[label]))
+    if best <= RIGHT_MAX_MSE and gap >= RIGHT_MIN_MARGIN:
+        details.update(status="recognized", value=label)
+    else:
         details["reason"] = "right_uncertain"
+    return details
+
+
+def right_measure(image, references, slot, level):
+    feature = _right_feature(image)
+    slot_detail = _right_component(feature, references, RIGHT_SLOT_BOX, 0)
+    level_detail = _right_component(feature, references, RIGHT_LEVEL_BOX, 1)
+    measured_slot, measured_level = slot_detail["value"], level_detail["value"]
+    # A trusted mismatch on either dimension is enough to disqualify an
+    # anchor; one correct dimension cannot compensate for a missing other.
+    details = {"status": "unverified", "reason": "right_unverified",
+               "matched_slot": measured_slot, "matched_level": measured_level,
+               "slot_details": slot_detail, "level_details": level_detail}
+    if ((slot is not None and measured_slot is not None and measured_slot != slot)
+            or (level is not None and measured_level is not None and measured_level != level)):
+        details.update(status="conflict", reason="right_conflict")
+    elif slot is not None and level is not None and (measured_slot, measured_level) == (slot, level):
+        details.update(status="match", reason=None)
+    elif not references:
+        details["reason"] = "right_calibration_missing"
     elif slot is None or level is None:
         details["reason"] = "left_unverified"
-    elif (slot, level) == label:
-        details.update(status="match", reason=None)
-    else:
-        details.update(status="conflict", reason="right_conflict")
     return details
 
 

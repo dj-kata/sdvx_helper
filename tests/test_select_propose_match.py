@@ -46,6 +46,77 @@ class ProposalMatchingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             stage_counts(rows, m, labels)
 
+    def test_chart_stage_counts_correct_wrong_and_held(self):
+        from tools.benchmark_select_propose import stage_counts
+        m = master()
+        rows = list(propose([row("anchor"), row("inferred", "adv", 0, 1),
+                             row("held", "exh", 0, 2, (0, 25))], m).values())
+        # Independent expected slots, not copied from proposed keys.
+        expected = {"anchor": "novice", "inferred": "advanced", "held": "exhaust"}
+        labels = {r["source"]: {"song": "A", "digest": r["digest"],
+                                "key": sha256(("A" + expected[r["source"]]).encode()).hexdigest()}
+                  for r in rows}
+        counts = stage_counts(rows, m, labels)
+        for stage in ("distance_only", "with_gap", "with_levels"):
+            self.assertEqual(counts[stage], {"correct": 1, "wrong": 0, "held": 2})
+        self.assertEqual(counts["full_proposal"], {"correct": 2, "wrong": 0, "held": 1})
+        # Both direct and inferred proposals get marked wrong if their slot
+        # differs from the externally-labelled chart, even for the same song.
+        labels["anchor"]["key"] = sha256(b"Aexhaust").hexdigest()
+        labels["inferred"]["key"] = sha256(b"Amaximum").hexdigest()
+        counts = stage_counts(rows, m, labels)
+        for stage in ("distance_only", "with_gap", "with_levels"):
+            self.assertEqual(counts[stage], {"correct": 0, "wrong": 1, "held": 2})
+        self.assertEqual(counts["full_proposal"], {"correct": 0, "wrong": 2, "held": 1})
+        # Legacy mode intentionally preserves the song-only answer.
+        for label in labels.values():
+            del label["key"]
+        self.assertEqual(stage_counts(rows, m, labels)["full_proposal"],
+                         {"correct": 2, "wrong": 0, "held": 1})
+
+    def test_chart_stage_counts_reject_inconsistent_labels(self):
+        from tools.benchmark_select_propose import stage_counts
+        m = master()
+        rows = list(propose([row("anchor"), row("inferred", "adv", 0, 1)], m).values())
+        labels = {r["source"]: {"song": "A", "digest": r["digest"],
+                                "key": sha256(("A" + slot).encode()).hexdigest()}
+                  for r, slot in zip(rows, ("novice", "advanced"), strict=True)}
+        for changes, error in (({"key": None}, "key not in master"),
+                               ({"key": "a" * 64}, "key not in master"),
+                               ({"song": "B"}, "key/song mismatch"),
+                               ({"digest": "b" * 64}, "digest mismatch")):
+            with self.subTest(changes=changes):
+                broken = copy.deepcopy(labels)
+                broken["anchor"].update(changes)
+                with self.assertRaisesRegex(ValueError, error):
+                    stage_counts(rows, m, broken)
+        broken = copy.deepcopy(labels)
+        del broken["anchor"]["key"]
+        with self.assertRaisesRegex(ValueError, "mixed chart-level"):
+            stage_counts(rows, m, broken)
+        missing_chart_master = copy.deepcopy(m)
+        missing_chart_master["titles"]["A"][3] = 0
+        with self.assertRaisesRegex(ValueError, "key not in master"):
+            stage_counts(rows, missing_chart_master, labels)
+
+    def test_chart_stage_counts_reject_inconsistent_proposals(self):
+        from tools.benchmark_select_propose import stage_counts
+        m = master()
+        rows = list(propose([row("anchor")], m).values())
+        labels = {"anchor": {"song": "A", "digest": rows[0]["digest"],
+                             "key": sha256(b"Anovice").hexdigest()}}
+        for field in ("proposal", "candidate"):
+            for key, error in ((None, "key not in master"),
+                               (sha256(b"Bnovice").hexdigest(), "key/song mismatch")):
+                with self.subTest(field=field, key=key):
+                    broken = copy.deepcopy(rows)
+                    if field == "proposal":
+                        broken[0]["proposal_key"] = key
+                    else:
+                        broken[0]["candidates"][0]["key"] = key
+                    with self.assertRaisesRegex(ValueError, error):
+                        stage_counts(broken, m, labels)
+
     def test_distance_gap_and_tie_edges(self):
         for d1, d2, expected in ((9, 13, "direct"), (10, 14, "review"),
                                  (9, 12, "review"), (9, 9, "review")):

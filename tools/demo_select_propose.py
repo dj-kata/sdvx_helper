@@ -103,12 +103,16 @@ def title_images(seed):
     return left, right
 
 
-def difficulty_image(slot, level):
-    image = Image.new("RGB", (84, 72))
+def difficulty_image(slot, level, background=(0, 0, 0), *, variant=0):
+    image = Image.new("RGB", (84, 72), background)
     pen = ImageDraw.Draw(image)
-    # Independent synthetic right-strip picture for each slot and level.
-    # The proposal tool calibrates the right strip from the labeled PNGs.
-    text_marks(pen, (0, 0, 84, 72), 1000 + SLOTS.index(slot) * 100 + level)
+    # Two independently variable glyph regions. No template depends on
+    # the combination of level and slot; the background is not evidence.
+    draw_digit(pen, 20, 9, level // 10)
+    draw_digit(pen, 45, 9, level % 10)
+    start = 8 + 16 * SLOTS.index(slot)
+    for x in range(start, start + 16, 4):
+        pen.rectangle((x, 52 + 3 * variant, x + 2, 61), fill="white")
     return image
 
 

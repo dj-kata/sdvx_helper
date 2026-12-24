@@ -219,6 +219,31 @@ class ProposalCLITests(unittest.TestCase):
         self.assertIsNone(rows["chart_B_nov"]["levels"][0])
         self.assertIsNone(rows["chart_B_nov"]["proposal_key"])
 
+    def test_right_transition_conflict_with_other_background_disqualifies_anchor(self):
+        # Only A NOV has direct evidence. Same slot and wrong level on the
+        # right, using a background from the left's expected label, must
+        # not seed any other slot. Keep the calibrated JSON format unchanged.
+        spec = json.loads(self.calibration.read_text(encoding="utf-8"))
+        ref = self.base / "reference" / "right_nov.png"
+        demo.difficulty_image("nov", 3, (86, 40, 48)).save(ref)
+        demo.difficulty_image("nov", 8, (146, 87, 89)).save(
+            self.base / "reference" / "right_nov8.png")
+        spec["right"].append({"image": "reference/right_nov8.png", "slot": "nov", "level": 8})
+        demo.write_json(self.calibration, spec)
+        control = rows_by_source(self.cli(self.base / "r10-control"))
+        self.assertEqual(control["chart_A_nov"]["status"], "direct")
+        self.assertEqual(control["chart_A_exh"]["status"], "inferred")
+        demo.difficulty_image("nov", 8, (86, 40, 48)).save(
+            self.root / "chart_A_nov" / "difficulty.png")
+        rows = rows_by_source(self.cli(self.base / "r10-transition"))
+        check = rows["chart_A_nov"]["right_check"]
+        self.assertEqual(check["status"], "conflict", check)
+        self.assertEqual(check["slot_details"]["value"], "nov")
+        self.assertEqual(check["level_details"]["value"], 8)
+        for slot in demo.SLOTS:
+            self.assertIsNone(rows[f"chart_A_{slot}"]["proposal_key"])
+        self.assertEqual(rows["chart_B_nov"]["status"], "direct")
+
     def test_known_no_image_region_and_disqualified_anchor(self):
         with Image.open(self.root / "chart_A_nov" / "jacket.png") as image:
             sample = demo.new_hash(image)

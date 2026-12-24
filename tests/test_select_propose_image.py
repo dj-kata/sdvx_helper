@@ -61,7 +61,10 @@ def synthetic_jacket():
 def right_image(label):
     im = Image.new("RGB", (84, 72))
     d = ImageDraw.Draw(im)
-    d.rectangle((label*16, 5, label*16+12, 65), fill="white")
+    level = (3, 8, 16)[label]
+    draw_digit(d, level // 10, 17, 9)
+    draw_digit(d, level % 10, 42, 9)
+    d.rectangle((8 + label*16, 52, 20 + label*16, 61), fill="white")
     return im
 
 
@@ -175,6 +178,23 @@ class SelectProposeImageTests(unittest.TestCase):
         refs = {("nov", 3): [feature], ("adv", 8): [image._right_feature(right_image(1))]}
         self.assertEqual(image.right_measure(Image.new("RGB", (84, 72), "red"),
                                              refs, "nov", 3)["status"], "unverified")
+
+    def test_right_legacy_json_with_low_signal_reference(self):
+        # A structurally valid reference with a colored background or a
+        # missing region cannot be a label for that region. Left calibration
+        # stays usable, including when all optional right references fail.
+        for idx in range(3):
+            Image.new("RGB", (84, 72), (86, 40, 48)).save(self.root / f"right{idx}.png")
+        calibration = self.calibration()
+        templates = [r for r in calibration["identity"]["templates"] if r.get("right")]
+        self.assertEqual(len(templates), 3)
+        self.assertTrue(all(not r["valid_slot"] and not r["valid_level"] for r in templates))
+        result = image.analyze_images(capture(), calibration)
+        self.assertEqual(result["levels"], [3, 8, 16, None])
+        self.assertEqual(result["right_check"]["status"], "unverified")
+        self.assertEqual(result["right_check"]["slot_details"]["label_count"], 0)
+        self.assertEqual(result["right_check"]["level_details"]["label_count"], 0)
+        self.assertEqual(result["reasons"], [])
 
     def test_right_conflict_unverified_and_empty_title(self):
         calibration = self.calibration()
