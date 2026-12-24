@@ -12,6 +12,7 @@ import pickle
 import sys
 import traceback
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Optional
 
 try:
@@ -33,6 +34,8 @@ logger = get_logger(__name__)
 PORTAL_URL = 'https://sh-portal.maya2silence.com'
 HMAC_KEY_ENV_NAME = 'maya2_key'
 _env_loaded = False
+_distribution_required = False
+_distribution_lock = Lock()
 
 
 def _load_dotenv_once(path: str | Path = '.env') -> None:
@@ -78,17 +81,21 @@ def _read_secret_text(path: Path) -> str:
 
 def _resolve_hmac_key() -> str:
     """正式配布版は旧版のファイルよりも同梱データを優先する。"""
+    global _distribution_required
     if getattr(sys, 'frozen', False):
         try:
-            value = read_client(Path(sys.executable).resolve().parent, missing_ok=True)
+            value = read_client(Path(sys.executable).resolve().parent,
+                                missing_ok=not _distribution_required)
         except (OSError, ValueError):
+            # 一度でも同梱データを検出したら、同じプロセスで旧設定に戻さない。
+            _distribution_required = True
             logger.warning('Portal client resource invalid; signed requests disabled')
             return ''
-        else:
-            if value is not None:
+        if value is not None:
+            if not _distribution_required:
                 logger.info('Portal client resource loaded')
-                return value
-            # Only a genuinely absent resource permits legacy runtime settings.
+            _distribution_required = True
+            return value
 
     _load_dotenv_once()
     key = os.environ.get(HMAC_KEY_ENV_NAME, '').strip()
@@ -119,6 +126,16 @@ def _resolve_hmac_key() -> str:
 
 
 _HMAC_KEY = _resolve_hmac_key()
+
+
+def _signing_key_for_write() -> str:
+    """配布版では送信・削除の直前にもファイルの破損・消失を確認する。"""
+    if getattr(sys, 'frozen', False):
+        # Serialize resolution of the sticky resource requirement across workers.
+        with _distribution_lock:
+            return _resolve_hmac_key()
+    return _HMAC_KEY or _resolve_hmac_key()
+
 
 # v2 clear_lamp → portal ランプ文字列
 _LAMP_TO_PORTAL = {
@@ -478,13 +495,14 @@ class PortalManager:
         cnt = len(tmp)
 
         # HMAC チェックサム
-        key = _HMAC_KEY or _resolve_hmac_key()  # 起動後にファイルが置かれた場合も拾う
+        key = _signing_key_for_write()  # 起動後にファイルが置かれた場合も拾う
         if not key:
             self.last_upload_error = 'HMAC key not set'
             logger.warning(
-                'HMAC キー未設定のため portal 送信をスキップします。'
-                '.env の maya2_key、exe隣の portal_secret.txt、'
-                'または src.portal_secret.PORTAL_HMAC_KEY を設定してください。'
+                'HMAC キー未設定のため portal 送信をスキップします。' +
+                ('正式配布版は portal-client.dat を含む配布ZIPを再展開してください。'
+                 if getattr(sys, 'frozen', False) and _distribution_required else
+                 '実行時の .env、環境変数、またはポータル設定ファイルを確認してください。')
             )
             return None
         checksum = hmac.new(key.encode('utf-8'),
@@ -568,11 +586,13 @@ class PortalManager:
         lines = [str(revision), f'{music_id},{cdiff},,,,1']
         payload_str = '\r\n'.join(lines)
 
-        key = _HMAC_KEY or _resolve_hmac_key()
+        key = _signing_key_for_write()
         if not key:
             logger.warning(
-                'HMAC キー未設定のため portal 削除送信をスキップします。'
-                '.env に maya2_key を設定してください。'
+                'HMAC キー未設定のため portal 削除送信をスキップします。' +
+                ('正式配布版は portal-client.dat を含む配布ZIPを再展開してください。'
+                 if getattr(sys, 'frozen', False) and _distribution_required else
+                 '実行時の .env、環境変数、またはポータル設定ファイルを確認してください。')
             )
             return None
         checksum = hmac.new(key.encode('utf-8'),

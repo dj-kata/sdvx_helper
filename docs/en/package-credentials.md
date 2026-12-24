@@ -17,7 +17,11 @@ Formal releases add `portal-client.dat` next to the executable after freezing.
 A format marker, CRC32 and Base64 keep the literal application value out of
 plain sight. The value is recoverable. CRC32 detects accidental damage only.
 Users configure their personal tokens at runtime. A corrupt resource disables
-signed requests. See the [release procedure](release-maintainer.md).
+signed requests. Frozen builds recheck the resource before signing each upload
+or deletion. Once detected in a process, a missing or damaged resource cannot
+fall back to legacy credentials. Restoring a valid resource permits requests
+again. Compatibility with older and validation builds initially lacking the
+resource remains. See the [release procedure](release-maintainer.md).
 
 - For builds without the resource, authorized users can provide the
   credentials **at runtime** through environment variables, a local `.env`

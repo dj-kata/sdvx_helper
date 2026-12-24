@@ -118,6 +118,54 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(self.pm._HMAC_KEY, "")
         self.assertEqual(self.writes(), [])
 
+    def test_no_old_sidecar_after_resource_disappears_during_startup(self):
+        os.environ.pop("maya2_key", None)
+        (self.app / "portal_secret.txt").write_text("synthetic-legacy")
+        stage(self.app)
+        original_open = Path.open
+
+        def lose_resource(path, *args, **kwargs):
+            if path == self.resource:
+                path.unlink(missing_ok=True)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", lose_resource):
+            self.load_portal()
+        self.assertEqual(self.pm._HMAC_KEY, "")
+        self.assertFalse(self.resource.exists())
+        self.assertEqual(self.writes(), [])
+
+    def test_invalid_then_removed_cannot_enable_old_environment(self):
+        self.resource.write_bytes(b"broken")
+        self.load_portal()
+        self.assertEqual(self.writes(), [])
+        self.resource.unlink()
+        self.assertEqual(self.writes(), [])
+        stage(self.app)
+        self.assertEqual(len(self.writes()), 2)
+
+    def test_client_rechecked_before_writes(self):
+        stage(self.app)
+        self.load_portal()
+        self.assertEqual(len(self.writes()), 2)
+        self.resource.write_bytes(b"broken")
+        self.assertEqual(self.writes(), [])
+        self.resource.unlink()
+        self.assertEqual(self.writes(), [])
+
+    def test_late_resource_replaces_cached_legacy_then_disappearance_blocks(self):
+        self.load_portal()
+        self.assertEqual(self.pm._HMAC_KEY, "local-only")
+        legacy = self.writes()
+        stage(self.app)
+        signed = self.writes()
+        self.assertEqual(len(signed), 2)
+        self.assertNotEqual(legacy, signed)
+        self.resource.unlink()
+        self.assertEqual(self.writes(), [])
+        stage(self.app)
+        self.assertEqual(self.writes(), signed)
+
     def test_existing_non_regular_resource_does_not_fall_back(self):
         self.resource.mkdir()
         (self.app / "portal_secret.txt").write_text("unused-old-data")
