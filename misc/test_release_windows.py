@@ -145,25 +145,25 @@ class ReleasePlanTests(unittest.TestCase):
                 version_text(bad)
 
     def test_both_routes_and_verify_only(self):
-        manual = plan_for("workflow_dispatch", "refs/heads/main", {}, True, COMMIT, VERSION)
-        tag = plan_for("push", f"refs/tags/{VERSION}", tag_event(), False, COMMIT, VERSION)
+        manual = plan_for("workflow_dispatch", "refs/heads/main", {"inputs": {"mode": "正式リリース"}}, COMMIT, VERSION)
+        tag = plan_for("push", f"refs/tags/{VERSION}", tag_event(), COMMIT, VERSION)
         self.assertEqual((tag.commit, tag.version), (manual.commit, manual.version))
         self.assertEqual((tag.mode, manual.mode), ("tag", "manual"))
         for event, ref in (("pull_request", "refs/pull/1/merge"),
                            ("push", "refs/heads/main"), ("push", "refs/heads/feature"),
                            ("workflow_dispatch", "refs/heads/main")):
-            self.assertFalse(plan_for(event, ref, {}, False, COMMIT, VERSION).publishing)
+            self.assertFalse(plan_for(event, ref, {}, COMMIT, VERSION).publishing)
 
     def test_reject_invalid_event(self):
         for event in (tag_event(created=False), tag_event(deleted=True), tag_event(forced=True),
                       tag_event(ref="refs/tags/wrong"), tag_event(after="0" * 40)):
             with self.subTest(event=event), self.assertRaises(ReleaseError):
-                plan_for("push", f"refs/tags/{VERSION}", event, False, COMMIT, VERSION)
+                plan_for("push", f"refs/tags/{VERSION}", event, COMMIT, VERSION)
         for ref in ("refs/tags/v.2.3.0rc1", "refs/tags/v.2.1.0", "refs/tags/v.nope"):
             with self.subTest(ref=ref), self.assertRaises(ReleaseError):
-                plan_for("push", ref, tag_event(ref=ref), False, COMMIT, VERSION)
+                plan_for("push", ref, tag_event(ref=ref), COMMIT, VERSION)
         with self.assertRaises(ReleaseError):
-            plan_for("workflow_dispatch", "refs/heads/feature", {}, True, COMMIT, VERSION)
+            plan_for("workflow_dispatch", "refs/heads/feature", {"inputs": {"mode": "正式リリース"}}, COMMIT, VERSION)
 
     def test_actual_lightweight_and_annotated_tag_peeling(self):
         # All Git refs are created in this disposable local repository only.
@@ -209,8 +209,7 @@ class ReleasePlanTests(unittest.TestCase):
             output = work / "outputs"
             env = dict(os.environ, PYTHONPATH=str(root), GITHUB_EVENT_PATH=str(event_path),
                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
-                       GITHUB_SHA=commit, GITHUB_OUTPUT=str(output),
-                       PUBLISH_REQUESTED="false")
+                       GITHUB_SHA=commit, GITHUB_OUTPUT=str(output), PYTHONUTF8="1")
             env.pop("GH_TOKEN", None)
             def run():
                 return subprocess.run([sys.executable, "-B", "-m", "misc.release_windows", "plan"],
@@ -221,6 +220,22 @@ class ReleasePlanTests(unittest.TestCase):
             self.assertIn(f"commit={commit}", output.read_text())
             self.assertIn(f"version={VERSION}", output.read_text())
             self.assertIn("notes_digest=" + sha256(NOTES).hexdigest(), output.read_text())
+            output.unlink()
+            # Validate the real CLI event path and fail before any API call,
+            # package generation, or plan output. No API token is available.
+            for bad in ({"inputs": {"mode": ""}}, {"inputs": {"mode": "manual"}},
+                        {"inputs": {"mode": "正式リリース", "publish": False}},
+                        {"inputs": {"publish": True}}, {"inputs": {"dry_run": True}}):
+                with self.subTest(bad=bad):
+                    event_path.write_text(json.dumps(bad), encoding="utf-8")
+                    bad_result = run()
+                    self.assertNotEqual(bad_result.returncode, 0)
+                    self.assertTrue("invalid manual mode" in bad_result.stderr
+                                    or "unexpected or legacy manual inputs" in bad_result.stderr)
+                    self.assertFalse(output.exists())
+            event_path.write_text(json.dumps({"inputs": {"mode": "通常ビルド"}}), encoding="utf-8")
+            self.assertEqual(run().returncode, 0)
+            self.assertIn("mode=verify", output.read_text())
             output.unlink()
             version.write_bytes(b"v.2.3.1\n")
             self.assertNotEqual(run().returncode, 0)
@@ -344,8 +359,8 @@ class PublicationTests(unittest.TestCase):
         cases = [
             ("pull_request", "refs/pull/1/merge", False, {}, False),
             ("push", "refs/heads/main", False, {}, False),
-            ("workflow_dispatch", "refs/heads/main", False, {}, False),
-            ("workflow_dispatch", "refs/heads/main", True, {}, True),
+            ("workflow_dispatch", "refs/heads/main", False, {"inputs": {"mode": "通常ビルド"}}, False),
+            ("workflow_dispatch", "refs/heads/main", True, {"inputs": {"mode": "正式リリース"}}, True),
             ("push", tag_ref, False, tag_event(after=commit), True),
         ]
         for event, ref, requested, payload, publishing in cases:
@@ -357,7 +372,6 @@ class PublicationTests(unittest.TestCase):
                     env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1",
                                GITHUB_EVENT_PATH=str(event_path), GITHUB_EVENT_NAME=event,
                                GITHUB_REF=ref, GITHUB_SHA=commit, GITHUB_OUTPUT=str(output),
-                               PUBLISH_REQUESTED=str(requested).lower(),
                                EXPECTED_NOTES_DIGEST=sha256(NOTES).hexdigest())
                     for key in ("GH_TOKEN", "SDVX_PORTAL_DISTRIBUTABLE_VALUE", "maya2_key"):
                         env.pop(key, None)
@@ -388,7 +402,12 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("steps.plan.outputs.mode == 'tag'", staging)
         self.assertIn("steps.plan.outputs.mode == 'manual'", staging)
         self.assertIn("github.ref == 'refs/heads/main'", staging)
-        self.assertIn("PUBLISH_REQUESTED: ${{ inputs.publish || false }}", package)
+        self.assertIn("inputs.mode == '正式リリース'", staging)
+        self.assertIn("inputs.mode == 'Dry Run'", staging)
+        self.assertNotIn("PUBLISH_REQUESTED:", workflow)
+        self.assertNotIn("DRY_RUN_REQUESTED:", workflow)
+        self.assertIn("steps.plan.outputs.mode == 'manual'", package)
+        self.assertIn("steps.plan.outputs.mode == 'tag'", package)
         self.assertIn("misc.release_windows verify", package)
         self.assertIn("EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}", package)
         self.assertIn("notes_digest: ${{ steps.package.outputs.notes_digest }}", workflow)
@@ -589,11 +608,11 @@ class VersionedNotesTests(unittest.TestCase):
         plan = self.plan(commit_git(self.git))
         root = Path(__file__).resolve().parents[1]
         event = self.root / "event.json"
-        event.write_text("{}", encoding="utf-8")
+        event.write_text(json.dumps({"inputs": {"mode": "正式リリース"}}), encoding="utf-8")
         out = self.root / "outputs"
         env = dict(os.environ, PYTHONPATH=str(root), GITHUB_EVENT_PATH=str(event),
                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
-                   GITHUB_SHA=plan.commit, GITHUB_OUTPUT=str(out), PUBLISH_REQUESTED="true")
+                   GITHUB_SHA=plan.commit, GITHUB_OUTPUT=str(out), PYTHONUTF8="1")
         env.pop("GH_TOKEN", None)
         # No token or API access: this must fail with the Markdown reason first.
         result = subprocess.run([sys.executable, "-B", "-m", "misc.release_windows", "plan"],
@@ -644,7 +663,7 @@ class NotesPublicationTests(unittest.TestCase):
             for event, ref in (("pull_request", "refs/pull/1/merge"),
                                ("push", "refs/heads/main"),
                                ("workflow_dispatch", "refs/heads/main")):
-                os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, PUBLISH_REQUESTED="false")
+                os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
                 event_file.write_text("{}", encoding="utf-8")
                 with patch.object(release, "GitHub", side_effect=AssertionError("unexpected API")) as api:
                     result = run("plan")
@@ -652,12 +671,12 @@ class NotesPublicationTests(unittest.TestCase):
                 self.assertIn("mode=verify", result)
                 self.assertIn("notes_digest=" + notes_hash, result)
             for mode, event, ref, requested, payload in (
-                ("manual", "workflow_dispatch", "refs/heads/main", "true", {}),
+                ("manual", "workflow_dispatch", "refs/heads/main", "true", {"inputs": {"mode": "正式リリース"}}),
                 ("tag", "push", f"refs/tags/{VERSION}", "false", tag_event(after=commit)),
             ):
                 with self.subTest(mode=mode):
                     event_file.write_text(json.dumps(payload), encoding="utf-8")
-                    os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, PUBLISH_REQUESTED=requested)
+                    os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
                     api = FakeAPI(None if mode == "manual" else (commit, commit), commit=commit)
                     with patch.object(release, "GitHub", return_value=api):
                         planned = dict(line.split("=", 1) for line in run("plan").splitlines())

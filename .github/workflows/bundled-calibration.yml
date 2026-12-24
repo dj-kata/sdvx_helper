@@ -1,18 +1,25 @@
 name: Bundled calibration
+run-name: >-
+  SDVX Helper | ${{ github.event_name == 'pull_request' && format('PR検証 | #{0}', github.event.pull_request.number)
+    || github.ref_type == 'tag' && github.event_name == 'push' && format('タグリリース | {0}', github.ref_name)
+    || github.event_name == 'workflow_dispatch' && inputs.mode == 'Dry Run' && format('Dry Run | {0}', github.ref_name)
+    || github.event_name == 'workflow_dispatch' && inputs.mode == '正式リリース' && format('正式リリース | {0}', github.ref_name)
+    || format('通常ビルド | {0}', github.ref_name) }}
 on:
   push:
     branches: [main]
     tags: ['v.*']
   workflow_dispatch:
     inputs:
-      publish:
-        description: 'Publish a new formal Windows release from main (default: verify only)'
-        type: boolean
-        default: false
-      dry_run:
-        description: 'Verify with Portal secret on main (no upload or release, leave Publish OFF)'
-        type: boolean
-        default: false
+      mode:
+        description: '実行モードを選択してください'
+        required: true
+        type: choice
+        default: '通常ビルド'
+        options:
+          - '通常ビルド'
+          - 'Dry Run'
+          - '正式リリース'
   pull_request:
     paths:
       - 'version.txt'
@@ -68,11 +75,10 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
-          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
         shell: pwsh
         run: uv run --isolated --no-project --python 3.12 python -B -m misc.release_windows plan
       - name: Windows fixed-dependency regressions
+        id: regression
         shell: pwsh
         run: |
           uv run --isolated --locked --python 3.12 python -B -m unittest discover -s misc
@@ -82,6 +88,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Freeze normal package (no validation launcher or profile injection)
+        id: freeze
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'regular-package'
@@ -91,8 +98,8 @@ jobs:
           Remove-Item -Path "$app/lib/PySide6/Qt6WebEngine*.dll" -ErrorAction SilentlyContinue
       - name: Prepare isolated dry-run dependencies without Portal value
         if: >-
-          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-          !inputs.publish && inputs.dry_run && steps.plan.outputs.mode == 'dry-run'
+          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          inputs.mode == 'Dry Run' && steps.plan.outputs.mode == 'dry-run'
         shell: pwsh
         run: |
           $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP 'sdvx-dry-venv'
@@ -101,14 +108,12 @@ jobs:
       - name: Stage the distributable Portal client value for release or dry run
         id: portal
         if: >-
-          (github.event_name == 'push' && github.ref_type == 'tag' && !inputs.publish && !inputs.dry_run && steps.plan.outputs.mode == 'tag') ||
+          success() && ((github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag') ||
           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-           ((inputs.publish && !inputs.dry_run && steps.plan.outputs.mode == 'manual') ||
-            (!inputs.publish && inputs.dry_run && steps.plan.outputs.mode == 'dry-run')))
+           ((inputs.mode == '正式リリース' && steps.plan.outputs.mode == 'manual') ||
+            (inputs.mode == 'Dry Run' && steps.plan.outputs.mode == 'dry-run'))))
         env:
           SDVX_PORTAL_DISTRIBUTABLE_VALUE: ${{ secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE }}
-          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
-          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
           EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}
           PLAN_MODE: ${{ steps.plan.outputs.mode }}
         shell: pwsh
@@ -124,15 +129,15 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require a completed dry run
-        if: inputs.dry_run && (steps.plan.outputs.mode != 'dry-run' || steps.portal.outcome != 'success')
+        if: (inputs.mode == 'Dry Run' || steps.plan.outputs.mode == 'dry-run') && (steps.plan.outputs.mode != 'dry-run' || steps.portal.outcome != 'success')
         shell: pwsh
         run: throw 'Portal dry run did not run'
       - name: Package and verify the Windows distribution
-        if: ${{ !inputs.dry_run && steps.plan.outputs.mode != 'dry-run' }}
+        if: >-
+          success() && inputs.mode != 'Dry Run' && (steps.plan.outputs.mode == 'verify' ||
+          steps.plan.outputs.mode == 'manual' || steps.plan.outputs.mode == 'tag')
         id: package
         env:
-          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
-          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
           EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}
         shell: pwsh
         run: |
@@ -143,20 +148,73 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PACKAGE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ !inputs.dry_run && steps.plan.outputs.mode != 'dry-run' && steps.package.outcome == 'success' }}
+        id: artifact
+        if: >-
+          success() && inputs.mode != 'Dry Run' && steps.package.outcome == 'success' && (steps.plan.outputs.mode == 'verify' ||
+          steps.plan.outputs.mode == 'manual' || steps.plan.outputs.mode == 'tag')
         with:
           name: sdvx-helper-regular-${{ github.sha }}
           path: ${{ env.PACKAGE_ARCHIVE }}
           if-no-files-found: error
           retention-days: 7
 
+      - name: Build result summary
+        if: always()
+        shell: pwsh
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+          COMMIT: ${{ steps.plan.outputs.commit }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          PLAN_RESULT: ${{ steps.plan.outcome }}
+          REGRESSION: ${{ steps.regression.outcome }}
+          FREEZE: ${{ steps.freeze.outcome }}
+          PORTAL: ${{ steps.portal.outcome }}
+          PACKAGE: ${{ steps.package.outcome }}
+          ARTIFACT: ${{ steps.artifact.outcome }}
+        run: |
+          function Outcome($value) {
+            if ($value -in @('success', 'failure', 'cancelled', 'skipped')) { return $value }
+            return 'not run'
+          }
+          $mode = switch ($env:MODE) {
+            'verify' { '通常ビルド' }
+            'dry-run' { 'Dry Run' }
+            'manual' { '正式リリース' }
+            'tag' { 'タグリリース' }
+            default { '未確定' }
+          }
+          $portal = Outcome $env:PORTAL
+          $package = Outcome $env:PACKAGE
+          if ($env:MODE -eq 'dry-run') { $package = $portal }
+          if ($env:MODE -eq 'verify') {
+            $portal = "synthetic package: $(Outcome $env:PACKAGE)"
+          } elseif ($env:MODE -in @('manual', 'tag')) {
+            $portal = "staging: $portal; package checks: $(Outcome $env:PACKAGE)"
+          }
+          $release = if ($env:MODE -in @('manual', 'tag')) {
+            'not published by this job; see the publish job'
+          } else { 'not published' }
+          @(
+            '## SDVX Helper build'
+            "- Mode: $mode"
+            "- Plan: $(Outcome $env:PLAN_RESULT)"
+            "- Commit: $env:COMMIT"
+            "- Version: $env:VERSION"
+            "- Regression: $(Outcome $env:REGRESSION)"
+            "- Windows exe build: $(Outcome $env:FREEZE)"
+            "- Portal verification: $portal"
+            "- Package verification: $package"
+            "- Artifact upload: $(Outcome $env:ARTIFACT)"
+            "- Release: $release"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
   publish-windows:
     name: Publish verified Windows ZIP
     needs: windows-regular-package
     if: >-
-      success() && !inputs.dry_run && ((github.event_name == 'push' && github.ref_type == 'tag' &&
+      success() && ((github.event_name == 'push' && github.ref_type == 'tag' &&
        needs.windows-regular-package.outputs.mode == 'tag') ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish &&
+      (github.event_name == 'workflow_dispatch' && inputs.mode == '正式リリース' &&
        github.ref == 'refs/heads/main' &&
        needs.windows-regular-package.outputs.mode == 'manual'))
     runs-on: ubuntu-latest
@@ -177,10 +235,9 @@ jobs:
           name: sdvx-helper-regular-${{ github.sha }}
           path: release
       - name: Recheck and publish the exact tested ZIP
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
-          DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}
           EXPECTED_MODE: ${{ needs.windows-regular-package.outputs.mode }}
           EXPECTED_COMMIT: ${{ needs.windows-regular-package.outputs.commit }}
           EXPECTED_VERSION: ${{ needs.windows-regular-package.outputs.version }}
@@ -188,3 +245,25 @@ jobs:
           EXPECTED_DIGEST: ${{ needs.windows-regular-package.outputs.digest }}
           EXPECTED_NOTES_DIGEST: ${{ needs.windows-regular-package.outputs.notes_digest }}
         run: python3 -B -m misc.release_windows publish --archive release/sdvx_helper.zip
+
+      - name: Publication result summary
+        if: always()
+        env:
+          PUBLISH_RESULT: ${{ steps.publish.outcome }}
+          VERSION: ${{ needs.windows-regular-package.outputs.version }}
+        shell: bash
+        run: |
+          {
+            echo '## SDVX Helper publication'
+            case "$PUBLISH_RESULT" in
+              success)
+                echo "- Published: [$VERSION](https://github.com/$GITHUB_REPOSITORY/releases/tag/$VERSION)"
+                ;;
+              failure|cancelled)
+                echo "- Publication: $PUBLISH_RESULT; inspect tag, draft and release state before retrying."
+                ;;
+              *)
+                echo '- Publication: not run.'
+                ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"

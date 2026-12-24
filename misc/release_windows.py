@@ -142,17 +142,31 @@ def check_notes(plan, notes, expected_digest):
             f"{plan.version}: {notes_path(plan)}: verified Markdown SHA-256 mismatch")
 
 
-def plan_for(event_name, ref, event, publish_requested, commit, version, *, dry_run=False):
+MANUAL_MODES = {"通常ビルド": "verify", "Dry Run": "dry-run", "正式リリース": "manual"}
+
+
+def plan_for(event_name, ref, event, commit, version):
     require(SHA.fullmatch(commit), "invalid checked-out commit")
     require(FORMAL.fullmatch(version), "not a formal version")
-    require(type(publish_requested) is bool and type(dry_run) is bool, "invalid release input")
-    require(event_name == "workflow_dispatch" or not (publish_requested or dry_run),
-            "manual inputs require workflow_dispatch")
-    if dry_run:
-        require(not publish_requested, "publish and dry_run are mutually exclusive")
-        require(event_name == "workflow_dispatch" and ref == "refs/heads/main",
-                "Portal dry run requires manual dispatch on main")
-        return Plan("dry-run", commit, version)
+    require(isinstance(event, dict), "invalid workflow event")
+    require(event_name in {"push", "pull_request", "workflow_dispatch"},
+            "unexpected workflow event")
+    inputs = event.get("inputs", {})
+    require(isinstance(inputs, dict), "invalid workflow inputs")
+    if event_name == "workflow_dispatch":
+        # Only absence receives the safe default. Empty/null/unknown values
+        # and old boolean keys (even false) are rejected, never coerced.
+        require(inputs.keys() <= {"mode"}, "unexpected or legacy manual inputs")
+        selected = inputs.get("mode", "通常ビルド")
+        require(isinstance(selected, str) and selected in MANUAL_MODES,
+                "invalid manual mode")
+        mode = MANUAL_MODES[selected]
+        if mode == "dry-run":
+            require(ref == "refs/heads/main", "Portal dry run requires manual dispatch on main")
+        elif mode == "manual":
+            require(ref == "refs/heads/main", "select main for manual publishing")
+        return Plan(mode, commit, version)
+    require(not inputs, "manual inputs require workflow_dispatch")
     if event_name == "push" and ref.startswith("refs/tags/"):
         require(event.get("ref") == ref and event.get("created") is True
                 and event.get("deleted") is False and event.get("forced") is False,
@@ -161,11 +175,6 @@ def plan_for(event_name, ref, event, publish_requested, commit, version, *, dry_
         after = event.get("after", "")
         require(SHA.fullmatch(after) and after != "0" * 40, "invalid push SHA")
         return Plan("tag", commit, version, after)
-    if event_name == "workflow_dispatch" and publish_requested:
-        require(ref == "refs/heads/main", "select main for manual publishing")
-        return Plan("manual", commit, version)
-    require(event_name in {"push", "pull_request", "workflow_dispatch"},
-            "unexpected workflow event")
     return Plan("verify", commit, version)
 
 
@@ -474,17 +483,14 @@ def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
     print("Published", plan.version, "SHA-256", digest, flush=True)
 
 
-def boolean_input(name):
-    value = os.environ.get(name, "false")
-    require(value in {"true", "false"}, f"Invalid boolean input: {name}")
-    return value == "true"
-
-
 def environment_plan():
+    require(not ({"PUBLISH_REQUESTED", "DRY_RUN_REQUESTED"} & os.environ.keys()),
+            "legacy boolean environment inputs are not supported")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     event_sha = os.environ["GITHUB_SHA"]
     require(SHA.fullmatch(event_sha), "invalid GitHub SHA")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    require(isinstance(event, dict), "invalid workflow event")
     # Annotated tag events may describe the tag object rather than its
     # commit. The remote peel is also required by check_remote.
     require(sha == event_sha or (os.environ["GITHUB_EVENT_NAME"] == "push"
@@ -494,8 +500,7 @@ def environment_plan():
     require(version_text(Path("version.txt").read_bytes()) == version,
             "working version.txt differs from the triggering commit")
     return plan_for(os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"], event,
-                    boolean_input("PUBLISH_REQUESTED"), sha, version,
-                    dry_run=boolean_input("DRY_RUN_REQUESTED"))
+                    sha, version)
 
 
 def output(**values):
