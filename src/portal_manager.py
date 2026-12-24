@@ -22,6 +22,7 @@ except ImportError:
 
 from src.classes import difficulty, clear_lamp
 from src.logger import get_logger
+from src.portal_distribution import read_client
 from src.portal_uploaded_scores import ManageUploadedScores, OneUploadedScore
 
 if TYPE_CHECKING:
@@ -76,7 +77,19 @@ def _read_secret_text(path: Path) -> str:
 
 
 def _resolve_hmac_key() -> str:
-    """HMAC署名キーを .env / exe隣接ファイル / 定数から解決する。"""
+    """正式配布版は旧版のファイルよりも同梱データを優先する。"""
+    if getattr(sys, 'frozen', False):
+        try:
+            value = read_client(Path(sys.executable).resolve().parent, missing_ok=True)
+        except (OSError, ValueError):
+            logger.warning('Portal client resource invalid; signed requests disabled')
+            return ''
+        else:
+            if value is not None:
+                logger.info('Portal client resource loaded')
+                return value
+            # Only a genuinely absent resource permits legacy runtime settings.
+
     _load_dotenv_once()
     key = os.environ.get(HMAC_KEY_ENV_NAME, '').strip()
     if key:

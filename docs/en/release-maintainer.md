@@ -4,6 +4,26 @@ The **Bundled calibration** Actions workflow publishes the same normal Windows
 package used by the existing GitHub Releases updater. Introducing this workflow
 does not bump a version, create a tag, or publish a release.
 
+## Interim Portal support
+
+For a tag push or manual `publish=true`, the post-freeze staging step alone receives
+the Actions secret `SDVX_PORTAL_DISTRIBUTABLE_VALUE`. Supply the Portal-compatible
+client value on one line without leading or trailing spaces. **It is recoverable
+from every distribution.** Never supply user tokens or keys requiring confidentiality.
+Configure it in repository **Settings → Secrets and variables → Actions → New repository secret**
+before the first actual publication. Actions secrets keep the input out of source
+control and ordinary logs. This change
+does not revoke previously distributed values.
+
+- Missing or invalid input stops publication. Checks cover format, corruption and
+  accidental UTF-8 and UTF-16 plaintext copies. They cannot verify Portal acceptance.
+- Both the formal Artifact and Release contain the same `sdvx_helper/portal-client.dat`.
+  PRs, ordinary main pushes, verify-only runs and normal local builds omit it.
+  The verification smoke test uses synthetic data in a disposable extracted copy;
+  CI also repackages a temporary formal copy and checks it without uploading it.
+- Updates can leave an old `portal_secret.txt` in place. The release uses its bundled
+  value first and leaves old files untouched. Verify uploads and deletions in a clean install.
+
 ## Prepare a release
 
 1. Update `version.txt` in a version-bump PR. Use a single formal `v.X.Y.Z`
@@ -78,5 +98,5 @@ pushes and verify-only runs do not receive write permission.
 
 Publication needs the repository's standard `GITHUB_TOKEN` to be permitted
 `contents: write`, and tag protection must allow creating the new tag. No new PAT
-or application/Portal credentials are required. If permissions or rules deny the
+or personal Portal token is required. If permissions or rules deny the
 operation, the existing public release is preserved.

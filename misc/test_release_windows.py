@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import sys
+import warnings
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -18,6 +19,8 @@ from misc.release_windows import (
     package_digest, plan_for, publish, verify_package, version_text,
 )
 from src.play_calibration_resource import SOURCE_PROFILE_PATH
+from src.portal_distribution import CLIENT_FILE, encode_client, read_client
+from misc.stage_portal_distribution import stage
 
 COMMIT = "a" * 40
 MAIN = "b" * 40
@@ -209,6 +212,7 @@ class PublicationTests(unittest.TestCase):
             z.writestr("module.py", "pass")
         entries = {"sdvx_helper/sdvx_helper.exe": header,
                    "sdvx_helper/version.txt": version.encode(),
+                   f"sdvx_helper/{CLIENT_FILE}": encode_client("release-test-client-value"),
                    "sdvx_helper/lib/library.zip": library.getvalue(),
                    "sdvx_helper/play-score-calibration.json": SOURCE_PROFILE_PATH.read_bytes()}
         if missing:
@@ -218,6 +222,129 @@ class PublicationTests(unittest.TestCase):
         with ZipFile(self.path, "w") as z:
             for name, data in entries.items():
                 z.writestr(name, data)
+
+    def test_bad_portal_package_stops_both_routes_before_writes(self):
+        nested = BytesIO()
+        with ZipFile(nested, "w") as z:
+            z.writestr("a.pyc", b"release-test-client-value", compress_type=8)
+        member = f"sdvx_helper/{CLIENT_FILE}"
+        nested_duplicate = BytesIO()
+        with ZipFile(nested_duplicate, "w") as z:
+            z.writestr(member, encode_client("release-test-client-value"))
+        for change in ({"missing": member}, {"extra": {member: b"invalid"}},
+                       {"extra": {"sdvx_helper/lib/library.zip": nested.getvalue()}},
+                       {"extra": {"sdvx_helper/lib/library.zip": nested_duplicate.getvalue()}},
+                       {"extra": {"sdvx_helper/portal_secret.txt": b"unused"}},
+                       {"extra": {"sdvx_helper/lib/PORTAL-CLIENT.DAT": b"duplicate"}},
+                       {"extra": {"sdvx_helper/lib/test.bin": b"x" * (1024 * 1024 - 8) + b"release-test-client-value"}},
+                       {"extra": {"sdvx_helper/lib/file.dll": "release-test-client-value".encode("utf-16-le")}}):
+            self.make_zip(**change)
+            digest = package_digest(self.path, VERSION)
+            for plan, ref in ((self.manual, None), (self.tag, (COMMIT, COMMIT))):
+                api = FakeAPI(ref)
+                with self.subTest(mode=plan.mode, case=list(change)), self.assertRaises((ValueError, AssertionError)):
+                    publish(plan, api, self.path, digest, COMMIT if ref else "")
+                self.assertEqual(api.writes, [])
+        self.make_zip()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # intentionally duplicate test entry
+            with ZipFile(self.path, "a") as archive:
+                archive.writestr(member, encode_client("release-test-client-value"))
+        digest = package_digest(self.path, VERSION)
+        for plan, ref in ((self.manual, None), (self.tag, (COMMIT, COMMIT))):
+            api = FakeAPI(ref)
+            with self.assertRaises(ValueError):
+                publish(plan, api, self.path, digest, COMMIT if ref else "")
+            self.assertEqual(api.writes, [])
+
+    def test_verification_only_requires_no_portal_resource(self):
+        with self.assertRaises(ValueError):
+            self.assertEqual(verify_package(self.path, VERSION), package_digest(self.path, VERSION))
+        self.make_zip(missing=f"sdvx_helper/{CLIENT_FILE}")
+        self.assertEqual(verify_package(self.path, VERSION), package_digest(self.path, VERSION))
+
+    def test_staged_formal_zip_cli_modes_and_mock_publish(self):
+        # Local throwaway Git and synthetic packaging only. Exercise the same
+        # CLI invoked by the workflow, including its manual publish input.
+        root = Path(__file__).resolve().parents[1]
+        work = Path(self.tmp.name) / "local-repo"
+        work.mkdir()
+        (work / "version.txt").write_bytes(VERSION.encode() + b"\n")
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(work), *args], text=True).strip()
+        git("init", "-q")
+        git("add", "version.txt")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "local")
+        commit = git("rev-parse", "HEAD")
+        output = work / "outputs"
+        event_path = work / "event.json"
+        client_value = "synthetic-staged-formal-client-fixture"
+        self.make_zip(missing=f"sdvx_helper/{CLIENT_FILE}")
+        without = self.path.read_bytes()
+        stage_root = work / "regular-package"
+        with ZipFile(self.path) as archive:
+            archive.extractall(stage_root)
+        app = stage_root / "sdvx_helper"
+        with patch.dict(os.environ, {"SDVX_PORTAL_DISTRIBUTABLE_VALUE": client_value}):
+            stage(app)
+        self.assertEqual(read_client(app), client_value)
+        with ZipFile(self.path, "w") as archive:
+            for file in app.rglob("*"):
+                if file.is_file():
+                    archive.write(file, file.relative_to(stage_root).as_posix())
+        with_client = self.path.read_bytes()
+        tag_ref = f"refs/tags/{VERSION}"
+        cases = [
+            ("pull_request", "refs/pull/1/merge", False, {}, False),
+            ("push", "refs/heads/main", False, {}, False),
+            ("workflow_dispatch", "refs/heads/main", False, {}, False),
+            ("workflow_dispatch", "refs/heads/main", True, {}, True),
+            ("push", tag_ref, False, tag_event(after=commit), True),
+        ]
+        for event, ref, requested, payload, publishing in cases:
+            for has_client, data in ((False, without), (True, with_client)):
+                with self.subTest(event=event, requested=requested, has_client=has_client):
+                    self.path.write_bytes(data)
+                    output.unlink(missing_ok=True)
+                    event_path.write_text(json.dumps(payload), encoding="utf-8")
+                    env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1",
+                               GITHUB_EVENT_PATH=str(event_path), GITHUB_EVENT_NAME=event,
+                               GITHUB_REF=ref, GITHUB_SHA=commit, GITHUB_OUTPUT=str(output),
+                               PUBLISH_REQUESTED=str(requested).lower())
+                    for key in ("GH_TOKEN", "SDVX_PORTAL_DISTRIBUTABLE_VALUE", "maya2_key"):
+                        env.pop(key, None)
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-m", "misc.release_windows", "verify",
+                         "--archive", str(self.path)], cwd=work, env=env,
+                        capture_output=True, text=True, encoding="utf-8")
+                    self.assertNotIn(client_value, result.stdout + result.stderr)
+                    if has_client == publishing:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("digest=" + sha256(data).hexdigest(), output.read_text())
+                        self.assertIn("Current updater: asset selection", result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(output.exists())
+        self.path.write_bytes(with_client)
+        digest = package_digest(self.path, VERSION)
+        for plan, ref in ((self.manual, None), (self.tag, (COMMIT, COMMIT))):
+            api = FakeAPI(ref)
+            publish(plan, api, self.path, digest, COMMIT if ref else "")
+            self.assertEqual(api.releases_list[1]["assets"][0]["digest"], "sha256:" + digest)
+            self.assertEqual(self.path.read_bytes(), with_client)
+
+    def test_workflow_input_is_forwarded_to_verification_and_secret_only_to_staging(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/bundled-calibration.yml").read_text(encoding="utf-8")
+        staging = workflow.split("- name: Stage the distributable Portal client value for formal releases only", 1)[1].split("- name: Package and verify", 1)[0]
+        package = workflow.split("- name: Package and verify the Windows distribution", 1)[1].split("- uses: actions/upload-artifact", 1)[0]
+        self.assertIn("steps.plan.outputs.mode == 'tag'", staging)
+        self.assertIn("steps.plan.outputs.mode == 'manual'", staging)
+        self.assertIn("github.ref == 'refs/heads/main'", staging)
+        self.assertIn("PUBLISH_REQUESTED: ${{ inputs.publish || false }}", package)
+        self.assertIn("misc.release_windows verify", package)
+        self.assertEqual(workflow.count("secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE"), 1)
+        self.assertIn("secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE", staging)
 
     def test_identical_inner_zip_for_two_release_routes(self):
         for plan, ref in ((self.manual, None), (self.tag, (COMMIT, COMMIT)),
@@ -295,20 +422,20 @@ class PublicationTests(unittest.TestCase):
 
     def test_existing_updater_accepts_verified_filename_and_version(self):
         check_updater(self.path, VERSION, self.digest)
-        self.assertEqual(verify_package(self.path, VERSION), self.digest)
+        self.assertEqual(verify_package(self.path, VERSION, publishing=True), self.digest)
 
     def test_corrupt_crc_private_data_and_missing_archive_fail_verification(self):
         self.make_zip(extra={"sdvx_helper/lib/data.bin": b"CRC_TEST_DATA"})
         damaged = self.path.read_bytes().replace(b"CRC_TEST_DATA", b"CRC_BAD__DATA")
         self.path.write_bytes(damaged)
         with self.assertRaises((BadZipFile, AssertionError)):
-            verify_package(self.path, VERSION)
+            verify_package(self.path, VERSION, publishing=True)
         self.make_zip(extra={"sdvx_helper/config.json": b"{}"})
         with self.assertRaises(AssertionError):
-            verify_package(self.path, VERSION)
+            verify_package(self.path, VERSION, publishing=True)
         self.path.unlink()
         with self.assertRaises(ReleaseError):
-            verify_package(self.path, VERSION)
+            verify_package(self.path, VERSION, publishing=True)
 
     def test_upload_transport_uses_exact_inner_bytes_and_fixed_release_id(self):
         api = GitHub("test/repo", "test-token")

@@ -16,6 +16,11 @@ on:
       - 'setup.py'
       - 'Makefile'
       - 'src/play_calibration_resource.py'
+      - 'src/portal_manager.py'
+      - 'src/portal_distribution.py'
+      - 'misc/stage_portal_distribution.py'
+      - 'misc/test_portal_distribution.py'
+      - 'misc/test_build_no_credentials.py'
       - 'misc/calibration/**'
       - 'misc/test_bundled_calibration.py'
       - 'misc/verify_bundled_distribution.py'
@@ -62,7 +67,6 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Freeze normal package (no validation launcher or profile injection)
-        id: package
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'regular-package'
@@ -70,6 +74,22 @@ jobs:
           uv run --isolated --locked --no-env-file --python 3.12 python setup.py build_exe "--build-exe=$app"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Path "$app/lib/PySide6/Qt6WebEngine*.dll" -ErrorAction SilentlyContinue
+      - name: Stage the distributable Portal client value for formal releases only
+        if: >-
+          (github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish &&
+           github.ref == 'refs/heads/main' && steps.plan.outputs.mode == 'manual')
+        env:
+          SDVX_PORTAL_DISTRIBUTABLE_VALUE: ${{ secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE }}
+        shell: pwsh
+        run: uv run --isolated --no-project --no-env-file --python 3.12 python -B -m misc.stage_portal_distribution
+      - name: Package and verify the Windows distribution
+        id: package
+        env:
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'regular-package/sdvx_helper'
           $archive = Join-Path $env:RUNNER_TEMP 'sdvx_helper.zip'
           Compress-Archive -LiteralPath $app -DestinationPath $archive
           uv run --isolated --locked --python 3.12 python -B -m misc.release_windows verify --archive $archive --smoke

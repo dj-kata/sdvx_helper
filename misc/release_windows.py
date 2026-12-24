@@ -1,7 +1,7 @@
 """Build/publish gates for the *same* tested Windows package.
 
 Only the publish subcommand mutates GitHub; it runs in the separate write job.
-No credentials are needed by the application or the build itself.
+A formal ZIP requires the distributable Portal client resource.
 """
 import argparse
 from dataclasses import dataclass
@@ -225,18 +225,49 @@ def check_updater(path, version, digest):
     print("Current updater: asset selection and extracted version matched (mock Release).")
 
 
-def verify_package(path, version, *, smoke=False):
+def verify_package(path, version, *, smoke=False, publishing=False):
     from misc import verify_bundled_distribution as verifier
 
     digest = package_digest(path, version)
-    verifier.inspect(path)  # CRC, x64 PE, bundled hash and private files
+    verifier.inspect(path, portal_required=publishing)
     if smoke:
         verifier.check_update_copy(path)
         verifier.smoke(path)
         verifier.smoke(path, unrelated=True)
     check_updater(path, version, digest)
+    if smoke and not publishing:
+        verify_formal_copy(path, version)
     require(package_digest(path, version) == digest, "package changed during verification")
     return digest
+
+
+def verify_formal_copy(path, version):
+    """Exercise actual Windows package contents with synthetic input only.
+
+    The normal verified archive is read-only. Neither this temporary archive
+    nor the generated resource is handed to upload-artifact or the API.
+    """
+    from unittest.mock import patch
+    from misc.stage_portal_distribution import stage
+
+    with tempfile.TemporaryDirectory(prefix="sdvx-formal-copy-") as directory:
+        root = Path(directory)
+        with ZipFile(path) as archive:
+            archive.extractall(root)
+        app = root / ROOT
+        with patch.dict(os.environ, {
+            "SDVX_PORTAL_DISTRIBUTABLE_VALUE": "synthetic-formal-copy-test-client-value"
+        }):
+            stage(app)
+        formal = root / ARCHIVE
+        # Use the same Windows compressor and top-level folder as the workflow.
+        env = dict(os.environ, SDVX_TEST_APP=str(app), SDVX_TEST_ZIP=str(formal))
+        subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath "
+                        "$env:SDVX_TEST_APP -DestinationPath $env:SDVX_TEST_ZIP"],
+                       check=True, env=env, timeout=180)
+        verify_package(formal, version, publishing=True)
+    print("Synthetic formal Windows package verified in temporary copy; not uploaded.")
 
 
 def checked_asset(api, draft_id, plan, path, digest):
@@ -259,6 +290,8 @@ def publish(plan, api, path, digest, tag_object):
     require((plan.mode == "manual" and not tag_object) or
             (plan.mode == "tag" and SHA.fullmatch(tag_object)), "invalid planned tag object")
     require(package_digest(path, plan.version) == digest, "verified artifact SHA-256 mismatch")
+    from misc import verify_bundled_distribution as verifier
+    verifier.inspect(path, portal_required=True)
     require(check_remote(plan, api, expected_tag=tag_object or None) == tag_object,
             "tag changed since verification")
     if plan.mode == "manual":
@@ -326,7 +359,7 @@ def main():
         ref = check_remote(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])) if plan.publishing else ""
         output(mode=plan.mode, commit=plan.commit, version=plan.version, tag_object=ref)
     elif args.command == "verify":
-        digest = verify_package(args.archive, plan.version, smoke=args.smoke)
+        digest = verify_package(args.archive, plan.version, smoke=args.smoke, publishing=plan.publishing)
         output(digest=digest)
         print("Verified inner ZIP SHA-256:", digest)
     else:

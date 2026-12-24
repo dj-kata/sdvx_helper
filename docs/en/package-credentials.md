@@ -13,7 +13,13 @@ If the output directory already contains known credential or user data files,
 the build stops without deleting them. Use a fresh output directory to
 protect existing settings and databases.
 
-- If you need Portal integration and are authorized to use it, provide the
+Formal releases add `portal-client.dat` next to the executable after freezing.
+A format marker, CRC32 and Base64 keep the literal application value out of
+plain sight. The value is recoverable. CRC32 detects accidental damage only.
+Users configure their personal tokens at runtime. A corrupt resource disables
+signed requests. See the [release procedure](release-maintainer.md).
+
+- For builds without the resource, authorized users can provide the
   credentials **at runtime** through environment variables, a local `.env`
   file in the working directory, or `portal_secret.txt` next to the executable.
   A validation build without credentials cannot test authenticated Portal calls.
