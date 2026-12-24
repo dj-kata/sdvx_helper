@@ -139,6 +139,22 @@ PR4で無効になった画像は、診断用ハッシュの有無に関係な�
 PR1でハッシュを持つことがある。現在の入力に対応した正しい結果だけを受理し、
 無効画像は通常承認や例外の根拠にしない。古い除外結果による分担出力を拒否する。
 除外エラーの文言はOSや元画像パスに依存しうるため、同じ環境・入力で照合する。
+相対パスで実行してもPR1とPR5は撮影元を同じ絶対パス表記にそろえる。
+修正前に相対パスで生成した登録結果がエラー文言の差で拒否された場合は、
+旧作業先を保管し、既存の目視判断から新規の隔離先に書き出して再登録する。
+以下は入力・判断・既存addonが変わっていない場合の再生成手順。
+旧登録結果を手編集したり上書きしたりしない。
+
+```powershell
+$absoluteRoot = (Resolve-Path -LiteralPath $root).Path
+$retryExport = Join-Path $env:USERPROFILE ("sdvx-register-" + [guid]::NewGuid().ToString())
+Invoke-ReviewPython -m tools.select_review @common --resume --export $retryExport
+# PR4の入力に既存addonを指定していた場合は次の登録コマンドに同じaddonのパスを追加する。
+# 例外を使う場合は確認済みの例外定義も新規先で再確認してから登録する。
+Invoke-ReviewPython -m tools.select_register $absoluteRoot $retryExport
+```
+
+新規先の export.json とPR1作業先を指定して台帳を照合する。
 登録結果の照合は今回の明示出力と同じ既存addonを使った隔離作業先が対象。
 GUIまたは次のCLIで私用台帳を別先へ書き出せる。
 

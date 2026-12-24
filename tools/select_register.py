@@ -135,6 +135,12 @@ def scan_capture(folder, root):
 
 
 def scan(root, work):
+    # Match PR5's lexical absolute path so OS/Pillow error strings agree.
+    # Do not resolve links or silently select a different input through "..".
+    absolute_root = Path(os.path.abspath(root))
+    if ".." in root.parts:
+        require(root.samefile(absolute_root), "capture root changes under path normalization")
+    root = absolute_root
     return [scan_capture(folder, root) for folder in sorted(root.rglob("chart_*"))
             if folder.is_dir()]
 
