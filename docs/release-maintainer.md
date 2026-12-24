@@ -16,7 +16,7 @@ Portal が受け付ける配布用のアプリ共通値を、前後空白・改�
 - 値が未設定・不正なら公開前に停止します。検査ではリソースの形式と破損、元の値の
   UTF-8・UTF-16 列の混入を確認します。Portal での有効性は判定できません。
 - 正式版の Artifact と Release の両方に、同じ `sdvx_helper/portal-client.dat` を含めます。
-  PR、main への通常の push、両チェックOFFの手動実行、ローカルの通常ビルドには含めません。
+  PR、main への通常の push、通常ビルドの手動実行、ローカルの通常ビルドには含めません。
   通常検証時の exe 読み込み試験では一時展開先だけに合成データを配置します。
   CIでは正式版相当の一時コピーも再梱包・検査しますが、アップロードしません。
 - 正式版の起動時に、exe 隣の `portal_secret.txt` の内容が有効な同梱値と一致すれば
@@ -50,16 +50,17 @@ Portal が受け付ける配布用のアプリ共通値を、前後空白・改�
 ## 公開せずに Portal の組み込みを確認する
 
 [Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml)
-の **Run workflow** で、確認済みの **main** を選択します。初期設定は両方OFFです。
+の **Run workflow** で、確認済みの **main** を選択します。実行モードのプルダウンは3択で、初期設定は **通常ビルド** です。
 
-| Publish | Verify with Portal secret | 結果 |
-| --- | --- | --- |
-| OFF | OFF | 合成値で検証し、配布用の値を含まない検証用 Artifact を作成 |
-| OFF | ON | 配布前検証。実値を一時コピーのみに使用。アップロード・タグ作成・公開なし |
-| ON | OFF | 正式公開。タグと Release を作成 |
-| ON | ON | 設定エラー。Secret を渡す前に停止 |
+| 実行モード (`mode`) | 結果 |
+| --- | --- |
+| 通常ビルド（既定） | 合成値で検証し、配布用の値を含まない検証用 Artifact を作成 |
+| Dry Run | 実値を一時コピーのみに使用。Artifact・タグ作成・公開なし |
+| 正式リリース | 登録済み Secret を自動使用し、検証済み ZIP を添付してタグと Release を公開 |
 
-配布前検証は **Verify with Portal secret**（`dry_run`）だけを選びます。
+**Dry Run** と **正式リリース** は main 限定です。
+不明な値、空文字、旧入力の混入は拒否されます。未指定時は通常ビルドです。
+配布前検証は **Dry Run** を選びます。検証用 ZIP はダウンロードできません。
 Windows ジョブの **Stage the distributable Portal client value for release or dry run** で
 `Portal dry run PASS` を確認してください。公開ジョブはスキップされます。
 登録した値と ZIP 内のデータの一致、平文混入検査、展開した exe による読み込み、
@@ -70,6 +71,11 @@ GitHub ホストランナーの破棄に依存します。未設定・不正時�
 
 Portal 側による受理と公開権限は確認できません。正式公開では再ビルドするので、
 検証後に対象のコミットや登録値が変わった場合は検証をやり直してください。
+
+Actions 一覧の実行名にモードとブランチ・タグ・PR番号が表示されます。
+実行概要では回帰・ビルド・検証・アップロードの結果を確認できます。
+正式公開の結果は別の公開ジョブの概要で確認してください。失敗・キャンセル時は
+タグや下書きの状態を確認するまでは再実行しないでください。
 
 ## 方法A：PowerShell でタグを push
 
@@ -101,12 +107,12 @@ git push origin "refs/tags/$tag"
 
 [Actions の Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml)
 で **Run workflow** を開き、ブランチを **main** にします。
-**Verify with Portal secret** をOFFにし、公開用のチェックボックス（`publish`）だけをONにして実行します。
+**正式リリース** を選択して実行します。登録済みの配布用 Secret が自動で使用されます。
 タグ名は開始時のコミットの `version.txt` から取得するため入力不要です。
 リリースノートもそのコミットの対応する `release-notes/v.X.Y.Z.md` を使用します。
 検証後に同じ SHA に新規タグを作り、その実行内でリリースします。
-両チェックOFF（既定）は読み取り専用の検証・Artifact作成のみです。
-**初回導入後は両方OFFで実行**して、新しいフローの通常版を確認してから公開してください。
+通常ビルド（既定）は読み取り専用の検証・Artifact作成のみです。
+**初回導入後は通常ビルドで実行**して、新しいフローの通常版を確認してから公開してください。
 
 ## 配布・失敗時の扱い
 
@@ -126,7 +132,7 @@ SHA-256を照合します。Markdown本文は直接Releaseのbodyに設定し、
 
 公開ジョブは両経路・全バージョンで共通の同時実行制御を使用します。
 複数の公開を同時に予約しないでください（Actionsは保留中のジョブを取り消す場合があります）。
-PR・通常のpush・公開OFFには書き込み権限がありません。
+PR・通常のpush・通常ビルド・Dry Runには書き込み権限がありません。
 タグとReleaseを手動で変更する別の操作も公開中には行わないでください。
 
 - Markdown検証失敗: エラーの版・ファイルパス・理由を確認し、対応するファイルを

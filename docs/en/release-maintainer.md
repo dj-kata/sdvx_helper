@@ -18,7 +18,7 @@ does not revoke previously distributed values.
 - Missing or invalid input stops publication. Checks cover format, corruption and
   accidental UTF-8 and UTF-16 plaintext copies. They cannot verify Portal acceptance.
 - Both the formal Artifact and Release contain the same `sdvx_helper/portal-client.dat`.
-  PRs, ordinary main pushes, runs with both boxes off and normal local builds omit it.
+  PRs, ordinary main pushes, manual normal builds and normal local builds omit it.
   The ordinary verification smoke test uses synthetic data in a disposable extracted copy;
   CI also repackages a temporary formal copy and checks it without uploading it.
 - On startup, the Windows release automatically removes `portal_secret.txt` beside
@@ -54,16 +54,17 @@ does not revoke previously distributed values.
 ## Check the Portal resource without publishing
 
 Open [Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml)
-and choose **Run workflow** on a reviewed **main** commit. Both inputs default to off.
+and choose **Run workflow** on a reviewed **main** commit. The single mode dropdown defaults to **通常ビルド** (normal build).
 
-| Publish | Verify with Portal secret | Result |
-| --- | --- | --- |
-| Off | Off | Use synthetic data and upload a verification artifact without the resource |
-| Off | On | Dry run in a temporary copy. No upload, tag or release |
-| On | Off | Publish a release and create a tag |
-| On | On | Fail before passing the secret to staging |
+| Mode (`mode`) | Result |
+| --- | --- |
+| 通常ビルド (normal build, default) | Use synthetic data and upload a verification artifact without the resource |
+| Dry Run | Verify the configured value in a temporary copy. No Artifact, tag or release |
+| 正式リリース (formal release) | Automatically use the configured Secret, create the tag and publish the verified ZIP |
 
-For a dry run, select only **Verify with Portal secret** (`dry_run`). Look for
+Dry Run and formal release are allowed only on main. An unknown or empty value
+or legacy inputs are rejected; an omitted mode defaults to normal build.
+For a private check choose **Dry Run**. There is no downloadable ZIP. Look for
 `Portal dry run PASS` in **Stage the distributable Portal client value for release or dry run**.
 The publish job is skipped. This checks the configured value against the ZIP resource,
 scans for plaintext, starts the extracted executable, checks resource loading and
@@ -75,6 +76,11 @@ is not inherited by verification subprocesses.
 
 This does not test Portal acceptance or publishing permissions. A real release
 builds again. Repeat the dry run if the commit or configured value changes.
+
+Run names show the mode and branch, tag or PR number. The build summary reports
+regression, build, validation and upload outcomes. Check the separate publish job
+summary for the actual publication result. If it fails or is cancelled, inspect
+the tag and draft/release state before retrying.
 
 ## Method A: push a tag in PowerShell
 
@@ -104,12 +110,13 @@ non-main commits, version mismatches, test tags and prerelease tags cannot publi
 ## Method B: run Actions manually
 
 Open [Bundled calibration](https://github.com/dj-kata/sdvx_helper/actions/workflows/bundled-calibration.yml),
-choose **Run workflow**, select **main**, and enable only the `publish` checkbox.
+choose **Run workflow**, select **main**, and choose **正式リリース** (formal release).
+The configured distributable Secret is used automatically.
 The version is read from the commit at startup; no version entry is needed.
 The corresponding committed `release-notes/v.X.Y.Z.md` supplies the Release body.
 After verification the run creates a new tag at that commit and publishes in the
-same run. Leaving both checkboxes off (default) only builds, verifies and uploads an Artifact.
-**Use the off setting for the first run after merging this workflow.**
+same run. The default normal build only builds, verifies and uploads an Artifact.
+**Choose 通常ビルド for the first run after merging this workflow.**
 
 ## Package and recovery
 
@@ -131,7 +138,7 @@ and the single `sdvx_helper.zip` asset against the recorded ZIP hash.
 Both routes and all versions share one publication concurrency group. Avoid
 queuing multiple releases at once (Actions can cancel pending jobs), or manually
 changing tags/releases while publication is running. Pull requests, ordinary
-pushes and verify-only runs do not receive write permission.
+pushes, normal builds and dry runs do not receive write permission.
 
 - Invalid Markdown: read the version, expected file and reason in the error.
   Correct the matching file in a PR and pass CI. Manual publishing fails before

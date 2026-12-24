@@ -76,6 +76,18 @@ class FakeAPI:
         self.newer_on_upload = False
         self.change_body_on_create = False
         self.change_body_on_upload = False
+        self.draft_url = f"https://github.com/{self.repo}/releases/download/untagged-1e8bbb3a908c3bf49693/{ARCHIVE}"
+        self.public_url = f"https://github.com/{self.repo}/releases/download/{VERSION}/{ARCHIVE}"
+        self.upload_changes = {}
+        self.draft_asset_changes = {}
+        self.published_asset_changes = {}
+        self.latest_asset_changes = {}
+        self.draft_extra_asset = False
+        self.initial_extra_asset = False
+        self.public_extra_asset = False
+        self.latest_missing_asset = False
+        self.bad_draft_release = {}
+        self.bad_published_release = {}
 
     def tag(self, _tag):
         return self.ref
@@ -89,9 +101,26 @@ class FakeAPI:
         if path == f"/compare/{self.commit}...{MAIN}":
             return {"status": self.status}
         if path == "/releases/2":
-            return self.releases_list[1]
+            result = self.releases_list[1]
+            if result["draft"] and result["assets"]:
+                assets = [dict(asset, **self.draft_asset_changes) for asset in result["assets"]]
+                if self.draft_extra_asset:
+                    assets.append(dict(assets[0], id=999))
+                return dict(result, assets=assets, **self.bad_draft_release)
+            if not result["draft"]:
+                assets = [dict(asset, **self.published_asset_changes) for asset in result["assets"]]
+                if self.public_extra_asset:
+                    assets.append(dict(assets[0], id=999))
+                return dict(result, assets=assets, **self.bad_published_release)
+            if self.initial_extra_asset:
+                return dict(result, assets=[{"id": 999}])
+            return result
         if path == "/releases/latest":
-            return self.releases_list[1] if not self.releases_list[1]["draft"] else self.releases_list[0]
+            if self.releases_list[1]["draft"]:
+                return self.releases_list[0]
+            result = self.releases_list[1]
+            return dict(result, assets=[] if self.latest_missing_asset else
+                        [dict(asset, **self.latest_asset_changes) for asset in result["assets"]])
         raise AssertionError(path)
 
     def request(self, method, path, *, payload=None, archive=None):
@@ -118,19 +147,20 @@ class FakeAPI:
                 raise ReleaseError("mock upload failure")
             assert archive.name == ARCHIVE
             self.releases_list[1]["assets"] = [
-                {"name": archive.name, "state": "uploaded", "size": archive.stat().st_size,
+                {"id": 101, "name": archive.name, "state": "uploaded", "size": archive.stat().st_size,
                  "digest": "sha256:" + ("0" * 64 if self.bad_digest else sha256(archive.read_bytes()).hexdigest()),
-                 "browser_download_url": f"https://github.com/{self.repo}/releases/download/{VERSION}/{ARCHIVE}"}]
+                 "browser_download_url": self.draft_url}]
             if self.change_body_on_upload:
                 self.releases_list[1]["body"] += "\nchanged"
             if self.move_on_upload:
                 self.ref = (MAIN, MAIN)
             if self.newer_on_upload:
                 self.releases_list.append({"id": 3, "tag_name": "v.2.4.0", "draft": False, "prerelease": False})
-            return self.releases_list[1]["assets"][0]
+            return dict(self.releases_list[1]["assets"][0], **self.upload_changes)
         if path == "/releases/2" and method == "PATCH":
             assert payload == {"draft": False, "make_latest": "true"}
             self.releases_list[1].update(payload)
+            self.releases_list[1]["assets"][0]["browser_download_url"] = self.public_url
             return self.releases_list[1]
         raise AssertionError((method, path))
 
@@ -145,25 +175,25 @@ class ReleasePlanTests(unittest.TestCase):
                 version_text(bad)
 
     def test_both_routes_and_verify_only(self):
-        manual = plan_for("workflow_dispatch", "refs/heads/main", {}, True, COMMIT, VERSION)
-        tag = plan_for("push", f"refs/tags/{VERSION}", tag_event(), False, COMMIT, VERSION)
+        manual = plan_for("workflow_dispatch", "refs/heads/main", {"inputs": {"mode": "正式リリース"}}, COMMIT, VERSION)
+        tag = plan_for("push", f"refs/tags/{VERSION}", tag_event(), COMMIT, VERSION)
         self.assertEqual((tag.commit, tag.version), (manual.commit, manual.version))
         self.assertEqual((tag.mode, manual.mode), ("tag", "manual"))
         for event, ref in (("pull_request", "refs/pull/1/merge"),
                            ("push", "refs/heads/main"), ("push", "refs/heads/feature"),
                            ("workflow_dispatch", "refs/heads/main")):
-            self.assertFalse(plan_for(event, ref, {}, False, COMMIT, VERSION).publishing)
+            self.assertFalse(plan_for(event, ref, {}, COMMIT, VERSION).publishing)
 
     def test_reject_invalid_event(self):
         for event in (tag_event(created=False), tag_event(deleted=True), tag_event(forced=True),
                       tag_event(ref="refs/tags/wrong"), tag_event(after="0" * 40)):
             with self.subTest(event=event), self.assertRaises(ReleaseError):
-                plan_for("push", f"refs/tags/{VERSION}", event, False, COMMIT, VERSION)
+                plan_for("push", f"refs/tags/{VERSION}", event, COMMIT, VERSION)
         for ref in ("refs/tags/v.2.3.0rc1", "refs/tags/v.2.1.0", "refs/tags/v.nope"):
             with self.subTest(ref=ref), self.assertRaises(ReleaseError):
-                plan_for("push", ref, tag_event(ref=ref), False, COMMIT, VERSION)
+                plan_for("push", ref, tag_event(ref=ref), COMMIT, VERSION)
         with self.assertRaises(ReleaseError):
-            plan_for("workflow_dispatch", "refs/heads/feature", {}, True, COMMIT, VERSION)
+            plan_for("workflow_dispatch", "refs/heads/feature", {"inputs": {"mode": "正式リリース"}}, COMMIT, VERSION)
 
     def test_actual_lightweight_and_annotated_tag_peeling(self):
         # All Git refs are created in this disposable local repository only.
@@ -209,8 +239,7 @@ class ReleasePlanTests(unittest.TestCase):
             output = work / "outputs"
             env = dict(os.environ, PYTHONPATH=str(root), GITHUB_EVENT_PATH=str(event_path),
                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
-                       GITHUB_SHA=commit, GITHUB_OUTPUT=str(output),
-                       PUBLISH_REQUESTED="false")
+                       GITHUB_SHA=commit, GITHUB_OUTPUT=str(output), PYTHONUTF8="1")
             env.pop("GH_TOKEN", None)
             def run():
                 return subprocess.run([sys.executable, "-B", "-m", "misc.release_windows", "plan"],
@@ -221,6 +250,22 @@ class ReleasePlanTests(unittest.TestCase):
             self.assertIn(f"commit={commit}", output.read_text())
             self.assertIn(f"version={VERSION}", output.read_text())
             self.assertIn("notes_digest=" + sha256(NOTES).hexdigest(), output.read_text())
+            output.unlink()
+            # Validate the real CLI event path and fail before any API call,
+            # package generation, or plan output. No API token is available.
+            for bad in ({"inputs": {"mode": ""}}, {"inputs": {"mode": "manual"}},
+                        {"inputs": {"mode": "正式リリース", "publish": False}},
+                        {"inputs": {"publish": True}}, {"inputs": {"dry_run": True}}):
+                with self.subTest(bad=bad):
+                    event_path.write_text(json.dumps(bad), encoding="utf-8")
+                    bad_result = run()
+                    self.assertNotEqual(bad_result.returncode, 0)
+                    self.assertTrue("invalid manual mode" in bad_result.stderr
+                                    or "unexpected or legacy manual inputs" in bad_result.stderr)
+                    self.assertFalse(output.exists())
+            event_path.write_text(json.dumps({"inputs": {"mode": "通常ビルド"}}), encoding="utf-8")
+            self.assertEqual(run().returncode, 0)
+            self.assertIn("mode=verify", output.read_text())
             output.unlink()
             version.write_bytes(b"v.2.3.1\n")
             self.assertNotEqual(run().returncode, 0)
@@ -344,8 +389,8 @@ class PublicationTests(unittest.TestCase):
         cases = [
             ("pull_request", "refs/pull/1/merge", False, {}, False),
             ("push", "refs/heads/main", False, {}, False),
-            ("workflow_dispatch", "refs/heads/main", False, {}, False),
-            ("workflow_dispatch", "refs/heads/main", True, {}, True),
+            ("workflow_dispatch", "refs/heads/main", False, {"inputs": {"mode": "通常ビルド"}}, False),
+            ("workflow_dispatch", "refs/heads/main", True, {"inputs": {"mode": "正式リリース"}}, True),
             ("push", tag_ref, False, tag_event(after=commit), True),
         ]
         for event, ref, requested, payload, publishing in cases:
@@ -357,7 +402,6 @@ class PublicationTests(unittest.TestCase):
                     env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1",
                                GITHUB_EVENT_PATH=str(event_path), GITHUB_EVENT_NAME=event,
                                GITHUB_REF=ref, GITHUB_SHA=commit, GITHUB_OUTPUT=str(output),
-                               PUBLISH_REQUESTED=str(requested).lower(),
                                EXPECTED_NOTES_DIGEST=sha256(NOTES).hexdigest())
                     for key in ("GH_TOKEN", "SDVX_PORTAL_DISTRIBUTABLE_VALUE", "maya2_key"):
                         env.pop(key, None)
@@ -388,7 +432,12 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("steps.plan.outputs.mode == 'tag'", staging)
         self.assertIn("steps.plan.outputs.mode == 'manual'", staging)
         self.assertIn("github.ref == 'refs/heads/main'", staging)
-        self.assertIn("PUBLISH_REQUESTED: ${{ inputs.publish || false }}", package)
+        self.assertIn("inputs.mode == '正式リリース'", staging)
+        self.assertIn("inputs.mode == 'Dry Run'", staging)
+        self.assertNotIn("PUBLISH_REQUESTED:", workflow)
+        self.assertNotIn("DRY_RUN_REQUESTED:", workflow)
+        self.assertIn("steps.plan.outputs.mode == 'manual'", package)
+        self.assertIn("steps.plan.outputs.mode == 'tag'", package)
         self.assertIn("misc.release_windows verify", package)
         self.assertIn("EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}", package)
         self.assertIn("notes_digest: ${{ steps.package.outputs.notes_digest }}", workflow)
@@ -414,6 +463,105 @@ class PublicationTests(unittest.TestCase):
                 with self.assertRaises(ReleaseError):
                     self.publish(plan, api, self.path, self.digest, tag_object)
                 self.assertEqual(len(api.writes), count)
+
+    def test_untagged_draft_download_url_is_not_the_published_url(self):
+        # GitHub changes browser_download_url when the draft becomes public.
+        # Also accept the already-canonical form if GitHub returns it early.
+        for plan, ref in ((self.manual, None), (self.tag, (COMMIT, COMMIT))):
+            for canonical in (False, True):
+                with self.subTest(mode=plan.mode, canonical=canonical):
+                    api = FakeAPI(ref)
+                    if canonical:
+                        api.draft_url = api.public_url
+                    self.publish(plan, api, self.path, self.digest, COMMIT if ref else "")
+                    self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
+                    self.assertFalse(api.releases_list[1]["draft"])
+                    self.assertEqual(api.get("/releases/latest")["assets"][0]["browser_download_url"],
+                                     api.public_url)
+
+    def test_draft_asset_mismatch_never_publishes(self):
+        cases = [
+            ({"id": 102}, "asset ID mismatch"),
+            ({"id": True}, "asset ID mismatch"),
+            ({"name": "other.zip"}, "asset filename mismatch"),
+            ({"state": "new"}, "asset upload state mismatch"),
+            ({"size": self.path.stat().st_size + 1}, "asset size mismatch"),
+            ({"size": str(self.path.stat().st_size)}, "asset size mismatch"),
+            ({"digest": "sha256:" + "f" * 64}, "asset SHA-256 mismatch"),
+            ({"digest": None}, "asset SHA-256 mismatch"),
+        ]
+        for change, reason in cases:
+            with self.subTest(change=change):
+                api = FakeAPI()
+                api.draft_asset_changes = change
+                with self.assertRaisesRegex(ReleaseError, reason):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertTrue(api.releases_list[1]["draft"])
+                self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+
+    def test_upload_id_and_draft_release_mismatch_never_publish(self):
+        for bad_id in (None, 0, -1, True, "101"):
+            with self.subTest(upload_id=bad_id):
+                api = FakeAPI()
+                api.upload_changes = {"id": bad_id}
+                with self.assertRaisesRegex(ReleaseError, "Uploaded asset: invalid or missing ID"):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+        for changes, reason in (({"id": 3}, "release ID mismatch"),
+                                ({"draft": False}, "draft state mismatch"),
+                                ({"prerelease": True}, "prerelease state mismatch"),
+                                ({"name": "wrong"}, "release name mismatch"),
+                                ({"tag_name": "v.9.0.0"}, "tag name mismatch")):
+            with self.subTest(changes=changes):
+                api = FakeAPI()
+                api.bad_draft_release = changes
+                with self.assertRaisesRegex(ReleaseError, reason):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+        api = FakeAPI()
+        api.initial_extra_asset = True
+        with self.assertRaisesRegex(ReleaseError, "asset count mismatch"):
+            self.publish(self.manual, api, self.path, self.digest, "")
+        self.assertEqual(api.writes, [("POST", "/git/refs"), ("POST", "/releases")])
+        api = FakeAPI()
+        api.draft_extra_asset = True
+        with self.assertRaisesRegex(ReleaseError, "asset count mismatch"):
+            self.publish(self.manual, api, self.path, self.digest, "")
+        self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+
+    def test_public_and_latest_asset_must_match_after_patch(self):
+        # After a successful PATCH a mismatch is a failed verification, not a
+        # rollback or retry. The real Release must never be modified again.
+        for attr in ("published_asset_changes", "latest_asset_changes"):
+            for change, reason in (({"browser_download_url": "https://github.com/dj-kata/sdvx_helper/releases/download/untagged-test/sdvx_helper.zip"},
+                                    "asset browser_download_url mismatch"),
+                                   ({"browser_download_url": "https://example.invalid/sdvx_helper.zip"},
+                                    "asset browser_download_url mismatch"),
+                                   ({"id": 102}, "asset ID mismatch"),
+                                   ({"size": 0}, "asset size mismatch"),
+                                   ({"state": "new"}, "asset upload state mismatch"),
+                                   ({"name": "changed.zip"}, "asset filename mismatch"),
+                                   ({"digest": None}, "asset SHA-256 mismatch")):
+                with self.subTest(phase=attr, change=change):
+                    api = FakeAPI()
+                    setattr(api, attr, change)
+                    with self.assertRaisesRegex(ReleaseError, reason):
+                        self.publish(self.manual, api, self.path, self.digest, "")
+                    self.assertFalse(api.releases_list[1]["draft"])
+                    self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
+                    self.assertEqual(len(api.writes), 4)
+        for attr in ("public_extra_asset", "latest_missing_asset"):
+            with self.subTest(phase=attr):
+                api = FakeAPI()
+                setattr(api, attr, True)
+                with self.assertRaisesRegex(ReleaseError, "asset count mismatch"):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
+        api = FakeAPI()
+        api.bad_published_release = {"id": 3}
+        with self.assertRaisesRegex(ReleaseError, "release ID mismatch"):
+            self.publish(self.manual, api, self.path, self.digest, "")
+        self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
 
     def test_verify_only_has_no_mutations(self):
         api = FakeAPI()
@@ -589,11 +737,11 @@ class VersionedNotesTests(unittest.TestCase):
         plan = self.plan(commit_git(self.git))
         root = Path(__file__).resolve().parents[1]
         event = self.root / "event.json"
-        event.write_text("{}", encoding="utf-8")
+        event.write_text(json.dumps({"inputs": {"mode": "正式リリース"}}), encoding="utf-8")
         out = self.root / "outputs"
         env = dict(os.environ, PYTHONPATH=str(root), GITHUB_EVENT_PATH=str(event),
                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
-                   GITHUB_SHA=plan.commit, GITHUB_OUTPUT=str(out), PUBLISH_REQUESTED="true")
+                   GITHUB_SHA=plan.commit, GITHUB_OUTPUT=str(out), PYTHONUTF8="1")
         env.pop("GH_TOKEN", None)
         # No token or API access: this must fail with the Markdown reason first.
         result = subprocess.run([sys.executable, "-B", "-m", "misc.release_windows", "plan"],
@@ -644,7 +792,7 @@ class NotesPublicationTests(unittest.TestCase):
             for event, ref in (("pull_request", "refs/pull/1/merge"),
                                ("push", "refs/heads/main"),
                                ("workflow_dispatch", "refs/heads/main")):
-                os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, PUBLISH_REQUESTED="false")
+                os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
                 event_file.write_text("{}", encoding="utf-8")
                 with patch.object(release, "GitHub", side_effect=AssertionError("unexpected API")) as api:
                     result = run("plan")
@@ -652,12 +800,12 @@ class NotesPublicationTests(unittest.TestCase):
                 self.assertIn("mode=verify", result)
                 self.assertIn("notes_digest=" + notes_hash, result)
             for mode, event, ref, requested, payload in (
-                ("manual", "workflow_dispatch", "refs/heads/main", "true", {}),
+                ("manual", "workflow_dispatch", "refs/heads/main", "true", {"inputs": {"mode": "正式リリース"}}),
                 ("tag", "push", f"refs/tags/{VERSION}", "false", tag_event(after=commit)),
             ):
                 with self.subTest(mode=mode):
                     event_file.write_text(json.dumps(payload), encoding="utf-8")
-                    os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, PUBLISH_REQUESTED=requested)
+                    os.environ.update(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
                     api = FakeAPI(None if mode == "manual" else (commit, commit), commit=commit)
                     with patch.object(release, "GitHub", return_value=api):
                         planned = dict(line.split("=", 1) for line in run("plan").splitlines())

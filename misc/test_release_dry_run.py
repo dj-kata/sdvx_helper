@@ -2,6 +2,7 @@
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import os
+import json
 from pathlib import Path
 import subprocess
 from hashlib import sha256
@@ -22,43 +23,60 @@ REPO = Path(__file__).resolve().parents[1]
 
 class DryRunTests(unittest.TestCase):
     def test_manual_main_only_and_never_publish(self):
-        for event, ref, publish in (("workflow_dispatch", "refs/heads/other", False),
-                                    ("workflow_dispatch", "refs/heads/main", True),
-                                    ("push", "refs/tags/" + fixtures.VERSION, False),
-                                    ("push", "refs/heads/main", False),
-                                    ("pull_request", "refs/pull/1/merge", False)):
-            with self.subTest(event=event, ref=ref), self.assertRaises(release.ReleaseError):
-                release.plan_for(event, ref, {}, publish, fixtures.COMMIT, fixtures.VERSION,
-                                 dry_run=True)
-        plan = release.plan_for("workflow_dispatch", "refs/heads/main", {}, False,
-                                fixtures.COMMIT, fixtures.VERSION, dry_run=True)
+        for event, ref in (("workflow_dispatch", "refs/heads/other"),
+                           ("push", "refs/tags/" + fixtures.VERSION),
+                           ("push", "refs/heads/main"),
+                           ("pull_request", "refs/pull/1/merge")):
+            for mode in ("Dry Run", "正式リリース"):
+                with self.subTest(event=event, ref=ref, mode=mode), self.assertRaises(release.ReleaseError):
+                    release.plan_for(event, ref, {"inputs": {"mode": mode}},
+                                     fixtures.COMMIT, fixtures.VERSION)
+        plan = release.plan_for("workflow_dispatch", "refs/heads/main",
+                                {"inputs": {"mode": "Dry Run"}}, fixtures.COMMIT, fixtures.VERSION)
         self.assertFalse(plan.publishing)
         with self.assertRaises(release.ReleaseError):
             release.publish(plan, None, None, "0" * 64, "", None, None)
 
-    def test_four_dispatch_inputs_and_nonboolean_inputs(self):
-        for publish, dry, mode in ((False, False, "verify"),
-                                   (False, True, "dry-run"),
-                                   (True, False, "manual")):
-            plan = release.plan_for("workflow_dispatch", "refs/heads/main", {},
-                                    publish, fixtures.COMMIT, fixtures.VERSION, dry_run=dry)
+    def test_dispatch_choice_and_default(self):
+        for inputs, mode in (({"mode": "通常ビルド"}, "verify"),
+                             ({"mode": "Dry Run"}, "dry-run"),
+                             ({"mode": "正式リリース"}, "manual"), ({}, "verify")):
+            plan = release.plan_for("workflow_dispatch", "refs/heads/main", {"inputs": inputs},
+                                    fixtures.COMMIT, fixtures.VERSION)
             self.assertEqual(plan.mode, mode)
-        for publish, dry in ((True, True), ("false", False), (False, "false")):
-            with self.assertRaises(release.ReleaseError):
-                release.plan_for("workflow_dispatch", "refs/heads/main", {},
-                                 publish, fixtures.COMMIT, fixtures.VERSION, dry_run=dry)
-        for value in ("yes", "TRUE", "0", "", "true\n"):
-            with patch.dict(os.environ, {"DRY_RUN_REQUESTED": value}):
-                with self.assertRaisesRegex(release.ReleaseError, "Invalid boolean input"):
-                    release.boolean_input("DRY_RUN_REQUESTED")
+        plan = release.plan_for("workflow_dispatch", "refs/heads/feature", {},
+                                fixtures.COMMIT, fixtures.VERSION)
+        self.assertEqual(plan.mode, "verify")
+
+    def test_invalid_or_legacy_inputs_fail_closed(self):
+        cases = [{"mode": value} for value in ("", "dry run", "正式リリース ", "manual", "true",
+                                              "unknown", True, False, None, [], {})]
+        cases += [{"publish": False}, {"dry_run": False}, {"publish": True, "dry_run": True},
+                  {"mode": "正式リリース", "publish": False},
+                  {"mode": "Dry Run", "dry_run": True}, None, [], "正式リリース"]
+        for value in cases:
+            with self.subTest(input=value), self.assertRaises(release.ReleaseError):
+                release.plan_for("workflow_dispatch", "refs/heads/main", {"inputs": value},
+                                 fixtures.COMMIT, fixtures.VERSION)
+        for key in ("PUBLISH_REQUESTED", "DRY_RUN_REQUESTED"):
+            for value in ("false", "true", ""):
+                with patch.dict(os.environ, {key: value}):
+                    with self.assertRaisesRegex(release.ReleaseError, "legacy boolean"):
+                        release.environment_plan()
 
     def test_workflow_guards(self):
         wf = (REPO / ".github/workflows/bundled-calibration.yml").read_text(encoding="utf-8")
-        self.assertIn("DRY_RUN_REQUESTED: ${{ inputs.dry_run || false }}", wf.split("Windows fixed-dependency")[0])
+        self.assertIn("type: choice", wf)
+        self.assertIn("default: '通常ビルド'", wf)
+        self.assertIn("- '通常ビルド'\n          - 'Dry Run'\n          - '正式リリース'", wf)
+        self.assertNotIn("inputs.publish", wf)
+        self.assertNotIn("inputs.dry_run", wf)
         stage = wf.split("id: portal", 1)[1].split("- name: Require", 1)[0]
+        self.assertIn("success() &&", stage)
         self.assertIn("github.ref == 'refs/heads/main'", stage)
-        self.assertIn("!inputs.publish && inputs.dry_run && steps.plan.outputs.mode == 'dry-run'", stage)
-        self.assertIn("inputs.publish && !inputs.dry_run", stage)
+        self.assertIn("inputs.mode == 'Dry Run' && steps.plan.outputs.mode == 'dry-run'", stage)
+        self.assertIn("inputs.mode == '正式リリース' && steps.plan.outputs.mode == 'manual'", stage)
+        self.assertIn("github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag'", stage)
         self.assertIn("misc.release_windows dry-run", stage)
         self.assertIn("& $python -B -m misc.release_windows dry-run", stage)
         prep = wf.split("Prepare isolated dry-run dependencies without Portal value", 1)[1].split("id: portal", 1)[0]
@@ -68,9 +86,23 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("secrets." + KEY, stage)
         self.assertEqual(wf.count("secrets." + KEY), 1)
         upload = wf.split("- uses: actions/upload-artifact@", 1)[1].split("with:", 1)[0]
-        self.assertIn("!inputs.dry_run && steps.plan.outputs.mode != 'dry-run'", upload)
+        self.assertIn("success() && inputs.mode != 'Dry Run'", upload)
         self.assertIn("steps.package.outcome == 'success'", upload)
-        self.assertIn("success() && !inputs.dry_run", wf.split("publish-windows:", 1)[1])
+        self.assertIn("steps.plan.outputs.mode == 'verify'", upload)
+        self.assertIn("steps.plan.outputs.mode == 'manual'", upload)
+        self.assertIn("steps.plan.outputs.mode == 'tag'", upload)
+        package = wf.split("- name: Package and verify the Windows distribution", 1)[1].split("id: artifact", 1)[0]
+        self.assertIn("success() && inputs.mode != 'Dry Run'", package)
+        self.assertIn("steps.plan.outputs.mode == 'verify'", package)
+        self.assertIn("steps.plan.outputs.mode == 'manual'", package)
+        self.assertIn("steps.plan.outputs.mode == 'tag'", package)
+        publish = wf.split("publish-windows:", 1)[1]
+        self.assertIn("success() &&", publish)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.mode == '正式リリース'", publish)
+        self.assertIn("needs.windows-regular-package.outputs.mode == 'manual'", publish)
+        self.assertIn("needs.windows-regular-package.outputs.mode == 'tag'", publish)
+        self.assertIn("contents: write", publish)
+        self.assertIn("group: sdvx-helper-windows-release", publish)
 
     def exercise(self, failure=None):
         with tempfile.TemporaryDirectory() as directory:
@@ -81,7 +113,7 @@ class DryRunTests(unittest.TestCase):
             notes = fixtures.write_notes(work)
             commit = fixtures.commit_git(fixtures.init_git(work))
             event, output = root / "event.json", root / "out"
-            event.write_text("{}", encoding="utf-8")
+            event.write_text(json.dumps({"inputs": {"mode": "Dry Run"}}), encoding="utf-8")
             self.path = root / release.ARCHIVE
             fixtures.PublicationTests.make_zip(self, missing=f"{release.ROOT}/{CLIENT_FILE}")
             with ZipFile(self.path) as z:
@@ -131,7 +163,6 @@ class DryRunTests(unittest.TestCase):
             env = dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
                        GITHUB_REF="refs/heads/main", GITHUB_SHA=commit,
                        GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output),
-                       DRY_RUN_REQUESTED="true", PUBLISH_REQUESTED="false",
                        RUNNER_TEMP=str(runner), EXPECTED_NOTES_DIGEST=release.sha256(notes.read_bytes()).hexdigest())
             env.pop(KEY, None)
             stream = StringIO()

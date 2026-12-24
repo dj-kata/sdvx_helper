@@ -142,17 +142,31 @@ def check_notes(plan, notes, expected_digest):
             f"{plan.version}: {notes_path(plan)}: verified Markdown SHA-256 mismatch")
 
 
-def plan_for(event_name, ref, event, publish_requested, commit, version, *, dry_run=False):
+MANUAL_MODES = {"通常ビルド": "verify", "Dry Run": "dry-run", "正式リリース": "manual"}
+
+
+def plan_for(event_name, ref, event, commit, version):
     require(SHA.fullmatch(commit), "invalid checked-out commit")
     require(FORMAL.fullmatch(version), "not a formal version")
-    require(type(publish_requested) is bool and type(dry_run) is bool, "invalid release input")
-    require(event_name == "workflow_dispatch" or not (publish_requested or dry_run),
-            "manual inputs require workflow_dispatch")
-    if dry_run:
-        require(not publish_requested, "publish and dry_run are mutually exclusive")
-        require(event_name == "workflow_dispatch" and ref == "refs/heads/main",
-                "Portal dry run requires manual dispatch on main")
-        return Plan("dry-run", commit, version)
+    require(isinstance(event, dict), "invalid workflow event")
+    require(event_name in {"push", "pull_request", "workflow_dispatch"},
+            "unexpected workflow event")
+    inputs = event.get("inputs", {})
+    require(isinstance(inputs, dict), "invalid workflow inputs")
+    if event_name == "workflow_dispatch":
+        # Only absence receives the safe default. Empty/null/unknown values
+        # and old boolean keys (even false) are rejected, never coerced.
+        require(inputs.keys() <= {"mode"}, "unexpected or legacy manual inputs")
+        selected = inputs.get("mode", "通常ビルド")
+        require(isinstance(selected, str) and selected in MANUAL_MODES,
+                "invalid manual mode")
+        mode = MANUAL_MODES[selected]
+        if mode == "dry-run":
+            require(ref == "refs/heads/main", "Portal dry run requires manual dispatch on main")
+        elif mode == "manual":
+            require(ref == "refs/heads/main", "select main for manual publishing")
+        return Plan(mode, commit, version)
+    require(not inputs, "manual inputs require workflow_dispatch")
     if event_name == "push" and ref.startswith("refs/tags/"):
         require(event.get("ref") == ref and event.get("created") is True
                 and event.get("deleted") is False and event.get("forced") is False,
@@ -161,11 +175,6 @@ def plan_for(event_name, ref, event, publish_requested, commit, version, *, dry_
         after = event.get("after", "")
         require(SHA.fullmatch(after) and after != "0" * 40, "invalid push SHA")
         return Plan("tag", commit, version, after)
-    if event_name == "workflow_dispatch" and publish_requested:
-        require(ref == "refs/heads/main", "select main for manual publishing")
-        return Plan("manual", commit, version)
-    require(event_name in {"push", "pull_request", "workflow_dispatch"},
-            "unexpected workflow event")
     return Plan("verify", commit, version)
 
 
@@ -413,26 +422,47 @@ def dry_run(plan, notes, value):
 
 
 def checked_release(release, draft_id, plan, notes, *, draft):
-    require(release["id"] == draft_id and release["draft"] is draft
-            and not release["prerelease"] and release["tag_name"] == plan.version
-            and release.get("name") == plan.version,
-            "release metadata changed")
+    phase = "Draft Release" if draft else "Published Release"
+    require(isinstance(release, dict), f"{phase}: invalid response")
+    require(type(release.get("id")) is int and release["id"] == draft_id,
+            f"{phase}: release ID mismatch")
+    require(release.get("draft") is draft, f"{phase}: draft state mismatch")
+    require(release.get("prerelease") is False, f"{phase}: prerelease state mismatch")
+    require(release.get("tag_name") == plan.version, f"{phase}: tag name mismatch")
+    require(release.get("name") == plan.version, f"{phase}: release name mismatch")
     require(release.get("body") == notes.body,
             f"{plan.version}: {notes_path(plan)}: Release body differs from committed Markdown")
 
 
-def checked_asset(api, draft_id, plan, path, digest, notes):
-    release = api.get(f"/releases/{draft_id}")
-    checked_release(release, draft_id, plan, notes, draft=True)
-    assets = release["assets"]
-    require(len(assets) == 1, "draft must contain exactly one uploaded asset")
+def response_id(response, kind):
+    require(isinstance(response, dict) and type(response.get("id")) is int
+            and response["id"] > 0, f"{kind}: invalid or missing ID")
+    return response["id"]
+
+
+def checked_asset(api, release, draft_id, asset_id, plan, path, digest, notes, *, draft):
+    checked_release(release, draft_id, plan, notes, draft=draft)
+    phase = "Draft asset" if draft else "Published asset"
+    assets = release.get("assets")
+    require(isinstance(assets, list) and len(assets) == 1,
+            f"{phase}: asset count mismatch (expected exactly one)")
     asset = assets[0]
-    require(asset["name"] == ARCHIVE and asset["state"] == "uploaded"
-            and asset["size"] == path.stat().st_size and asset.get("digest") == "sha256:" + digest
-            and asset.get("browser_download_url") ==
-            f"https://github.com/{api.repo}/releases/download/{plan.version}/{ARCHIVE}",
-            "uploaded asset name/state/size/SHA-256 mismatch")
-    require(package_digest(path, plan.version) == digest, "local ZIP digest changed")
+    require(isinstance(asset, dict), f"{phase}: invalid asset response")
+    require(type(asset.get("id")) is int and asset["id"] == asset_id,
+            f"{phase}: asset ID mismatch")
+    require(asset.get("name") == ARCHIVE, f"{phase}: asset filename mismatch")
+    require(asset.get("state") == "uploaded", f"{phase}: asset upload state mismatch")
+    require(type(asset.get("size")) is int and asset["size"] == path.stat().st_size,
+            f"{phase}: asset size mismatch")
+    require(asset.get("digest") == "sha256:" + digest, f"{phase}: asset SHA-256 mismatch")
+    # Drafts may use a GitHub-generated untagged-* URL. It is not used for
+    # downloading or identity; the release/asset IDs and digest bind the ZIP.
+    # Only the published URL is stable and must match the updater's contract.
+    if not draft:
+        require(asset.get("browser_download_url") ==
+                f"https://github.com/{api.repo}/releases/download/{plan.version}/{ARCHIVE}",
+                f"{phase}: asset browser_download_url mismatch")
+    require(package_digest(path, plan.version) == digest, "local ZIP SHA-256 changed")
 
 
 def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
@@ -456,35 +486,40 @@ def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
         "name": plan.version, "draft": True, "prerelease": False,
         "body": notes.body, "generate_release_notes": False, "make_latest": "false",
     })
-    draft_id = int(draft["id"])
-    require(draft["draft"] and draft["tag_name"] == plan.version, "unexpected draft response")
+    draft_id = response_id(draft, "Draft Release")
+    checked_release(draft, draft_id, plan, notes, draft=True)
     print("Created draft release ID", draft_id, flush=True)
-    checked_release(api.get(f"/releases/{draft_id}"), draft_id, plan, notes, draft=True)
-    api.request("POST", f"/releases/{draft_id}/assets?name={ARCHIVE}", archive=path)
+    initial = api.get(f"/releases/{draft_id}")
+    checked_release(initial, draft_id, plan, notes, draft=True)
+    require(initial.get("assets") == [], "Draft Release: asset count mismatch (expected zero before upload)")
+    uploaded = api.request("POST", f"/releases/{draft_id}/assets?name={ARCHIVE}", archive=path)
+    asset_id = response_id(uploaded, "Uploaded asset")
     # Global workflow concurrency serializes both paths and all versions.
     # Re-read remote state and the actual uploaded asset immediately before
     # switching the draft to public. Never overwrite or delete on failure.
     check_remote(plan, api, expected_tag=tag_object, own_draft=draft_id)
-    checked_asset(api, draft_id, plan, path, digest, notes)
+    checked_asset(api, api.get(f"/releases/{draft_id}"), draft_id, asset_id,
+                  plan, path, digest, notes, draft=True)
     published = api.request("PATCH", f"/releases/{draft_id}",
                             payload={"draft": False, "make_latest": "true"})
     checked_release(published, draft_id, plan, notes, draft=False)
-    latest = api.get("/releases/latest")
-    checked_release(latest, draft_id, plan, notes, draft=False)
+    # Re-fetch the now-public release and Latest. Confirm the exact same asset,
+    # digest and canonical URL in both; PATCH response alone is insufficient.
+    checked_asset(api, api.get(f"/releases/{draft_id}"), draft_id, asset_id,
+                  plan, path, digest, notes, draft=False)
+    checked_asset(api, api.get("/releases/latest"), draft_id, asset_id,
+                  plan, path, digest, notes, draft=False)
     print("Published", plan.version, "SHA-256", digest, flush=True)
 
 
-def boolean_input(name):
-    value = os.environ.get(name, "false")
-    require(value in {"true", "false"}, f"Invalid boolean input: {name}")
-    return value == "true"
-
-
 def environment_plan():
+    require(not ({"PUBLISH_REQUESTED", "DRY_RUN_REQUESTED"} & os.environ.keys()),
+            "legacy boolean environment inputs are not supported")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     event_sha = os.environ["GITHUB_SHA"]
     require(SHA.fullmatch(event_sha), "invalid GitHub SHA")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    require(isinstance(event, dict), "invalid workflow event")
     # Annotated tag events may describe the tag object rather than its
     # commit. The remote peel is also required by check_remote.
     require(sha == event_sha or (os.environ["GITHUB_EVENT_NAME"] == "push"
@@ -494,8 +529,7 @@ def environment_plan():
     require(version_text(Path("version.txt").read_bytes()) == version,
             "working version.txt differs from the triggering commit")
     return plan_for(os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"], event,
-                    boolean_input("PUBLISH_REQUESTED"), sha, version,
-                    dry_run=boolean_input("DRY_RUN_REQUESTED"))
+                    sha, version)
 
 
 def output(**values):
