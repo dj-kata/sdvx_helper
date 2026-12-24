@@ -511,17 +511,14 @@ class PortalManager:
 
         full_csv = payload_str + '\r\n' + f'{now},{cnt},{checksum}'
 
-        os.makedirs('out', exist_ok=True)
+        # Each request owns immutable bytes; the multipart filename stays v1-compatible.
         csv_path = 'out/portal_payload.csv'
-        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(full_csv)
+        file_binary = full_csv.encode('utf-8')
 
         # ── ポータルへ送信 ────────────────────────────────────────────────────
         try:
             header = {'X-Auth-Token': self.token}
             url    = PORTAL_URL + '/api/v1/import/scores'
-            with open(csv_path, 'rb') as f:
-                file_binary = f.read()
             files = {'regist_score': (csv_path, file_binary)}
             res   = requests.post(url, files=files, headers=header, timeout=10)
             logger.info(f'portal upload: status={res.status_code}')
@@ -601,15 +598,12 @@ class PortalManager:
 
         full_csv = payload_str + '\r\n' + f'{now},1,{checksum}'
 
-        os.makedirs('out', exist_ok=True)
+        # Each request owns immutable bytes; the multipart filename stays v1-compatible.
         csv_path = 'out/portal_modify.csv'
-        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(full_csv)
+        file_binary = full_csv.encode('utf-8')
 
         try:
             url   = PORTAL_URL + '/api/v1/import/modify'
-            with open(csv_path, 'rb') as f:
-                file_binary = f.read()
             files = {'modify': (csv_path, file_binary)}
             res = requests.post(url, files=files,
                                 headers={'X-Auth-Token': self.token}, timeout=5,

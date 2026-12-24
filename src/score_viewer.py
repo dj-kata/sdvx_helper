@@ -635,9 +635,6 @@ class ScoreViewer(QMainWindow):
         self._portal_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._portal_table.setAlternatingRowColors(True)
         self._portal_table.setMinimumHeight(120)
-        self._portal_table.itemSelectionChanged.connect(
-            lambda: self._portal_del_btn.setEnabled(bool(self._portal_table.selectedItems()))
-        )
         v.addWidget(self._portal_table)
 
         del_row = QHBoxLayout()
@@ -645,6 +642,7 @@ class ScoreViewer(QMainWindow):
         self._portal_del_btn = QPushButton("選択を削除")
         self._portal_del_btn.setEnabled(False)
         self._portal_del_btn.clicked.connect(self._delete_portal_entry)
+        self._portal_table.itemSelectionChanged.connect(self._refresh_portal_delete_button)
         del_row.addWidget(self._portal_del_btn)
         v.addLayout(del_row)
 
@@ -1324,50 +1322,66 @@ class ScoreViewer(QMainWindow):
             self._portal_table.setSortingEnabled(True)
             self._portal_del_btn.setEnabled(False)
 
+    def _refresh_portal_delete_button(self):
+        self._portal_del_btn.setEnabled(
+            self._pending_delete_entry is None and self._delete_worker is None
+            and bool(self._portal_table.selectedItems())
+        )
+
     def _delete_portal_entry(self):
         """選択したportal送信済みエントリを削除（バックグラウンドスレッドで通信）"""
+        if self._pending_delete_entry is not None or self._delete_worker is not None:
+            return
         sel = self._portal_table.selectedItems()
         if not sel:
             return
-        row      = self._portal_table.row(sel[0])
+        row = self._portal_table.row(sel[0])
         rev_item = self._portal_table.item(row, 0)
-        entry    = rev_item.data(Qt.UserRole + 1) if rev_item else None
+        entry = rev_item.data(Qt.UserRole + 1) if rev_item else None
         if entry is None:
             return
 
-        reply = QMessageBox.question(
-            self, '確認',
-            f'portal上のこのスコアを削除しますか？\n'
-            f'Rev.{entry.revision}  {entry.music_id}  {entry.difficulty}\n'
-            f'Score: {entry.score}  Lamp: {entry.lamp}',
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
-
-        # revision == -1 はリビジョン未記録のエントリ: API コールなしでローカルのみ削除
-        if entry.revision == -1:
-            mng = self.portal_manager._get_mng()
-            mng.delete(entry.revision, entry.music_id, entry.difficulty)
-            mng.save()
-            self._show_portal_uploads(self._selected_title, self._selected_diff)
-            return
-
-        if not self.portal_manager or not self.portal_manager.token:
-            QMessageBox.warning(self, 'エラー', 'portal トークンが未設定です')
-            return
-
-        # 通信中は削除ボタンを無効化してフリーズを防ぐ
+        # Capture the target before entering the confirmation dialog's event loop.
         self._pending_delete_entry = entry
-        self._portal_del_btn.setEnabled(False)
-        self._portal_del_btn.setText("削除中...")
+        self._refresh_portal_delete_button()
+        try:
+            reply = QMessageBox.question(
+                self, '確認',
+                f'portal上のこのスコアを削除しますか？\n'
+                f'Rev.{entry.revision}  {entry.music_id}  {entry.difficulty}\n'
+                f'Score: {entry.score}  Lamp: {entry.lamp}',
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
 
-        # ワーカーを main thread に置いたまま Python スレッドで非同期実行
-        self._delete_worker = _PortalDeleteWorker(self)
-        self._delete_worker.done.connect(self._on_portal_delete_result)
-        self._delete_worker.start(
-            self.portal_manager, entry.revision, entry.music_id, entry.difficulty
-        )
+            # revision == -1 はリビジョン未記録: APIコールなしでローカルのみ削除
+            if entry.revision == -1:
+                mng = self.portal_manager._get_mng()
+                mng.delete(entry.revision, entry.music_id, entry.difficulty)
+                mng.save()
+                self._show_portal_uploads(self._selected_title, self._selected_diff)
+                return
+
+            if not self.portal_manager or not self.portal_manager.token:
+                QMessageBox.warning(self, 'エラー', 'portal トークンが未設定です')
+                return
+
+            self._portal_del_btn.setText("削除中...")
+            try:
+                self._delete_worker = _PortalDeleteWorker(self)
+                self._delete_worker.done.connect(self._on_portal_delete_result)
+                self._delete_worker.start(
+                    self.portal_manager, entry.revision, entry.music_id, entry.difficulty
+                )
+            except Exception:
+                self._delete_worker = None
+                self._portal_del_btn.setText("選択を削除")
+                QMessageBox.warning(self, '警告', 'Portal削除処理を開始できませんでした。')
+        finally:
+            if self._delete_worker is None:
+                self._pending_delete_entry = None
+                self._refresh_portal_delete_button()
 
     def _on_portal_delete_result(self, res):
         """portal削除スレッド完了時のコールバック（メインスレッドで呼ばれる）"""
@@ -1384,7 +1398,7 @@ class ScoreViewer(QMainWindow):
             QMessageBox.warning(self, '警告',
                 f'Portalでの削除に失敗しました（HTTP {res.status_code}）。送信履歴は保持しました。')
         # 選択状態に応じてボタン有効化
-        self._portal_del_btn.setEnabled(bool(self._portal_table.selectedItems()))
+        self._refresh_portal_delete_button()
 
     # ── 編集パネル ────────────────────────────────────────────────────────────
 
