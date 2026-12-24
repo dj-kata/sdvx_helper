@@ -422,26 +422,47 @@ def dry_run(plan, notes, value):
 
 
 def checked_release(release, draft_id, plan, notes, *, draft):
-    require(release["id"] == draft_id and release["draft"] is draft
-            and not release["prerelease"] and release["tag_name"] == plan.version
-            and release.get("name") == plan.version,
-            "release metadata changed")
+    phase = "Draft Release" if draft else "Published Release"
+    require(isinstance(release, dict), f"{phase}: invalid response")
+    require(type(release.get("id")) is int and release["id"] == draft_id,
+            f"{phase}: release ID mismatch")
+    require(release.get("draft") is draft, f"{phase}: draft state mismatch")
+    require(release.get("prerelease") is False, f"{phase}: prerelease state mismatch")
+    require(release.get("tag_name") == plan.version, f"{phase}: tag name mismatch")
+    require(release.get("name") == plan.version, f"{phase}: release name mismatch")
     require(release.get("body") == notes.body,
             f"{plan.version}: {notes_path(plan)}: Release body differs from committed Markdown")
 
 
-def checked_asset(api, draft_id, plan, path, digest, notes):
-    release = api.get(f"/releases/{draft_id}")
-    checked_release(release, draft_id, plan, notes, draft=True)
-    assets = release["assets"]
-    require(len(assets) == 1, "draft must contain exactly one uploaded asset")
+def response_id(response, kind):
+    require(isinstance(response, dict) and type(response.get("id")) is int
+            and response["id"] > 0, f"{kind}: invalid or missing ID")
+    return response["id"]
+
+
+def checked_asset(api, release, draft_id, asset_id, plan, path, digest, notes, *, draft):
+    checked_release(release, draft_id, plan, notes, draft=draft)
+    phase = "Draft asset" if draft else "Published asset"
+    assets = release.get("assets")
+    require(isinstance(assets, list) and len(assets) == 1,
+            f"{phase}: asset count mismatch (expected exactly one)")
     asset = assets[0]
-    require(asset["name"] == ARCHIVE and asset["state"] == "uploaded"
-            and asset["size"] == path.stat().st_size and asset.get("digest") == "sha256:" + digest
-            and asset.get("browser_download_url") ==
-            f"https://github.com/{api.repo}/releases/download/{plan.version}/{ARCHIVE}",
-            "uploaded asset name/state/size/SHA-256 mismatch")
-    require(package_digest(path, plan.version) == digest, "local ZIP digest changed")
+    require(isinstance(asset, dict), f"{phase}: invalid asset response")
+    require(type(asset.get("id")) is int and asset["id"] == asset_id,
+            f"{phase}: asset ID mismatch")
+    require(asset.get("name") == ARCHIVE, f"{phase}: asset filename mismatch")
+    require(asset.get("state") == "uploaded", f"{phase}: asset upload state mismatch")
+    require(type(asset.get("size")) is int and asset["size"] == path.stat().st_size,
+            f"{phase}: asset size mismatch")
+    require(asset.get("digest") == "sha256:" + digest, f"{phase}: asset SHA-256 mismatch")
+    # Drafts may use a GitHub-generated untagged-* URL. It is not used for
+    # downloading or identity; the release/asset IDs and digest bind the ZIP.
+    # Only the published URL is stable and must match the updater's contract.
+    if not draft:
+        require(asset.get("browser_download_url") ==
+                f"https://github.com/{api.repo}/releases/download/{plan.version}/{ARCHIVE}",
+                f"{phase}: asset browser_download_url mismatch")
+    require(package_digest(path, plan.version) == digest, "local ZIP SHA-256 changed")
 
 
 def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
@@ -465,21 +486,29 @@ def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
         "name": plan.version, "draft": True, "prerelease": False,
         "body": notes.body, "generate_release_notes": False, "make_latest": "false",
     })
-    draft_id = int(draft["id"])
-    require(draft["draft"] and draft["tag_name"] == plan.version, "unexpected draft response")
+    draft_id = response_id(draft, "Draft Release")
+    checked_release(draft, draft_id, plan, notes, draft=True)
     print("Created draft release ID", draft_id, flush=True)
-    checked_release(api.get(f"/releases/{draft_id}"), draft_id, plan, notes, draft=True)
-    api.request("POST", f"/releases/{draft_id}/assets?name={ARCHIVE}", archive=path)
+    initial = api.get(f"/releases/{draft_id}")
+    checked_release(initial, draft_id, plan, notes, draft=True)
+    require(initial.get("assets") == [], "Draft Release: asset count mismatch (expected zero before upload)")
+    uploaded = api.request("POST", f"/releases/{draft_id}/assets?name={ARCHIVE}", archive=path)
+    asset_id = response_id(uploaded, "Uploaded asset")
     # Global workflow concurrency serializes both paths and all versions.
     # Re-read remote state and the actual uploaded asset immediately before
     # switching the draft to public. Never overwrite or delete on failure.
     check_remote(plan, api, expected_tag=tag_object, own_draft=draft_id)
-    checked_asset(api, draft_id, plan, path, digest, notes)
+    checked_asset(api, api.get(f"/releases/{draft_id}"), draft_id, asset_id,
+                  plan, path, digest, notes, draft=True)
     published = api.request("PATCH", f"/releases/{draft_id}",
                             payload={"draft": False, "make_latest": "true"})
     checked_release(published, draft_id, plan, notes, draft=False)
-    latest = api.get("/releases/latest")
-    checked_release(latest, draft_id, plan, notes, draft=False)
+    # Re-fetch the now-public release and Latest. Confirm the exact same asset,
+    # digest and canonical URL in both; PATCH response alone is insufficient.
+    checked_asset(api, api.get(f"/releases/{draft_id}"), draft_id, asset_id,
+                  plan, path, digest, notes, draft=False)
+    checked_asset(api, api.get("/releases/latest"), draft_id, asset_id,
+                  plan, path, digest, notes, draft=False)
     print("Published", plan.version, "SHA-256", digest, flush=True)
 
 

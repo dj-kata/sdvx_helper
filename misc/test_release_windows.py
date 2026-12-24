@@ -76,6 +76,18 @@ class FakeAPI:
         self.newer_on_upload = False
         self.change_body_on_create = False
         self.change_body_on_upload = False
+        self.draft_url = f"https://github.com/{self.repo}/releases/download/untagged-1e8bbb3a908c3bf49693/{ARCHIVE}"
+        self.public_url = f"https://github.com/{self.repo}/releases/download/{VERSION}/{ARCHIVE}"
+        self.upload_changes = {}
+        self.draft_asset_changes = {}
+        self.published_asset_changes = {}
+        self.latest_asset_changes = {}
+        self.draft_extra_asset = False
+        self.initial_extra_asset = False
+        self.public_extra_asset = False
+        self.latest_missing_asset = False
+        self.bad_draft_release = {}
+        self.bad_published_release = {}
 
     def tag(self, _tag):
         return self.ref
@@ -89,9 +101,26 @@ class FakeAPI:
         if path == f"/compare/{self.commit}...{MAIN}":
             return {"status": self.status}
         if path == "/releases/2":
-            return self.releases_list[1]
+            result = self.releases_list[1]
+            if result["draft"] and result["assets"]:
+                assets = [dict(asset, **self.draft_asset_changes) for asset in result["assets"]]
+                if self.draft_extra_asset:
+                    assets.append(dict(assets[0], id=999))
+                return dict(result, assets=assets, **self.bad_draft_release)
+            if not result["draft"]:
+                assets = [dict(asset, **self.published_asset_changes) for asset in result["assets"]]
+                if self.public_extra_asset:
+                    assets.append(dict(assets[0], id=999))
+                return dict(result, assets=assets, **self.bad_published_release)
+            if self.initial_extra_asset:
+                return dict(result, assets=[{"id": 999}])
+            return result
         if path == "/releases/latest":
-            return self.releases_list[1] if not self.releases_list[1]["draft"] else self.releases_list[0]
+            if self.releases_list[1]["draft"]:
+                return self.releases_list[0]
+            result = self.releases_list[1]
+            return dict(result, assets=[] if self.latest_missing_asset else
+                        [dict(asset, **self.latest_asset_changes) for asset in result["assets"]])
         raise AssertionError(path)
 
     def request(self, method, path, *, payload=None, archive=None):
@@ -118,19 +147,20 @@ class FakeAPI:
                 raise ReleaseError("mock upload failure")
             assert archive.name == ARCHIVE
             self.releases_list[1]["assets"] = [
-                {"name": archive.name, "state": "uploaded", "size": archive.stat().st_size,
+                {"id": 101, "name": archive.name, "state": "uploaded", "size": archive.stat().st_size,
                  "digest": "sha256:" + ("0" * 64 if self.bad_digest else sha256(archive.read_bytes()).hexdigest()),
-                 "browser_download_url": f"https://github.com/{self.repo}/releases/download/{VERSION}/{ARCHIVE}"}]
+                 "browser_download_url": self.draft_url}]
             if self.change_body_on_upload:
                 self.releases_list[1]["body"] += "\nchanged"
             if self.move_on_upload:
                 self.ref = (MAIN, MAIN)
             if self.newer_on_upload:
                 self.releases_list.append({"id": 3, "tag_name": "v.2.4.0", "draft": False, "prerelease": False})
-            return self.releases_list[1]["assets"][0]
+            return dict(self.releases_list[1]["assets"][0], **self.upload_changes)
         if path == "/releases/2" and method == "PATCH":
             assert payload == {"draft": False, "make_latest": "true"}
             self.releases_list[1].update(payload)
+            self.releases_list[1]["assets"][0]["browser_download_url"] = self.public_url
             return self.releases_list[1]
         raise AssertionError((method, path))
 
@@ -433,6 +463,105 @@ class PublicationTests(unittest.TestCase):
                 with self.assertRaises(ReleaseError):
                     self.publish(plan, api, self.path, self.digest, tag_object)
                 self.assertEqual(len(api.writes), count)
+
+    def test_untagged_draft_download_url_is_not_the_published_url(self):
+        # GitHub changes browser_download_url when the draft becomes public.
+        # Also accept the already-canonical form if GitHub returns it early.
+        for plan, ref in ((self.manual, None), (self.tag, (COMMIT, COMMIT))):
+            for canonical in (False, True):
+                with self.subTest(mode=plan.mode, canonical=canonical):
+                    api = FakeAPI(ref)
+                    if canonical:
+                        api.draft_url = api.public_url
+                    self.publish(plan, api, self.path, self.digest, COMMIT if ref else "")
+                    self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
+                    self.assertFalse(api.releases_list[1]["draft"])
+                    self.assertEqual(api.get("/releases/latest")["assets"][0]["browser_download_url"],
+                                     api.public_url)
+
+    def test_draft_asset_mismatch_never_publishes(self):
+        cases = [
+            ({"id": 102}, "asset ID mismatch"),
+            ({"id": True}, "asset ID mismatch"),
+            ({"name": "other.zip"}, "asset filename mismatch"),
+            ({"state": "new"}, "asset upload state mismatch"),
+            ({"size": self.path.stat().st_size + 1}, "asset size mismatch"),
+            ({"size": str(self.path.stat().st_size)}, "asset size mismatch"),
+            ({"digest": "sha256:" + "f" * 64}, "asset SHA-256 mismatch"),
+            ({"digest": None}, "asset SHA-256 mismatch"),
+        ]
+        for change, reason in cases:
+            with self.subTest(change=change):
+                api = FakeAPI()
+                api.draft_asset_changes = change
+                with self.assertRaisesRegex(ReleaseError, reason):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertTrue(api.releases_list[1]["draft"])
+                self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+
+    def test_upload_id_and_draft_release_mismatch_never_publish(self):
+        for bad_id in (None, 0, -1, True, "101"):
+            with self.subTest(upload_id=bad_id):
+                api = FakeAPI()
+                api.upload_changes = {"id": bad_id}
+                with self.assertRaisesRegex(ReleaseError, "Uploaded asset: invalid or missing ID"):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+        for changes, reason in (({"id": 3}, "release ID mismatch"),
+                                ({"draft": False}, "draft state mismatch"),
+                                ({"prerelease": True}, "prerelease state mismatch"),
+                                ({"name": "wrong"}, "release name mismatch"),
+                                ({"tag_name": "v.9.0.0"}, "tag name mismatch")):
+            with self.subTest(changes=changes):
+                api = FakeAPI()
+                api.bad_draft_release = changes
+                with self.assertRaisesRegex(ReleaseError, reason):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+        api = FakeAPI()
+        api.initial_extra_asset = True
+        with self.assertRaisesRegex(ReleaseError, "asset count mismatch"):
+            self.publish(self.manual, api, self.path, self.digest, "")
+        self.assertEqual(api.writes, [("POST", "/git/refs"), ("POST", "/releases")])
+        api = FakeAPI()
+        api.draft_extra_asset = True
+        with self.assertRaisesRegex(ReleaseError, "asset count mismatch"):
+            self.publish(self.manual, api, self.path, self.digest, "")
+        self.assertNotIn(("PATCH", "/releases/2"), api.writes)
+
+    def test_public_and_latest_asset_must_match_after_patch(self):
+        # After a successful PATCH a mismatch is a failed verification, not a
+        # rollback or retry. The real Release must never be modified again.
+        for attr in ("published_asset_changes", "latest_asset_changes"):
+            for change, reason in (({"browser_download_url": "https://github.com/dj-kata/sdvx_helper/releases/download/untagged-test/sdvx_helper.zip"},
+                                    "asset browser_download_url mismatch"),
+                                   ({"browser_download_url": "https://example.invalid/sdvx_helper.zip"},
+                                    "asset browser_download_url mismatch"),
+                                   ({"id": 102}, "asset ID mismatch"),
+                                   ({"size": 0}, "asset size mismatch"),
+                                   ({"state": "new"}, "asset upload state mismatch"),
+                                   ({"name": "changed.zip"}, "asset filename mismatch"),
+                                   ({"digest": None}, "asset SHA-256 mismatch")):
+                with self.subTest(phase=attr, change=change):
+                    api = FakeAPI()
+                    setattr(api, attr, change)
+                    with self.assertRaisesRegex(ReleaseError, reason):
+                        self.publish(self.manual, api, self.path, self.digest, "")
+                    self.assertFalse(api.releases_list[1]["draft"])
+                    self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
+                    self.assertEqual(len(api.writes), 4)
+        for attr in ("public_extra_asset", "latest_missing_asset"):
+            with self.subTest(phase=attr):
+                api = FakeAPI()
+                setattr(api, attr, True)
+                with self.assertRaisesRegex(ReleaseError, "asset count mismatch"):
+                    self.publish(self.manual, api, self.path, self.digest, "")
+                self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
+        api = FakeAPI()
+        api.bad_published_release = {"id": 3}
+        with self.assertRaisesRegex(ReleaseError, "release ID mismatch"):
+            self.publish(self.manual, api, self.path, self.digest, "")
+        self.assertEqual(api.writes[-1], ("PATCH", "/releases/2"))
 
     def test_verify_only_has_no_mutations(self):
         api = FakeAPI()
