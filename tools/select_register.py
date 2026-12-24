@@ -96,46 +96,47 @@ def publish(output, data, ledger, history, header, charts):
     journal.unlink()
 
 
+def scan_capture(folder, root):
+    """Read one capture exactly as PR1 does, without registration writes."""
+    files = sorted(folder.glob("*.png"))
+    digest = capture_digest((path.name, path.read_bytes()) for path in files)
+    source = folder.relative_to(root).as_posix()
+    row = {
+        "status": "pending",
+        "source": source,
+        "digest": digest,
+        "missing_titles": [
+            n
+            for n in ("title.png", "title_right.png")
+            if not (folder / n).is_file()
+        ],
+    }
+    try:
+        with Image.open(folder / "jacket.png") as image:
+            if image.format != "PNG":
+                raise ValueError("expected PNG")
+            row["hash"] = registration_hash(image)
+        meta = folder / "meta.json"
+        if meta.exists():
+            flags = read(meta)
+            require(isinstance(flags, dict), "invalid meta")
+            if (
+                any(
+                    flags.get(k)
+                    for k in ("transition", "switching", "in_transition")
+                )
+                or flags.get("stable") is False
+            ):
+                raise ValueError("transition")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        row["error"] = str(exc)
+        row.pop("hash", None)
+    return row
+
+
 def scan(root, work):
-    rows = []
-    for folder in sorted(root.rglob("chart_*")):
-        if not folder.is_dir():
-            continue
-        files = sorted(folder.glob("*.png"))
-        digest = capture_digest((path.name, path.read_bytes()) for path in files)
-        source = folder.relative_to(root).as_posix()
-        row = {
-            "status": "pending",
-            "source": source,
-            "digest": digest,
-            "missing_titles": [
-                n
-                for n in ("title.png", "title_right.png")
-                if not (folder / n).is_file()
-            ],
-        }
-        try:
-            with Image.open(folder / "jacket.png") as image:
-                if image.format != "PNG":
-                    raise ValueError("expected PNG")
-                row["hash"] = registration_hash(image)
-            meta = folder / "meta.json"
-            if meta.exists():
-                flags = read(meta)
-                require(isinstance(flags, dict), "invalid meta")
-                if (
-                    any(
-                        flags.get(k)
-                        for k in ("transition", "switching", "in_transition")
-                    )
-                    or flags.get("stable") is False
-                ):
-                    raise ValueError("transition")
-        except (OSError, ValueError, Image.DecompressionBombError) as exc:
-            row["error"] = str(exc)
-            row.pop("hash", None)
-        rows.append(row)
-    return rows
+    return [scan_capture(folder, root) for folder in sorted(root.rglob("chart_*"))
+            if folder.is_dir()]
 
 
 def render_review(root, work, rows, errors, counts):

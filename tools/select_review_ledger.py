@@ -14,7 +14,8 @@ import re
 
 from src.select_addon import exception_errors, parse, require, validate, valid_hash
 from tools.select_propose import MAX_JSON_BYTES, REPO, overlap, read_bytes, safe_path
-from tools.select_register import add_group
+from tools.select_register import add_group, scan_capture
+from tools.select_review_inputs import _registration_safe_root
 
 
 def _same_json(left, right):
@@ -133,6 +134,9 @@ def _verify_registration(inputs, decisions, exported, registration):
             add_group(groups, name, group)
     require(_same_json(groups, addon["exceptions"]), "registered exceptions differ from expected")
 
+    # PR1's scanner follows links; verify the input tree before reusing its
+    # read-only per-capture classifier. PR4 input revalidation already ran.
+    _registration_safe_root(inputs.root)
     records = {}
     for capture in review["captures"]:
         source = capture["source"]
@@ -140,18 +144,26 @@ def _verify_registration(inputs, decisions, exported, registration):
         r = rows[source]
         require(capture["digest"] == r["digest"], "registration capture changed")
         d = exported.get(source)
-        if r.get("hash16") is not None:
-            # PR4 keeps a diagnostic hash even for a transition capture.
-            # PR1 deliberately removes the hash after its metadata check.
-            # Only that corresponding, excluded row may lack the hash.
-            if r["status"] == "invalid" and r.get("invalid") is True and "transition" in r.get("reasons", ()):
-                require("hash" not in capture and capture.get("error") == "transition"
-                        and source not in local_sources
-                        and (d is None or d["status"] != "approved"),
-                        "invalid transition registration exclusion")
-            else:
-                require(capture.get("hash") == r["hash16"] and "error" not in capture,
-                        "registration jacket hash changed")
+        if r["status"] == "invalid" or r.get("invalid") or r.get("hash16") is None:
+            # PR4 can omit its diagnostic hash when any required image is
+            # missing. PR1 hashes the jacket alone *before* reading metadata,
+            # so use its actual read-only scan for these rows (including errors
+            # that precede transition). Never infer PR1's verdict from hash16.
+            folder = safe_path(inputs.root / source)
+            require(folder.is_dir() and r["digest"] is not None,
+                    "unreadable registration capture")
+            expected = scan_capture(folder, inputs.root)
+            require(expected["digest"] == r["digest"]
+                    and all((field in capture) == (field in expected)
+                            and _same_json(capture.get(field), expected.get(field))
+                            for field in ("hash", "error", "missing_titles")),
+                    "registration capture exclusion or jacket differs from current input")
+            require(source not in local_sources
+                    and (d is None or d["status"] != "approved"),
+                    "invalid registration capture cannot be approved")
+        else:
+            require(capture.get("hash") == r["hash16"] and "error" not in capture,
+                    "registration jacket hash changed")
         expected_status = "exception" if source in local_sources else d["status"] if d else "pending"
         require(capture["status"] == expected_status
                 and capture.get("key") == (d["key"] if d else None)
