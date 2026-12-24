@@ -12,6 +12,8 @@ on:
   pull_request:
     paths:
       - 'version.txt'
+      - 'release-notes/**'
+      - '.gitattributes'
       - 'sdvx_helper.pyw'
       - 'setup.py'
       - 'Makefile'
@@ -45,6 +47,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag_object: ${{ steps.plan.outputs.tag_object }}
       digest: ${{ steps.package.outputs.digest }}
+      notes_digest: ${{ steps.package.outputs.notes_digest }}
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: '1'
@@ -93,6 +96,7 @@ jobs:
         id: package
         env:
           PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}
         shell: pwsh
         run: |
           $app = Join-Path $env:RUNNER_TEMP 'regular-package/sdvx_helper'
@@ -143,4 +147,5 @@ jobs:
           EXPECTED_VERSION: ${{ needs.windows-regular-package.outputs.version }}
           EXPECTED_TAG_OBJECT: ${{ needs.windows-regular-package.outputs.tag_object }}
           EXPECTED_DIGEST: ${{ needs.windows-regular-package.outputs.digest }}
+          EXPECTED_NOTES_DIGEST: ${{ needs.windows-regular-package.outputs.notes_digest }}
         run: python3 -B -m misc.release_windows publish --archive release/sdvx_helper.zip
