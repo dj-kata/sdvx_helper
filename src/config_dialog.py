@@ -303,7 +303,10 @@ class _PortalUploadAllWorker(QThread):
                 ) or 'no data or token not set'
                 self.result_ready.emit(False, detail)
             elif res.status_code == 200:
-                self.result_ready.emit(True, '')
+                if getattr(res, "portal_history_saved", True) is False:
+                    self.result_ready.emit(True, 'Portalでの送信は成功しましたが、ローカルの送信履歴を保存できませんでした。再送せずPortalの状態をご確認ください。')
+                else:
+                    self.result_ready.emit(True, '')
             else:
                 self.result_ready.emit(False, f'HTTP {res.status_code}')
         except Exception as e:
@@ -1116,11 +1119,7 @@ class ConfigDialog(QDialog):
         try:
             imported = load_uploaded_scores_from_path(uploaded_path)
             mng = ManageUploadedScores()
-            added = mng.merge(imported)
-            if added > 0:
-                mng.save()
-                if self.portal_manager is not None:
-                    self.portal_manager._uploaded_scores_mng = mng
+            added = mng.merge_and_save(imported)
             QMessageBox.information(
                 self,
                 self.ui.message.completed_title,
@@ -1173,7 +1172,7 @@ class ConfigDialog(QDialog):
     def _on_portal_upload_finished(self, success: bool, detail: str):
         self._portal_upload_btn.setEnabled(True)
         if success:
-            self._portal_status_label.setText(self.ui.portal.upload_status_ok)
+            self._portal_status_label.setText(detail or self.ui.portal.upload_status_ok)
         else:
             self._portal_status_label.setText(
                 self.ui.portal.upload_status_error.format(detail=detail)

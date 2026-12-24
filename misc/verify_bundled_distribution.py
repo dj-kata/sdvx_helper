@@ -13,16 +13,48 @@ import tempfile
 import time
 from zipfile import ZipFile
 
+from src.portal_distribution import CLIENT_FILE, MAX_SIZE, decode_client, encode_client
 from src.play_calibration_resource import BUNDLED_PROFILE_NAME, BUNDLED_PROFILE_SHA256
 
 DENIED = re.compile(r"^\.env($|\.)|^(?:portal_secret|params_secret|credentials|credentials_encrypted|jacket_webhooks)\.|^config\.json$|\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$|\.(?:log|jsonl)$", re.I)
 
 
-def inspect_members(z, depth=0):
+def portal_patterns(z, required):
+    member = f"sdvx_helper/{CLIENT_FILE}"
+    copies = [entry for entry in z.infolist() if entry.filename == member]
+    if not copies and required is False:
+        return ()
+    if required is False or len(copies) != 1 or copies[0].file_size > MAX_SIZE:
+        raise ValueError("Unexpected or missing Portal resource")
+    value = decode_client(z.read(copies[0]))
+    return tuple(value.encode(fmt) for fmt in ("utf-8", "utf-16-le", "utf-16-be"))
+
+
+def reject_plaintext(z, entry, patterns):
+    # A match may straddle a read boundary. Do not print offending strings/paths.
+    overlap = max(map(len, patterns)) - 1
+    tail = b""
+    with z.open(entry) as stream:
+        while chunk := stream.read(1024 * 1024):
+            data = tail + chunk
+            if any(pattern in data for pattern in patterns):
+                raise ValueError("Plaintext Portal value in distribution")
+            tail = data[-overlap:] if overlap else b""
+
+
+def inspect_members(z, depth=0, patterns=()):
     members = []
+    if any(pattern in z.comment for pattern in patterns):
+        raise ValueError("Plaintext Portal value in ZIP comment")
     for entry in z.infolist():
         name = PurePosixPath(entry.filename.replace("\\", "/"))
         assert not name.is_absolute() and ".." not in name.parts and not any(":" in p for p in name.parts)
+        if name.name.casefold() == CLIENT_FILE.casefold():
+            if depth or entry.filename != f"sdvx_helper/{CLIENT_FILE}":
+                raise ValueError("Unexpected Portal resource path")
+        if any(pattern in entry.filename.encode() or pattern in entry.comment or pattern in entry.extra
+               for pattern in patterns):
+            raise ValueError("Plaintext Portal value in ZIP metadata")
         if entry.is_dir():
             continue
         assert not DENIED.search(name.name), "unexpected private file name"
@@ -30,18 +62,21 @@ def inspect_members(z, depth=0):
         assert name.name.casefold() not in {"s2b-r9.json", "s2b-r26.json", "validation-profile.json", "validation-revision.txt"}
         assert not (depth and name.name.casefold() == BUNDLED_PROFILE_NAME.casefold()), "nested calibration copy"
         members.append(str(name))
-        if depth < 2 and name.suffix.casefold() == ".zip":
+        if patterns:
+            reject_plaintext(z, entry, patterns)
+        if name.suffix.casefold() == ".zip":
+            assert depth < 2, "unexpected ZIP nesting depth"
             assert entry.file_size <= 512 * 2**20
             with ZipFile(io.BytesIO(z.read(entry))) as nested:
-                inspect_members(nested, depth + 1)
+                inspect_members(nested, depth + 1, patterns)
     assert len(members) == len(set(n.casefold() for n in members))
     assert z.testzip() is None
     return members
 
 
-def inspect(path):
+def inspect(path, *, portal_required=False):
     with ZipFile(path) as z:
-        members = inspect_members(z)
+        members = inspect_members(z, patterns=portal_patterns(z, portal_required))
         standard = f"sdvx_helper/{BUNDLED_PROFILE_NAME}"
         assert [m for m in members if m.endswith("/" + BUNDLED_PROFILE_NAME)] == [standard]
         assert sha256(z.read(standard)).hexdigest() == BUNDLED_PROFILE_SHA256
@@ -56,7 +91,7 @@ def inspect(path):
           f"CRC and private-path checks passed (including nested ZIPs). ZIP SHA-256={digest}")
 
 
-def smoke(zip_path, unrelated=False):
+def smoke(zip_path, unrelated=False, cleanup_case=None):
     from websockets.sync.client import connect
 
     with tempfile.TemporaryDirectory(prefix="sdvx-standard-") as tmp:
@@ -66,8 +101,39 @@ def smoke(zip_path, unrelated=False):
         with ZipFile(zip_path) as z:
             z.extractall(install)
         app = install / "sdvx_helper"
+        # Synthetic cases only on a verification archive with no resource.
+        # Never materialize a real bundled value as a plaintext legacy file.
+        client = app / CLIENT_FILE
+        if cleanup_case is not None and client.exists():
+            raise ValueError("Cleanup fixtures require a verify-only package")
+        if cleanup_case is None and not client.exists():
+            cleanup_case = "matching" if unrelated else "absent"
         work = root / "別 作業" if unrelated else app
         work.mkdir(exist_ok=True)
+        legacy = app / "portal_secret.txt"
+        expected_legacy = None
+        expected_resource = None
+        if cleanup_case is not None:
+            fixture = "smoke-test-only-portal-value"
+            old = fixture.encode() + b"\r\n"
+            if cleanup_case in ("matching", "different"):
+                expected_resource = encode_client(fixture)
+                if cleanup_case == "different":
+                    old = b"other-synthetic-legacy-value"
+            elif cleanup_case == "invalid":
+                expected_resource = b"invalid-synthetic-resource"
+            elif cleanup_case != "absent":
+                raise ValueError("Unknown cleanup fixture")
+            if expected_resource is not None:
+                client.write_bytes(expected_resource)
+            legacy.write_bytes(old)
+            if cleanup_case != "matching":
+                expected_legacy = old
+            protected = app / "portal_secret.txt.bak"
+            protected.write_bytes(old)
+            if unrelated:
+                cwd_legacy = work / legacy.name
+                cwd_legacy.write_bytes(old)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -81,6 +147,7 @@ def smoke(zip_path, unrelated=False):
         env = os.environ.copy()
         for key in ("SDVX_PLAY_SCORE_CALIBRATION", "SDVX_PLAY_SCORE_DIAGNOSTICS", "SDVX_CAPTURE_DIAGNOSTICS", "SDVXH_SELECT_MODE"):
             env.pop(key, None)
+        env.pop("maya2_key", None)
         # No real update/download or Portal connection during this synthetic smoke.
         env.update(QT_QPA_PLATFORM="offscreen", HTTPS_PROXY="http://127.0.0.1:1",
                    HTTP_PROXY="http://127.0.0.1:1", ALL_PROXY="http://127.0.0.1:1",
@@ -102,6 +169,27 @@ def smoke(zip_path, unrelated=False):
             text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
             assert connected, f"normal executable did not expose play endpoint (unrelated_cwd={unrelated}, exit={proc.poll()})"
             assert f"[bundled] loaded SHA-256={BUNDLED_PROFILE_SHA256}" in text
+            if cleanup_case is not None:
+                if expected_legacy is None:
+                    assert not legacy.exists(), "duplicate legacy file remains"
+                else:
+                    assert legacy.read_bytes() == expected_legacy, "nonmatching legacy file changed"
+                if expected_resource is None:
+                    assert not client.exists(), "absent bundled resource created"
+                else:
+                    assert client.read_bytes() == expected_resource, "bundled client changed"
+                assert protected.read_bytes() == old, "backup legacy file changed"
+                if unrelated:
+                    assert cwd_legacy.read_bytes() == old, "other working directory changed"
+                print(f"Frozen Portal legacy cleanup: {cleanup_case} passed")
+            if client.exists():
+                portal_log = (work / "log/portal_manager.log").read_text(encoding="utf-8", errors="replace")
+                if cleanup_case == "invalid":
+                    assert "Portal client resource invalid" in portal_log
+                    assert "Portal client resource loaded" not in portal_log
+                else:
+                    assert "Portal client resource loaded" in portal_log, "frozen Portal resource was not loaded"
+                    print("Frozen Portal client resource loaded (value not logged)")
             print(f"Normal exe started; play subscribed; [bundled] hash matched; unrelated_cwd={unrelated}")
         finally:
             if proc.poll() is None:
@@ -117,6 +205,11 @@ def check_update_copy(zip_path):
     """
     with ZipFile(zip_path) as archive:
         profile = archive.read(f"sdvx_helper/{BUNDLED_PROFILE_NAME}")
+        # Verification artifacts deliberately omit the resource. Use synthetic
+        # bytes for the isolated updater-copy check, never for the artifact.
+        resource_path = f"sdvx_helper/{CLIENT_FILE}"
+        client = (archive.read(resource_path) if resource_path in archive.namelist()
+                  else encode_client("synthetic-copy-test-portal-value"))
     for old_profile in (None, b"old-package-profile"):
         with tempfile.TemporaryDirectory(prefix="sdvx-update-copy-") as tmp:
             root = Path(tmp)
@@ -128,6 +221,10 @@ def check_update_copy(zip_path):
             (dest / "version.txt").write_text("old")
             if old_profile is not None:
                 (dest / BUNDLED_PROFILE_NAME).write_bytes(old_profile)
+            (source / CLIENT_FILE).write_bytes(client)
+            legacy = dest / "portal_secret.txt"
+            legacy.write_bytes(b"synthetic-old-local-file")
+            (dest / CLIENT_FILE).write_bytes(encode_client("synthetic-old-resource"))
             personal = dest / "custom calibration.json"
             personal.write_bytes(b"dummy-user-calibration")
             # Same replacement options as src/update.py on #58. version.txt
@@ -138,8 +235,10 @@ def check_update_copy(zip_path):
             assert copied.returncode < 8, f"robocopy failure: {copied.returncode}"
             assert (dest / BUNDLED_PROFILE_NAME).read_bytes() == profile
             assert personal.read_bytes() == b"dummy-user-calibration"
+            assert (dest / CLIENT_FILE).read_bytes() == client
+            assert legacy.read_bytes() == b"synthetic-old-local-file"
             assert (dest / "version.txt").read_text() == "old"
-    print("Updater copy flags: old/absent standard replaced; separate external profile preserved")
+    print("Updater copy flags: standard and Portal resource replaced; external profile and legacy Portal file preserved")
 
 
 def main():
@@ -147,12 +246,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--portal-required", action="store_true",
+                        help="verify a formal package containing the distributable resource")
     args = parser.parse_args()
-    inspect(args.archive)
+    inspect(args.archive, portal_required=args.portal_required)
     if args.smoke:
         check_update_copy(args.archive)
         smoke(args.archive)
         smoke(args.archive, unrelated=True)
+        if not args.portal_required:
+            smoke(args.archive, unrelated=True, cleanup_case="different")
+            smoke(args.archive, unrelated=True, cleanup_case="invalid")
 
 
 if __name__ == "__main__":

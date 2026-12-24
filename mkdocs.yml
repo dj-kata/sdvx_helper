@@ -48,6 +48,7 @@ plugins:
             スコアビューワ・CSV・ライバル: Score Viewer, CSV imports and rivals
             開発者向けローカルAPI: Local Developer API
             ビルドと認証情報: Build and credentials
+            Windows正式版リリース: Windows stable releases
             更新情報: Updates
 
 markdown_extensions:
@@ -77,4 +78,5 @@ nav:
       - スコアビューワ・CSV・ライバル: scores.md
   - 開発者向けローカルAPI: developer-api.md
   - ビルドと認証情報: package-credentials.md
+  - Windows正式版リリース: release-maintainer.md
   - 更新情報: releases.md

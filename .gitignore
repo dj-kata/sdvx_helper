@@ -21,6 +21,7 @@ src/portal_secret.py
 src/credentials.py
 src/credentials_encrypted.py
 portal_secret.txt
+portal-client.dat
 out/*
 debug/*
 config.json

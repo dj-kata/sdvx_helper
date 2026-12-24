@@ -5,8 +5,10 @@ v1 (sdvxh_classes.py) の ManageUploadedScores / OneUploadedScore と互換形�
 """
 from __future__ import annotations
 
-import io
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import RLock
 import pickle
 import traceback
 from typing import List, Optional
@@ -16,6 +18,7 @@ from src.logger import get_logger
 logger = get_logger(__name__)
 
 UPLOADED_SCORE_PATH = 'out/uploaded_score.pkl'
+_HISTORY_LOCK = RLock()
 
 
 class OneUploadedScore:
@@ -62,6 +65,7 @@ class ManageUploadedScores:
 
     def __init__(self):
         self.scores: List[OneUploadedScore] = []
+        self._generation = None
         self.load()
 
     def push(self, data: OneUploadedScore) -> int:
@@ -103,29 +107,139 @@ class ManageUploadedScores:
             if s.music_id == music_id and s.revision == revision:
                 if difficulty is None or s.difficulty == difficulty:
                     self.scores.pop(i)
-                    logger.info(f'uploaded score deleted (id:{s.music_id}, diff:{s.difficulty}, rev:{s.revision})')
                     return True
         return False
 
-    def load(self):
+    @staticmethod
+    def _disk_generation():
         try:
-            with open(UPLOADED_SCORE_PATH, 'rb') as fp:
-                self.scores = _CompatUnpickler(fp).load()
-            logger.debug(f'uploaded_score.pkl loaded: {len(self.scores)} entries')
+            st = Path(UPLOADED_SCORE_PATH).stat()
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
         except FileNotFoundError:
-            self.scores = []
-        except Exception:
-            logger.warning(f'uploaded_score.pkl 読み込み失敗:\n{traceback.format_exc()}')
-            self.scores = []
+            return None
+
+    def _read_locked(self):
+        # Existing corrupt/unreadable data must never be replaced with an empty list.
+        generation = self._disk_generation()
+        scores = [] if generation is None else load_uploaded_scores_from_path(UPLOADED_SCORE_PATH)
+        if self._disk_generation() != generation:
+            raise OSError("Portal history changed during read")
+        self.scores = scores
+        self._generation = generation
+
+    def load(self):
+        with _HISTORY_LOCK:
+            try:
+                self._read_locked()
+            except Exception:
+                logger.warning(f'uploaded_score.pkl 読み込み失敗:\n{traceback.format_exc()}')
+                self.scores = []
+                self._generation = None
+
+    def snapshot(self):
+        """Read the current published snapshot, not a stale manager cache."""
+        with _HISTORY_LOCK:
+            try:
+                if self._disk_generation() != self._generation:
+                    self.load()
+            except OSError:
+                self.load()
+            return list(self.scores)
+
+    def _write_locked(self, scores):
+        target = Path(UPLOADED_SCORE_PATH)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode='wb', dir=target.parent,
+                                    prefix=target.name + '.', suffix='.tmp', delete=False) as fp:
+                temporary = Path(fp.name)
+                pickle.dump(scores, fp)
+                fp.flush()
+                os.fsync(fp.fileno())
+                st = os.fstat(fp.fileno())
+                generation = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            os.replace(temporary, target)
+            temporary = None
+            # The replacement is committed; subsequent metadata refresh is best-effort.
+            self.scores = scores
+            self._generation = generation
+            try:
+                self._generation = self._disk_generation()
+            except OSError:
+                pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning('Portal history temporary file cleanup failed')
 
     def save(self):
-        os.makedirs('out', exist_ok=True)
-        with open(UPLOADED_SCORE_PATH, 'wb') as fp:
-            pickle.dump(self.scores, fp)
-        logger.debug(f'uploaded_score.pkl saved: {len(self.scores)} entries')
+        """Compatibility for callers staging edits with push/merge/delete.
+
+        Reject a stale staged snapshot rather than overwriting another successful
+        commit. Production writes use the atomic update methods below.
+        """
+        with _HISTORY_LOCK:
+            try:
+                if self._disk_generation() != self._generation:
+                    raise OSError("Portal history snapshot is stale")
+                self._write_locked(list(self.scores))
+            except Exception:
+                self.load()
+                raise
+
+    def _update(self, operation):
+        """Apply a mutation to the latest disk snapshot under a process-wide lock."""
+        with _HISTORY_LOCK:
+            self._read_locked()
+            previous = self.scores
+            self.scores = list(previous)
+            try:
+                result = operation()
+                if self.scores != previous:
+                    self._write_locked(self.scores)
+                else:
+                    self.scores = previous
+            except Exception:
+                self.scores = previous
+                raise
+            return result
+
+    def append_and_save(self, scores):
+        return self._update(lambda: self.scores.extend(scores))
+
+    def merge_and_save(self, scores):
+        return self._update(lambda: self.merge(scores))
+
+    def delete_and_save(self, revision, music_id, difficulty=None):
+        return self._update(lambda: self.delete(revision, music_id, difficulty))
+
+    def delete_local_entry_and_save(self, entry: OneUploadedScore) -> bool:
+        """Rev.-1 の履歴だけを対象に、表示した1件と確実に一致する場合のみ削除する。"""
+        if entry.revision != -1:
+            raise ValueError("Local deletion requires a missing revision")
+
+        fields = ("revision", "music_id", "difficulty", "score", "exscore", "lamp", "uploaded_at")
+
+        def key(row):
+            return tuple(getattr(row, name, None) for name in fields)
+
+        selected = key(entry)
+
+        def remove_selected():
+            # 最新の履歴を読み直すため、画面の行番号やオブジェクトの同一性は使えない。
+            matches = [i for i, row in enumerate(self.scores) if key(row) == selected]
+            if len(matches) != 1:
+                return False
+            self.scores.pop(matches[0])
+            return True
+
+        return self._update(remove_selected)
 
     def get_by_revision(self, revision: int) -> List[OneUploadedScore]:
-        return [s for s in self.scores if s.revision == revision]
+        return [s for s in self.snapshot() if s.revision == revision]
 
 
 def load_uploaded_scores_from_path(path: str) -> List[OneUploadedScore]:

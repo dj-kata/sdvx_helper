@@ -1,21 +1,50 @@
 name: Bundled calibration
 on:
+  push:
+    branches: [main]
+    tags: ['v.*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a new formal Windows release from main (default: verify only)'
+        type: boolean
+        default: false
   pull_request:
     paths:
+      - 'version.txt'
       - 'sdvx_helper.pyw'
       - 'setup.py'
       - 'Makefile'
       - 'src/play_calibration_resource.py'
+      - 'src/portal_manager.py'
+      - 'src/portal_uploaded_scores.py'
+      - 'src/score_viewer.py'
+      - 'src/config_dialog.py'
+      - 'misc/test_portal*.py'
+      - 'src/portal_distribution.py'
+      - 'src/portal_cleanup.py'
+      - 'misc/test_portal_cleanup.py'
+      - 'misc/stage_portal_distribution.py'
+      - 'misc/test_portal_distribution.py'
+      - 'misc/test_build_no_credentials.py'
       - 'misc/calibration/**'
       - 'misc/test_bundled_calibration.py'
       - 'misc/verify_bundled_distribution.py'
+      - 'misc/release_windows.py'
+      - 'misc/test_release_windows.py'
       - '.github/workflows/bundled-calibration.yml'
 permissions:
   contents: read
 jobs:
   windows-regular-package:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 25
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      commit: ${{ steps.plan.outputs.commit }}
+      version: ${{ steps.plan.outputs.version }}
+      tag_object: ${{ steps.plan.outputs.tag_object }}
+      digest: ${{ steps.package.outputs.digest }}
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: '1'
@@ -27,6 +56,13 @@ jobs:
         with:
           version: '0.13.15'
           enable-cache: false
+      - name: Fix the release plan (read only)
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        shell: pwsh
+        run: uv run --isolated --no-project --python 3.12 python -B -m misc.release_windows plan
       - name: Windows fixed-dependency regressions
         shell: pwsh
         run: |
@@ -44,9 +80,25 @@ jobs:
           uv run --isolated --locked --no-env-file --python 3.12 python setup.py build_exe "--build-exe=$app"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Path "$app/lib/PySide6/Qt6WebEngine*.dll" -ErrorAction SilentlyContinue
+      - name: Stage the distributable Portal client value for formal releases only
+        if: >-
+          (github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish &&
+           github.ref == 'refs/heads/main' && steps.plan.outputs.mode == 'manual')
+        env:
+          SDVX_PORTAL_DISTRIBUTABLE_VALUE: ${{ secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE }}
+        shell: pwsh
+        run: uv run --isolated --no-project --no-env-file --python 3.12 python -B -m misc.stage_portal_distribution
+      - name: Package and verify the Windows distribution
+        id: package
+        env:
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'regular-package/sdvx_helper'
           $archive = Join-Path $env:RUNNER_TEMP 'sdvx_helper.zip'
           Compress-Archive -LiteralPath $app -DestinationPath $archive
-          uv run --isolated --locked --python 3.12 python -B -m misc.verify_bundled_distribution $archive --smoke
+          uv run --isolated --locked --python 3.12 python -B -m misc.release_windows verify --archive $archive --smoke
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PACKAGE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -55,3 +107,40 @@ jobs:
           path: ${{ env.PACKAGE_ARCHIVE }}
           if-no-files-found: error
           retention-days: 7
+
+  publish-windows:
+    name: Publish verified Windows ZIP
+    needs: windows-regular-package
+    if: >-
+      success() && ((github.event_name == 'push' && github.ref_type == 'tag' &&
+       needs.windows-regular-package.outputs.mode == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish &&
+       github.ref == 'refs/heads/main' &&
+       needs.windows-regular-package.outputs.mode == 'manual'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # One lock across both trigger paths AND all version numbers.
+    concurrency:
+      group: sdvx-helper-windows-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.windows-regular-package.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: sdvx-helper-regular-${{ github.sha }}
+          path: release
+      - name: Recheck and publish the exact tested ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          EXPECTED_MODE: ${{ needs.windows-regular-package.outputs.mode }}
+          EXPECTED_COMMIT: ${{ needs.windows-regular-package.outputs.commit }}
+          EXPECTED_VERSION: ${{ needs.windows-regular-package.outputs.version }}
+          EXPECTED_TAG_OBJECT: ${{ needs.windows-regular-package.outputs.tag_object }}
+          EXPECTED_DIGEST: ${{ needs.windows-regular-package.outputs.digest }}
+        run: python3 -B -m misc.release_windows publish --archive release/sdvx_helper.zip

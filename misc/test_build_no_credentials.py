@@ -76,6 +76,7 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
         for path in (
             "build/sdvx_helper_freeze/PORTAL_SECRET.TXT",
             "sdvx_helper/jacket_webhooks.env",
+            "sdvx_helper/portal-client.dat",
             "sdvx_helper/sdvx_helper.db",
             "resources/private/.env",
             "template/private/config.json",

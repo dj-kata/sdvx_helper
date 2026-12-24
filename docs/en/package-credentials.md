@@ -13,7 +13,28 @@ If the output directory already contains known credential or user data files,
 the build stops without deleting them. Use a fresh output directory to
 protect existing settings and databases.
 
-- If you need Portal integration and are authorized to use it, provide the
+Formal releases add `portal-client.dat` next to the executable after freezing.
+A format marker, CRC32 and Base64 keep the literal application value out of
+plain sight. The value is recoverable. CRC32 detects accidental damage only.
+Users configure their personal tokens at runtime. A corrupt resource disables
+signed requests. Frozen builds recheck the resource before signing each upload
+or deletion. Once detected in a process, a missing or damaged resource cannot
+fall back to legacy credentials. Restoring a valid resource permits requests
+again. Compatibility with older and validation builds initially lacking the
+resource remains. At startup the Windows release automatically removes a
+matching `portal_secret.txt` next to the executable, including manually placed
+copies. Missing or invalid bundled data leaves the old file untouched.
+See the [release procedure](release-maintainer.md).
+
+Portal uploads and deletions use request-specific CSV bytes. Local upload history
+is written to a temporary file before replacement. A successful remote request
+with a failed local history save is reported separately; check the Portal before
+retrying. Concurrent updates by separate app processes to the same history file
+are not supported. Deleting a Rev.-1 (missing revision) entry removes only the
+local history, without contacting the Portal. Deletion is cancelled if the
+selected entry cannot be uniquely identified.
+
+- For builds without the resource, authorized users can provide the
   credentials **at runtime** through environment variables, a local `.env`
   file in the working directory, or `portal_secret.txt` next to the executable.
   A validation build without credentials cannot test authenticated Portal calls.

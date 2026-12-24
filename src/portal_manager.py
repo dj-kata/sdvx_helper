@@ -12,6 +12,7 @@ import pickle
 import sys
 import traceback
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Optional
 
 try:
@@ -22,6 +23,8 @@ except ImportError:
 
 from src.classes import difficulty, clear_lamp
 from src.logger import get_logger
+from src.portal_distribution import (read_runtime_client, runtime_resource_lock,
+                                     runtime_resource_required)
 from src.portal_uploaded_scores import ManageUploadedScores, OneUploadedScore
 
 if TYPE_CHECKING:
@@ -76,7 +79,19 @@ def _read_secret_text(path: Path) -> str:
 
 
 def _resolve_hmac_key() -> str:
-    """HMAC署名キーを .env / exe隣接ファイル / 定数から解決する。"""
+    """正式配布版は旧版のファイルよりも同梱データを優先する。"""
+    if getattr(sys, 'frozen', False):
+        was_required = runtime_resource_required()
+        try:
+            value = read_runtime_client(Path(sys.executable).resolve().parent)
+        except (OSError, ValueError):
+            logger.warning('Portal client resource invalid; signed requests disabled')
+            return ''
+        if value is not None:
+            if not was_required:
+                logger.info('Portal client resource loaded')
+            return value
+
     _load_dotenv_once()
     key = os.environ.get(HMAC_KEY_ENV_NAME, '').strip()
     if key:
@@ -107,6 +122,16 @@ def _resolve_hmac_key() -> str:
 
 _HMAC_KEY = _resolve_hmac_key()
 
+
+def _signing_key_for_write() -> str:
+    """配布版では送信・削除の直前にもファイルの破損・消失を確認する。"""
+    if getattr(sys, 'frozen', False):
+        # Serialize resolution of the sticky resource requirement across workers.
+        with runtime_resource_lock:
+            return _resolve_hmac_key()
+    return _HMAC_KEY or _resolve_hmac_key()
+
+
 # v2 clear_lamp → portal ランプ文字列
 _LAMP_TO_PORTAL = {
     clear_lamp.noplay:  'PLAYED',
@@ -131,6 +156,7 @@ class PortalManager:
         self.token = token
         self.master_db: list = []
         self._uploaded_scores_mng: Optional[ManageUploadedScores] = None
+        self._history_init_lock = Lock()
         self.last_upload_error: str = ''
         if _HMAC_KEY:
             logger.info('PortalManager initialized (HMAC key OK)')
@@ -162,9 +188,10 @@ class PortalManager:
 
     def _get_mng(self) -> ManageUploadedScores:
         """ManageUploadedScores のキャッシュインスタンスを返す（初回のみロード）。"""
-        if self._uploaded_scores_mng is None:
-            self._uploaded_scores_mng = ManageUploadedScores()
-        return self._uploaded_scores_mng
+        with self._history_init_lock:
+            if self._uploaded_scores_mng is None:
+                self._uploaded_scores_mng = ManageUploadedScores()
+            return self._uploaded_scores_mng
 
     def update_token(self, token: str):
         self.token = token
@@ -465,13 +492,14 @@ class PortalManager:
         cnt = len(tmp)
 
         # HMAC チェックサム
-        key = _HMAC_KEY or _resolve_hmac_key()  # 起動後にファイルが置かれた場合も拾う
+        key = _signing_key_for_write()  # 起動後にファイルが置かれた場合も拾う
         if not key:
             self.last_upload_error = 'HMAC key not set'
             logger.warning(
-                'HMAC キー未設定のため portal 送信をスキップします。'
-                '.env の maya2_key、exe隣の portal_secret.txt、'
-                'または src.portal_secret.PORTAL_HMAC_KEY を設定してください。'
+                'HMAC キー未設定のため portal 送信をスキップします。' +
+                ('正式配布版は portal-client.dat を含む配布ZIPを再展開してください。'
+                 if getattr(sys, 'frozen', False) and runtime_resource_required() else
+                 '実行時の .env、環境変数、またはポータル設定ファイルを確認してください。')
             )
             return None
         checksum = hmac.new(key.encode('utf-8'),
@@ -480,17 +508,14 @@ class PortalManager:
 
         full_csv = payload_str + '\r\n' + f'{now},{cnt},{checksum}'
 
-        os.makedirs('out', exist_ok=True)
+        # Each request owns immutable bytes; the multipart filename stays v1-compatible.
         csv_path = 'out/portal_payload.csv'
-        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(full_csv)
+        file_binary = full_csv.encode('utf-8')
 
         # ── ポータルへ送信 ────────────────────────────────────────────────────
         try:
             header = {'X-Auth-Token': self.token}
             url    = PORTAL_URL + '/api/v1/import/scores'
-            with open(csv_path, 'rb') as f:
-                file_binary = f.read()
             files = {'regist_score': (csv_path, file_binary)}
             res   = requests.post(url, files=files, headers=header, timeout=10)
             logger.info(f'portal upload: status={res.status_code}')
@@ -502,8 +527,8 @@ class PortalManager:
                     revision = res.json().get('revision', -1)
                     logger.info(f'portal revision: {revision}')
                     mng = self._get_mng()
-                    for dat in tmp.values():
-                        mng.push(OneUploadedScore(
+                    mng.append_and_save([
+                        OneUploadedScore(
                             revision=revision,
                             music_id=dat['music_id'],
                             difficulty=dat['difficulty'],
@@ -511,10 +536,13 @@ class PortalManager:
                             exscore=dat['exscore'],
                             lamp=dat['lamp'],
                             uploaded_at=now,
-                        ))
-                    mng.save()
+                        ) for dat in tmp.values()
+                    ])
+                    res.portal_history_saved = True
                 except Exception:
-                    logger.warning(f'revision 記録失敗:\n{traceback.format_exc()}')
+                    res.portal_history_saved = False
+                    self.last_upload_error = 'Portal accepted upload; local history save failed'
+                    logger.warning('Portalで送信成功、ローカルの送信履歴を保存できませんでした')
 
             return res
         except Exception:
@@ -533,7 +561,7 @@ class PortalManager:
         music_id = music.get('music_id')
         cdiff    = chart.get('difficulty')
         mng = self._get_mng()
-        return [s for s in mng.scores if s.music_id == music_id and s.difficulty == cdiff]
+        return [s for s in mng.snapshot() if s.music_id == music_id and s.difficulty == cdiff]
 
     def delete_score(self, revision: int, music_id: str, cdiff: str) -> Optional[object]:
         """portal上のスコアを1件削除する。
@@ -543,6 +571,10 @@ class PortalManager:
         Returns:
             requests.Response or None
         """
+        # A missing revision identifies local history only, never a Portal score.
+        if revision == -1:
+            return None
+
         if not _REQUESTS_AVAILABLE:
             logger.warning('requests ライブラリが未インストールのためスキップ')
             return None
@@ -555,11 +587,13 @@ class PortalManager:
         lines = [str(revision), f'{music_id},{cdiff},,,,1']
         payload_str = '\r\n'.join(lines)
 
-        key = _HMAC_KEY or _resolve_hmac_key()
+        key = _signing_key_for_write()
         if not key:
             logger.warning(
-                'HMAC キー未設定のため portal 削除送信をスキップします。'
-                '.env に maya2_key を設定してください。'
+                'HMAC キー未設定のため portal 削除送信をスキップします。' +
+                ('正式配布版は portal-client.dat を含む配布ZIPを再展開してください。'
+                 if getattr(sys, 'frozen', False) and runtime_resource_required() else
+                 '実行時の .env、環境変数、またはポータル設定ファイルを確認してください。')
             )
             return None
         checksum = hmac.new(key.encode('utf-8'),
@@ -568,26 +602,26 @@ class PortalManager:
 
         full_csv = payload_str + '\r\n' + f'{now},1,{checksum}'
 
-        os.makedirs('out', exist_ok=True)
+        # Each request owns immutable bytes; the multipart filename stays v1-compatible.
         csv_path = 'out/portal_modify.csv'
-        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(full_csv)
+        file_binary = full_csv.encode('utf-8')
 
         try:
             url   = PORTAL_URL + '/api/v1/import/modify'
-            with open(csv_path, 'rb') as f:
-                file_binary = f.read()
             files = {'modify': (csv_path, file_binary)}
-            res   = requests.post(url, files=files,
-                                  headers={'X-Auth-Token': self.token}, timeout=5)
+            res = requests.post(url, files=files,
+                                headers={'X-Auth-Token': self.token}, timeout=5,
+                                allow_redirects=False)
             logger.info(f'portal delete: status={res.status_code}')
-            logger.debug(f'portal delete response: {res.text[:200]}')
-
-            # portal 側にリビジョンがなかった場合も含め、
-            # レスポンスに関わらずローカルの記録は常に削除する
-            mng = self._get_mng()
-            mng.delete(revision, music_id, cdiff)
-            mng.save()
+            if res.status_code == 200:
+                try:
+                    self._get_mng().delete_and_save(revision, music_id, cdiff)
+                    res.portal_history_saved = True
+                except Exception:
+                    # The remote outcome is known. Keep the history and return
+                    # the original response; never retry the delete automatically.
+                    res.portal_history_saved = False
+                    logger.warning('Portalで削除成功、ローカルの送信履歴を保存できませんでした')
 
             return res
         except Exception:
