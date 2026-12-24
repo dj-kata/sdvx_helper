@@ -23,6 +23,7 @@ PUC_WINDOW = 20.0
 PUC_FIRST_RETURN_LIMIT = 4.0
 PUC_ECHO_LIMIT = 0.5
 RESULT_RESUME = 1.0
+RETRY_FLASH_LIMIT = 0.5
 HEARTBEAT = 2.0
 DIFFICULTIES = {"novice": "NOV", "advanced": "ADV", "exhaust": "EXH", "maximum": "MXM"}
 RESULT_DISPLAYS = {"result": "score", "result_exscore": "ex_score"}
@@ -83,6 +84,7 @@ class _Completion:
     echo_end: float | None = None
     interlude: float | None = None
     finished: float | None = None
+    after_flash: bool = False
 
     @property
     def deadline(self):
@@ -109,6 +111,47 @@ class _Completion:
         elif self.last_blank > self.echo_start or sample > self.echo_start + PUC_ECHO_LIMIT:
             return False
         self.echo_end = sample
+        return True
+
+
+@dataclass
+class _RetryProbe:
+    """One unrecognized result flash. Never carry a play ID into a retry."""
+    chart: dict
+    generation: int
+    ceiling: tuple
+    departure: float
+    entered: float
+    started: float | None = None
+    start_sample: float | None = None
+    last_sample: float | None = None
+    previous: tuple | None = None
+    verified: bool = False
+
+    def observe(self, sample, mode, values, reading):
+        # The capture that triggered play can precede the decision timestamp.
+        # Only that exact fresh frame is admissible before started.
+        if reading is None or (sample < self.started and sample != self.start_sample):
+            return False
+        if self.last_sample is not None and not self.last_sample < sample < self.last_sample + FRAME_TIMEOUT:
+            return False
+        self.last_sample = sample
+        if self.previous is None:
+            if sample >= self.started + FRAME_TIMEOUT:
+                return False
+            # A fresh but unreadable HUD is not zero. Wait for the first
+            # actual pair within the original start window, not a later reset.
+            if (mode in (None, "score") and reading.score is None and reading.ex_score is None):
+                return True
+            if mode != "score" or values != (0, 0):
+                return False
+        elif mode != "score" or None in values:
+            return False
+        elif values != (0, 0) or self.previous != (0, 0):
+            if not all(a < b < cap for a, b, cap in zip(self.previous, values, self.ceiling)):
+                return False
+            self.verified = self.previous != (0, 0)
+        self.previous = values
         return True
 
 
@@ -144,7 +187,7 @@ class DeveloperApiState:
         self._play_gap_interrupted = False
         self._result = None
         self._mode_observed_at = None
-        self._last_frame_at = self._token = None
+        self._last_frame_at = self._token = self._fresh_frame_at = None
         self._capture_input_key = None
         self._live_generation = self._live_display = None
         self._live_values = (None, None)
@@ -225,6 +268,8 @@ class DeveloperApiState:
     def _reset_score_history(self):
         self._retry_evidence = self._resume_evidence = self._return_observation = None
         self._completion = self._completion_live = self._completion_chart = None
+        self._departure_at = self._completion_note = None
+        self._retry_probe = None
         self._accepted = [None, None]
         self._score_floor = [None, None]
         self._rejoin_ceiling = [None, None]
@@ -402,33 +447,52 @@ class DeveloperApiState:
         self._screen()
         return accepted
 
+    def _drop_completion(self, reason):
+        self._completion_note = reason
+        self._completion = None
+
+    def result_correlation_evidence(self, detected):
+        """Local diagnostic at read time, never part of an API envelope."""
+        if self._departure_at is None or self._result is None:
+            return None
+        def matches(index, key):
+            accepted = self._accepted[index]
+            value = detected.get(key)
+            return None if accepted is None or value is None else bool(accepted[0] == value)
+
+        return dict(elapsed_ms=round((self._mode_observed_at - self._departure_at) * 1000),
+                    late_candidate=self._result.late_completion is not None,
+                    discarded=self._completion_note,
+                    accepted_score_matches=matches(0, "score"),
+                    accepted_ex_matches=matches(1, "exscore"))
+
     def _observe_completion_return(self, reading, mode, generation, sample, now):
         candidate = self._completion
         if candidate is None:
             return
         if (candidate.return_at is None or candidate.returned
                 or generation != candidate.generation or reading is None):
-            self._completion = None
+            self._drop_completion("missing_or_invalid_sample")
             return
         first_stage = candidate.puc and candidate.interlude is None
         # Both R34 and stage two reject a readable HUD, even on a stale call.
         if not first_stage and (mode is not None or reading.score is not None or reading.ex_score is not None):
-            self._completion = None
+            self._drop_completion("unexpected_visible_hud")
             return
         previous = candidate.last_blank
         if first_stage and candidate.echo_end is not None:
             previous = max(previous, candidate.echo_end)
         if previous is not None and sample <= previous:
             if first_stage:
-                self._completion = None
+                self._drop_completion("reused_sample")
             return
         if ((previous is None and now - candidate.return_at >= FRAME_TIMEOUT)
                 or (previous is not None and sample - previous >= FRAME_TIMEOUT)):
-            self._completion = None
+            self._drop_completion("sample_gap")
             return
         if first_stage:
             if not candidate.observe_first_stage(reading, mode, sample):
-                self._completion = None
+                self._drop_completion("invalid_echo")
             return
         if previous is None:
             candidate.first_blank = sample
@@ -444,7 +508,7 @@ class DeveloperApiState:
                 self._completion_live = None
             return
         fields = (0, 1) if mode == "score" else (1,)
-        if (self._completion_chart is not None
+        if ((self._completion_chart is not None or self._retry_probe and self._retry_probe.verified)
                 and all(self._live_values[i] is not None and self._live_values[i] > 0
                         and self._rejoin_ceiling[i] is None and self._suspect[i] is None
                         and self._recovery[i] is None for i in fields)):
@@ -455,18 +519,33 @@ class DeveloperApiState:
     def _completion_transition(self, old, mode, now):
         if self._active:
             self._completion = None
+            self._departure_at = now
+            self._completion_note = None
             last = self._completion_live
             chart = self._completion_chart
+            probe = self._retry_probe
+            self._retry_probe = None
+            if (probe and probe.verified and last and last[0] == "score"
+                    and all(v > cap for v, cap in zip(last[3], probe.ceiling))):
+                chart = probe.chart
             if (old == "play" and mode == "init" and last is not None
                     and _identity(chart) is not None
                     and last[1] == self.transport.play_generation()
                     and 0 <= now-last[2] < CAPTURE_GAP):
-                self._completion = _Completion(self._play_id, chart, now, last[1], last[0], last[3])
+                self._completion = _Completion(self._play_id, chart, now, last[1], last[0], last[3],
+                                               after_flash=probe is not None)
+            elif mode == "init":
+                self._completion_note = "no_decision" if chart is None else "no_recent_final_values"
             self._completion_live = None
             return
         candidate = self._completion
         if candidate is None:
             return
+        if (old == "init" and mode == "result" and candidate.return_at is None
+                and not candidate.after_flash and candidate.display == "score"
+                and candidate.departure < now < candidate.departure + CAPTURE_GAP):
+            self._retry_probe = _RetryProbe(candidate.chart, candidate.generation, candidate.values,
+                                            candidate.departure, now)
         if old == "init" and mode == "play" and candidate.return_at is None:
             if candidate.interlude is None and candidate.departure <= now < candidate.departure + PUC_FIRST_RETURN_LIMIT:
                 candidate.puc = now >= candidate.departure + CAPTURE_GAP
@@ -494,7 +573,12 @@ class DeveloperApiState:
                 and candidate.departure + RESULT_BRIDGE < now <= candidate.deadline):
             # Move into the result context below. Pending still has null ID.
             return
-        self._completion = None
+        if mode == "result" and now <= candidate.departure + RESULT_BRIDGE:
+            self._completion = None
+        elif old == "play" and mode == "init":
+            self._drop_completion("incomplete_first_return" if candidate.puc else "insufficient_blank_return")
+        else:
+            self._drop_completion("unexpected_transition")
 
     def _invalidate_completion(self):
         self._completion = self._completion_live = None
@@ -504,6 +588,10 @@ class DeveloperApiState:
     @_guard
     def observe_live(self, reading, observed_ms, generation, *, now=None, sampled_at=None,
                      diagnostic=None):
+        # One OCR observation may use the current fresh capture for retry
+        # evidence; another call without frame() cannot reuse that evidence.
+        fresh_frame = self._fresh_frame_at
+        self._fresh_frame_at = None
         if self.mode != "play" or not self.capture_ready:
             return
         if generation is None or generation != self.transport.play_generation():
@@ -539,6 +627,13 @@ class DeveloperApiState:
         elif mode is not None:
             self._live_values = (self._validated_score(0, reading.score, now),
                                  self._validated_score(1, reading.ex_score, now))
+        probe = self._retry_probe
+        if probe is not None and not probe.verified:
+            if (probe.started is None or generation != probe.generation or now > probe.departure + RESULT_BRIDGE
+                    or any(x is not None for x in self._rejoin_ceiling)
+                    or sample != fresh_frame
+                    or not probe.observe(sample, mode, self._live_values, reading)):
+                self._retry_probe = None
         self._record_completion_live(mode, generation, sample, reading)
         self._live_observed = observed_ms if any(v is not None for v in self._live_values) else None
         self._live_sample_at = sample if self._live_observed is not None else None
@@ -589,7 +684,7 @@ class DeveloperApiState:
         if old_play_snapshot:
             self._play(now, ordered=True)
         self._set_selection(None)
-        self._last_frame_at = self._token = None
+        self._last_frame_at = self._token = self._fresh_frame_at = None
         self.mode, self.capture_ready, self.score_display = "init", False, None
         self._screen()
 
@@ -612,6 +707,9 @@ class DeveloperApiState:
             self._clear_identity(now)
             self._set_selection(None)
             self._last_frame_at = last = None
+        # Keep the existing public capture semantics. For retry evidence,
+        # even a direct capture with a repeated timestamp is not a new frame.
+        self._fresh_frame_at = at if fresh and (last is None or at > last) else None
         if fresh:
             self._last_frame_at = last = at
             self._token = token
@@ -621,11 +719,18 @@ class DeveloperApiState:
             self._invalid_live(now)
         if self._live_sample_at is not None and now >= self._live_sample_at + FRAME_TIMEOUT:
             self._invalid_live(now)
+        probe = self._retry_probe
+        if probe is not None and (not available or self.transport.play_generation() != probe.generation
+                                  or not probe.verified and now > probe.departure + RESULT_BRIDGE):
+            self._retry_probe = None
         completion = self._completion or (self._result.late_completion if self._result else None)
         if completion is not None and (now > completion.deadline
                                       or self.transport.play_generation() != completion.generation):
+            self._completion_note = "deadline" if now > completion.deadline else "subscription_change"
             self._invalidate_completion()
         if not available:
+            if self._completion or (self._result and self._result.late_completion):
+                self._completion_note = "capture_unavailable"
             self._invalidate_completion()
             if self._play_gap is not None:
                 self._play_gap_interrupted = True
@@ -717,6 +822,9 @@ class DeveloperApiState:
         mode = "result" if display else raw_mode
         old = self.mode
         if mode != "play":
+            # A capture classified outside play cannot later become the
+            # fresh start frame without a new acquisition.
+            self._fresh_frame_at = None
             if self._return_observation is not None:
                 self._clear_live()
             else:
@@ -740,6 +848,19 @@ class DeveloperApiState:
             self._screen()
             return
 
+        # The only admissible path across an unconfirmed flash is
+        # result -> init -> a new play. Do not reopen the aborted play.
+        retry = None
+        probe = self._retry_probe
+        if probe is not None and not self._active:
+            short_unread = (old == "result" and mode == "init" and self._result is not None
+                            and not self._result.handled and self._result.recognized_key is None
+                            and now < probe.entered + RETRY_FLASH_LIMIT)
+            if not short_unread:
+                if (old == "init" and mode == "play" and self._result_gap
+                        and self._result_gap[1] + CAPTURE_GAP <= now < probe.departure + DETECT_HANDOFF):
+                    retry = probe
+                self._retry_probe = None
         self._completion_transition(old, mode, now)
         if self._active:
             self._active = False
@@ -761,12 +882,18 @@ class DeveloperApiState:
                 self._candidate_until = now + (DETECT_HANDOFF if old == "detect" else CAPTURE_GAP)
 
         if mode in ("select", "detect"):
+            self._departure_at = self._completion_note = None
             self._play_gap = self._result_gap = self._candidate = self._candidate_until = None
         elif mode == "play":
             gap = self._play_gap
             resumed = gap is not None and old == "init" and now-gap[2] < CAPTURE_GAP
             if not (old == "init" and self._defer_play_return(now)):
                 self._start_play(now, resumed=resumed)
+                if (retry is not None and not resumed and self._play_music is None
+                        and self._fresh_frame_at is not None and self._fresh_frame_at <= now):
+                    retry.started = now
+                    retry.start_sample = self._fresh_frame_at
+                    self._retry_probe = retry
         elif mode == "result":
             resume = self._result_gap
             gap = self._play_gap
@@ -800,7 +927,13 @@ class DeveloperApiState:
         self._screen()
 
     @_guard
-    def observe_result_identity(self, title, difficulty, score, lamp):
+    def observe_result_identity(self, title, difficulty, score, lamp, *, exscore=None):
+        # A title or score is positive evidence even if the result was
+        # partially read. The default played lamp alone is not: the reader
+        # returns it both on a genuine failure and on a failed lamp match.
+        if self.mode == "result" and (title or score is not None or exscore is not None
+                                      or (lamp is not None and _lamp(lamp) != "played")):
+            self._retry_probe = None
         # An independently recognized result before a flicker supplies a
         # stronger constraint than the provisional chart (which can misread).
         context = self._result
@@ -855,6 +988,8 @@ class DeveloperApiState:
                     and (not candidate.puc or (
                         _lamp(row.lamp) == "puc" and _number(row.score) == 10_000_000
                         and context.recognized_key is not None))
+                    and (not candidate.after_flash or (
+                        not candidate.puc and context.recognized_key is not None))
                     and matched_scores):
                 context.play_id, context.provisional = candidate.play_id, candidate.chart
         before = _identity(context.provisional)

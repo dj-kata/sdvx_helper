@@ -1427,8 +1427,10 @@ class MainWindow(MainWindowUI):
             if flags != self.__dict__.get("_result_diagnostic_flags"):
                 self._result_diagnostic_flags = flags
                 try:
+                    state = self.__dict__.get("_developer_api_state")
                     diagnostic.record_result(dict(
                         diagnostic.capture_context(self.obs_manager, self.screen_reader),
+                        correlation=state.result_correlation_evidence(detected) if state is not None else None,
                         phase="result_read", new_mode=self.current_mode.name,
                         read=flags[1], title_identified=flags[2], score_read=flags[3],
                         ex_score_read=flags[4], lamp_read=flags[5], stable=stable,
@@ -1485,6 +1487,11 @@ class MainWindow(MainWindowUI):
         bestscore  = data.get('bestscore')
         bestex     = data.get('bestexscore')
 
+        api = self.__dict__.get("_developer_api_state")
+        if api is not None:
+            api.observe_result_identity(recognized_title, data.get("difficulty"), score, lamp,
+                                        exscore=exscore)
+
         if score is None or lamp is None:
             self.result_data_pre = None
             logger.warning(
@@ -1493,10 +1500,6 @@ class MainWindow(MainWindowUI):
                 f"score={score}, lamp={lamp}"
             )
             return
-
-        api = self.__dict__.get("_developer_api_state")
-        if api is not None:
-            api.observe_result_identity(recognized_title, data.get("difficulty"), score, lamp)
 
         # 同一内容を2回連続で読み取ったら確定。
         if not stable:
