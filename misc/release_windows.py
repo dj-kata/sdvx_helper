@@ -5,14 +5,16 @@ A formal ZIP requires the distributable Portal client resource.
 """
 import argparse
 from dataclasses import dataclass
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import unicodedata
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -59,6 +61,83 @@ class Plan:
     @property
     def publishing(self):
         return self.mode != "verify"
+
+
+# Conservative UTF-8 byte limit, below the Release body API limit.
+MAX_NOTES_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class ReleaseNotes:
+    commit: str
+    version: str
+    body: str
+    digest: str
+
+
+def notes_path(plan):
+    require(SHA.fullmatch(plan.commit) and FORMAL.fullmatch(plan.version),
+            "invalid release note commit/version")
+    return f"release-notes/{plan.version}.md"
+
+
+def validate_notes(plan, data):
+    path = notes_path(plan)
+    error = f"{plan.version}: {path}"
+    require(0 < len(data) <= MAX_NOTES_BYTES,
+            f"{error}: empty or exceeds {MAX_NOTES_BYTES} UTF-8 bytes")
+    try:
+        body = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ReleaseError(f"{error}: invalid UTF-8") from None
+    require(not body.startswith("\ufeff"), f"{error}: UTF-8 BOM not allowed")
+    require(body.strip(), f"{error}: blank Markdown")
+    require(all(c in "\n\t" or unicodedata.category(c) != "Cc" for c in body),
+            f"{error}: LF required; unsupported control character")
+    return ReleaseNotes(plan.commit, plan.version, body, sha256(data).hexdigest())
+
+
+def committed_notes(plan, root=Path(".")):
+    """Read the exact regular Git blob, rejecting dirty or linked checkouts."""
+    path = notes_path(plan)
+    error = f"{plan.version}: {path}"
+
+    def git(*args):
+        try:
+            return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            raise ReleaseError(f"{error}: cannot read committed Git object") from None
+
+    require(version_text(git("show", plan.commit + ":version.txt")) == plan.version,
+            f"{error}: committed version mismatch")
+    raw = git("ls-tree", "-z", plan.commit, "--", path)
+    match = re.fullmatch(rb"100(?:644|755) blob ([0-9a-f]{40})\t" + re.escape(path.encode()) + rb"\x00", raw)
+    require(match, f"{error}: missing or not a regular committed file")
+    blob = match[1].decode("ascii")
+    require(0 < int(git("cat-file", "-s", blob)) <= MAX_NOTES_BYTES,
+            f"{error}: empty or exceeds {MAX_NOTES_BYTES} UTF-8 bytes")
+    data = git("cat-file", "blob", blob)
+    notes = validate_notes(plan, data)
+    file = root / path
+    try:
+        for entry, expected_type in ((file.parent, stat.S_ISDIR), (file, stat.S_ISREG)):
+            info = entry.lstat()
+            require(expected_type(info.st_mode)
+                    and not getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0),
+                    f"{error}: linked or non-regular checkout path")
+        # Bound the read even if a local file has been replaced since lstat.
+        with file.open("rb") as fp:
+            same = fp.read(MAX_NOTES_BYTES + 1) == data
+        require(same, f"{error}: checkout differs from committed Markdown")
+    except OSError:
+        raise ReleaseError(f"{error}: cannot read working Markdown") from None
+    return notes
+
+
+def check_notes(plan, notes, expected_digest):
+    verified = validate_notes(plan, notes.body.encode("utf-8"))
+    require(verified == notes and notes.digest == expected_digest,
+            f"{plan.version}: {notes_path(plan)}: verified Markdown SHA-256 mismatch")
 
 
 def plan_for(event_name, ref, event, publish_requested, commit, version):
@@ -202,13 +281,13 @@ def package_digest(path, version):
         return file_digest(source, "sha256").hexdigest()
 
 
-def check_updater(path, version, digest):
+def check_updater(path, version, digest, body=""):
     """Feed the actual normal package through the unchanged updater's gates."""
     from unittest.mock import patch
     from src.update import GitHubUpdater
 
     asset_url = f"https://github.com/dj-kata/sdvx_helper/releases/download/{version}/{ARCHIVE}"
-    release = {"tag_name": version, "draft": False, "prerelease": False,
+    release = {"tag_name": version, "draft": False, "prerelease": False, "body": body,
                "assets": [{"name": ARCHIVE, "state": "uploaded", "digest": "sha256:" + digest,
                            "browser_download_url": asset_url, "size": path.stat().st_size}]}
     with tempfile.TemporaryDirectory(prefix="sdvx-updater-verify-") as tmp:
@@ -220,12 +299,14 @@ def check_updater(path, version, digest):
                     "current updater did not select the package")
             require(updater._verified_asset.digest == "sha256:" + digest,
                     "current updater did not recognize the asset digest")
+            require(updater.last_release_notes == body,
+                    "current updater did not preserve Release body")
         shutil.unpack_archive(path, tmp)
         updater.validate_staged_version(version)
     print("Current updater: asset selection and extracted version matched (mock Release).")
 
 
-def verify_package(path, version, *, smoke=False, publishing=False):
+def verify_package(path, version, *, smoke=False, publishing=False, body=""):
     from misc import verify_bundled_distribution as verifier
 
     digest = package_digest(path, version)
@@ -237,14 +318,14 @@ def verify_package(path, version, *, smoke=False, publishing=False):
         if not publishing:
             verifier.smoke(path, unrelated=True, cleanup_case="different")
             verifier.smoke(path, unrelated=True, cleanup_case="invalid")
-    check_updater(path, version, digest)
+    check_updater(path, version, digest, body)
     if smoke and not publishing:
-        verify_formal_copy(path, version)
+        verify_formal_copy(path, version, body)
     require(package_digest(path, version) == digest, "package changed during verification")
     return digest
 
 
-def verify_formal_copy(path, version):
+def verify_formal_copy(path, version, body):
     """Exercise actual Windows package contents with synthetic input only.
 
     The normal verified archive is read-only. Neither this temporary archive
@@ -269,14 +350,22 @@ def verify_formal_copy(path, version):
                         "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath "
                         "$env:SDVX_TEST_APP -DestinationPath $env:SDVX_TEST_ZIP"],
                        check=True, env=env, timeout=180)
-        verify_package(formal, version, publishing=True)
+        verify_package(formal, version, publishing=True, body=body)
     print("Synthetic formal Windows package verified in temporary copy; not uploaded.")
 
 
-def checked_asset(api, draft_id, plan, path, digest):
+def checked_release(release, draft_id, plan, notes, *, draft):
+    require(release["id"] == draft_id and release["draft"] is draft
+            and not release["prerelease"] and release["tag_name"] == plan.version
+            and release.get("name") == plan.version,
+            "release metadata changed")
+    require(release.get("body") == notes.body,
+            f"{plan.version}: {notes_path(plan)}: Release body differs from committed Markdown")
+
+
+def checked_asset(api, draft_id, plan, path, digest, notes):
     release = api.get(f"/releases/{draft_id}")
-    require(release["draft"] and not release["prerelease"]
-            and release["tag_name"] == plan.version, "draft changed before publication")
+    checked_release(release, draft_id, plan, notes, draft=True)
     assets = release["assets"]
     require(len(assets) == 1, "draft must contain exactly one uploaded asset")
     asset = assets[0]
@@ -288,10 +377,11 @@ def checked_asset(api, draft_id, plan, path, digest):
     require(package_digest(path, plan.version) == digest, "local ZIP digest changed")
 
 
-def publish(plan, api, path, digest, tag_object):
+def publish(plan, api, path, digest, tag_object, notes, expected_notes_digest):
     require(plan.publishing and DIGEST.fullmatch(digest), "invalid publication plan/digest")
     require((plan.mode == "manual" and not tag_object) or
             (plan.mode == "tag" and SHA.fullmatch(tag_object)), "invalid planned tag object")
+    check_notes(plan, notes, expected_notes_digest)
     require(package_digest(path, plan.version) == digest, "verified artifact SHA-256 mismatch")
     from misc import verify_bundled_distribution as verifier
     verifier.inspect(path, portal_required=True)
@@ -306,24 +396,23 @@ def publish(plan, api, path, digest, tag_object):
     draft = api.request("POST", "/releases", payload={
         "tag_name": plan.version, "target_commitish": plan.commit,
         "name": plan.version, "draft": True, "prerelease": False,
-        "generate_release_notes": True, "make_latest": "false",
+        "body": notes.body, "generate_release_notes": False, "make_latest": "false",
     })
     draft_id = int(draft["id"])
     require(draft["draft"] and draft["tag_name"] == plan.version, "unexpected draft response")
     print("Created draft release ID", draft_id, flush=True)
+    checked_release(api.get(f"/releases/{draft_id}"), draft_id, plan, notes, draft=True)
     api.request("POST", f"/releases/{draft_id}/assets?name={ARCHIVE}", archive=path)
     # Global workflow concurrency serializes both paths and all versions.
     # Re-read remote state and the actual uploaded asset immediately before
     # switching the draft to public. Never overwrite or delete on failure.
     check_remote(plan, api, expected_tag=tag_object, own_draft=draft_id)
-    checked_asset(api, draft_id, plan, path, digest)
+    checked_asset(api, draft_id, plan, path, digest, notes)
     published = api.request("PATCH", f"/releases/{draft_id}",
                             payload={"draft": False, "make_latest": "true"})
-    require(not published["draft"] and not published["prerelease"]
-            and published["tag_name"] == plan.version, "unexpected published release response")
+    checked_release(published, draft_id, plan, notes, draft=False)
     latest = api.get("/releases/latest")
-    require(latest["id"] == draft_id and latest["tag_name"] == plan.version,
-            "published release is not reported as Latest; review remote state")
+    checked_release(latest, draft_id, plan, notes, draft=False)
     print("Published", plan.version, "SHA-256", digest, flush=True)
 
 
@@ -358,19 +447,27 @@ def main():
     args = parser.parse_args()
     require(__debug__, "Python optimization disables existing verification")
     plan = environment_plan()
+    notes = committed_notes(plan)
     if args.command == "plan":
         ref = check_remote(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])) if plan.publishing else ""
-        output(mode=plan.mode, commit=plan.commit, version=plan.version, tag_object=ref)
+        output(mode=plan.mode, commit=plan.commit, version=plan.version, tag_object=ref,
+               notes_digest=notes.digest)
     elif args.command == "verify":
-        digest = verify_package(args.archive, plan.version, smoke=args.smoke, publishing=plan.publishing)
-        output(digest=digest)
+        check_notes(plan, notes, os.environ.get("EXPECTED_NOTES_DIGEST", ""))
+        digest = verify_package(args.archive, plan.version, smoke=args.smoke,
+                                publishing=plan.publishing, body=notes.body)
+        # Check again after the build/verification stage; pass only the hash.
+        check_notes(plan, committed_notes(plan), notes.digest)
+        output(digest=digest, notes_digest=notes.digest)
+        print("Verified committed release notes SHA-256:", notes.digest)
         print("Verified inner ZIP SHA-256:", digest)
     else:
         require(plan.publishing and plan.commit == os.environ["EXPECTED_COMMIT"]
                 and plan.version == os.environ["EXPECTED_VERSION"]
                 and plan.mode == os.environ["EXPECTED_MODE"], "publication plan changed")
         publish(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"]),
-                args.archive, os.environ["EXPECTED_DIGEST"], os.environ["EXPECTED_TAG_OBJECT"])
+                args.archive, os.environ["EXPECTED_DIGEST"], os.environ["EXPECTED_TAG_OBJECT"],
+                notes, os.environ.get("EXPECTED_NOTES_DIGEST", ""))
 
 
 if __name__ == "__main__":
