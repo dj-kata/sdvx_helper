@@ -30,7 +30,9 @@ Portal uploads and deletions use request-specific CSV bytes. Local upload histor
 is written to a temporary file before replacement. A successful remote request
 with a failed local history save is reported separately; check the Portal before
 retrying. Concurrent updates by separate app processes to the same history file
-are not supported.
+are not supported. Deleting a Rev.-1 (missing revision) entry removes only the
+local history, without contacting the Portal. Deletion is cancelled if the
+selected entry cannot be uniquely identified.
 
 - For builds without the resource, authorized users can provide the
   credentials **at runtime** through environment variables, a local `.env`

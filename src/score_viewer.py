@@ -1345,9 +1345,11 @@ class ScoreViewer(QMainWindow):
         self._pending_delete_entry = entry
         self._refresh_portal_delete_button()
         try:
+            question = ('ローカルの送信履歴だけを削除しますか？Portal上のスコアは変更されません。'
+                        if entry.revision == -1 else 'portal上のこのスコアを削除しますか？')
             reply = QMessageBox.question(
                 self, '確認',
-                f'portal上のこのスコアを削除しますか？\n'
+                f'{question}\n'
                 f'Rev.{entry.revision}  {entry.music_id}  {entry.difficulty}\n'
                 f'Score: {entry.score}  Lamp: {entry.lamp}',
                 QMessageBox.Yes | QMessageBox.No,
@@ -1358,8 +1360,9 @@ class ScoreViewer(QMainWindow):
             # revision == -1 はリビジョン未記録: APIコールなしでローカルのみ削除
             if entry.revision == -1:
                 try:
-                    self.portal_manager._get_mng().delete_and_save(
-                        entry.revision, entry.music_id, entry.difficulty)
+                    removed = self.portal_manager._get_mng().delete_local_entry_and_save(entry)
+                    if not removed:
+                        QMessageBox.warning(self, '警告', '選択した送信履歴を特定できないため、削除を中止しました。')
                 except Exception:
                     QMessageBox.warning(self, '警告', 'ローカルの送信履歴を保存できませんでした。')
                 self._show_portal_uploads(self._selected_title, self._selected_diff)

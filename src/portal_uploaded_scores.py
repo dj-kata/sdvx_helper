@@ -216,6 +216,28 @@ class ManageUploadedScores:
     def delete_and_save(self, revision, music_id, difficulty=None):
         return self._update(lambda: self.delete(revision, music_id, difficulty))
 
+    def delete_local_entry_and_save(self, entry: OneUploadedScore) -> bool:
+        """Rev.-1 の履歴だけを対象に、表示した1件と確実に一致する場合のみ削除する。"""
+        if entry.revision != -1:
+            raise ValueError("Local deletion requires a missing revision")
+
+        fields = ("revision", "music_id", "difficulty", "score", "exscore", "lamp", "uploaded_at")
+
+        def key(row):
+            return tuple(getattr(row, name, None) for name in fields)
+
+        selected = key(entry)
+
+        def remove_selected():
+            # 最新の履歴を読み直すため、画面の行番号やオブジェクトの同一性は使えない。
+            matches = [i for i, row in enumerate(self.scores) if key(row) == selected]
+            if len(matches) != 1:
+                return False
+            self.scores.pop(matches[0])
+            return True
+
+        return self._update(remove_selected)
+
     def get_by_revision(self, revision: int) -> List[OneUploadedScore]:
         return [s for s in self.snapshot() if s.revision == revision]
 

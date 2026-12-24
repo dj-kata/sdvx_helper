@@ -571,6 +571,10 @@ class PortalManager:
         Returns:
             requests.Response or None
         """
+        # A missing revision identifies local history only, never a Portal score.
+        if revision == -1:
+            return None
+
         if not _REQUESTS_AVAILABLE:
             logger.warning('requests ライブラリが未インストールのためスキップ')
             return None
