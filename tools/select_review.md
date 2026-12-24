@@ -1,0 +1,170 @@
+# 選曲ジャケットの目視確認・撮影台帳（PR 5）
+
+PR 4のローカル仮提案を読み、曲単位で比較・訂正・確認する独立ツールです。
+本体、OBS、外部サービスは起動しません。PySide6を採用したのは、既存依存の
+ネイティブ画面で画像の原寸確認、キーボード、ダイアログ、読み取り専用のローカル
+ファイルを扱え、HTMLから別のファイル書き込みサーバーを起動する必要がないためです。
+モデルとファイル処理はGUIから独立し、CLIでも保存済み結果を検証できます。
+PR 4の判定、legacy既定・shadow・hybridには変更を加えていません。
+
+## Windows PowerShell
+
+リポジトリ直下で実行。ユーザーの .venv はそのまま、Windows版uvの隔離環境を使用します。
+
+```powershell
+$uv = ((Get-Content .env | Where-Object { $_ -match '^WUV=' }) -split '=',2)[1].Trim().Trim('"').Trim("'")
+function Invoke-ReviewPython { & $uv run --isolated --locked --python 3.12 python @args
+  if ($LASTEXITCODE) { throw "review failed" }
+}
+```
+
+### 合成デモ（本物の曲・画像・承認とは別）
+
+```powershell
+$d = Join-Path $env:TEMP ("sdvx-review-demo-" + [guid]::NewGuid().ToString())
+Invoke-ReviewPython -m tools.demo_select_propose "$d"
+Invoke-ReviewPython -m tools.select_propose "$d/captures" "$d/report" --calibration "$d/calibration.json" --synthetic-master "$d/master.json"
+Invoke-ReviewPython -m tools.select_review "$d/captures" "$d/report/proposals.json" "$d/review" --calibration "$d/calibration.json" --synthetic-master "$d/master.json"
+# いったん保存して終了した後
+Invoke-ReviewPython -m tools.select_review "$d/captures" "$d/report/proposals.json" "$d/review" --calibration "$d/calibration.json" --synthetic-master "$d/master.json" --resume
+# 保存済みの判断を別の新規ディレクトリで確認する
+Invoke-ReviewPython -m tools.select_review "$d/captures" "$d/report/proposals.json" "$d/review" --calibration "$d/calibration.json" --synthetic-master "$d/master.json" --resume --export "$d/export"
+Get-Content "$d/export/demo-decisions.json" -Encoding UTF8
+```
+
+デモは合成マスタ専用。例えば Synthetic A の4枠を比較し、明示チェックした
+通常画像を一括承認、Synthetic Cの未提案行は正しい曲・枠に訂正して保留、
+切替中・欠落画像は除外。保存・再開して判断が維持されていることを確認する。
+合成マスタの場合は DEMO と demo-decisions.json のみ（他に私用 export.json）。
+PR1用 decisions.json を生成しない。合成画像と合成マスタを本物の収集や登録に流用しない。
+
+### 既存のPR4出力から始める
+
+```powershell
+$run = '実行した runs/<実行ID> の絶対パス'
+$root = Join-Path $run 'captures'
+$report = Join-Path $run 'report/proposals.json'
+$cal = 'PR4で使った校正JSONの絶対パス'
+# 以前の登録やPR4 reportの中に作らず、別の新規directoryにする
+$work = Join-Path $env:USERPROFILE ("sdvx-review-" + [guid]::NewGuid().ToString())
+$common = @($root,$report,$work,'--calibration',$cal)
+# PR4で指定した場合に限り、完全に同じ addon / 表示条件を指定
+# $common += @('--addon','既存addon.jsonの絶対パス','--condition','jp')
+Invoke-ReviewPython -m tools.select_review @common
+# 再開
+Invoke-ReviewPython -m tools.select_review @common --resume
+```
+
+初期一覧は保留・無効と右欄要目視の和集合（重複なし）。通常候補も見るには
+「要確認のみ」のチェックを外す。曲・キーの検索、直接/推定、未登録、
+右欄未照合、競合、例外、訂正済み、未処理、近似などで絞り込める。
+長い曲名・同名曲は曲キーとアーティストで区別する。第4枠は一律MXMと表示しない。
+
+- 左の曲グループ→中央の4枠と撮影一覧→右でジャケット・左右曲名・
+  アーティスト・レベル・右欄バッジ・候補/次点・根拠を比較。
+  4枠は現在の割り当てと実在譜面を基準に「撮影済み・絞り込み対象外」、
+  「未撮影」「譜面なし」「枠未確定」を区別する。非表示の撮影は選択・承認できない。
+- 画像ボタンで原寸、推定元の撮影を別表示。Ctrl+N で次の未処理、
+  Ctrl+Left/Right で表示中の撮影、Ctrl+S で保存。
+- 曲・枠の訂正は該当行だけを保留にする。別グループに移したり個別に
+  却下・再撮影・追加見本(example)を選んだりできる。同じ譜面の
+  代表は1撮影のみ。追加見本は通常承認数を増やさない。
+- 通常一括承認は同曲の**現在表示中で明示チェックした撮影のみ**。
+  確認ダイアログで対象、除外理由、変更差分、各画像を比較し安定した
+  通常画像を明示確認する。検索・グループ変更時にチェックは解除。
+- 右欄未照合、保留、競合、根拠喪失、重複は一括承認から除外。
+  目視で独立に確かめたものだけ個別承認を試せる。
+  無効、切替中、信頼できる難易度/レベル矛盾、既知例外、異曲同一/
+  近似画像の未解決競合は個別承認でも阻止。PR4の強い矛盾について
+  機械的に解消できない場合は保留・再撮影・例外経路とする。
+  未知の共通画像・No Image・スクロール・一時的な画面変化を自動的に
+  完全識別する機能はないので、通常画像であることの確認が不可欠。
+- 直接根拠を保留・訂正・却下した場合、その曲の推定行を再確認へ。
+  既承認の推定も未確定へ戻る。個別確認が必要な直接根拠の判断が
+  保存から欠落した場合、一括承認の再開・保存・書き出しは拒否する。
+  人の訂正を他枠へ伝播しない。
+  画像のハッシュは各撮影自身のもの。
+
+### 保存・書き出し・登録は別々
+
+review_state.json は非公開の作業履歴。保存時の排他・版照合・原子的置換により、
+二重起動・書込み失敗から既存の正常な状態を保護する。別プロセスが更新したら
+再開して判断を見直す。撮影、PR4出力、校正、マスタ、addon、設定の同一性は
+初回・再開・書き出しでPR4を再計算して全項目照合する。元画像を変更した場合は
+古い判断を持ち越さず、新しいPR4出力を作り直す。全撮影のPNG digestとmeta SHAを
+別々に確認。GUIは承認時に表示する画像自体も照合する。
+
+```powershell
+$export = Join-Path $env:USERPROFILE ("sdvx-register-" + [guid]::NewGuid().ToString())
+Invoke-ReviewPython -m tools.select_review @common --resume --export $export
+Get-Content "$export/decisions.json" -Encoding UTF8
+```
+
+この操作は新規の隔離出力先にPR1仕様の decisions.json を明示的に書き出すだけ。
+キー未定・再撮影依頼は作業側に残り、承認済み通常画像のみ stable_normal:true。
+既存addonや承認履歴は変更しない。登録が必要なときだけ、原本・設定が
+変更されていないことを再確認し、出力ディレクトリをPR1の新規作業先として
+[既存の登録手順](select_register.md)を明示実行する。
+
+```powershell
+# 本物の画像を登録する場合のみ。デモでは実行しない。
+Invoke-ReviewPython -m tools.select_register $root $export
+# 既存addonをPR4の入力に指定していた場合は同じファイルを統合入力として渡す。
+# Invoke-ReviewPython -m tools.select_register $root $export '同じ既存addon.json'
+```
+
+例外は従来の exceptions.json 経路で別管理。過去の承認は決定行を消しても撤回されない。
+訂正や撤回時は旧作業先を保管し、新規先で再構築する。
+リンク/ジャンクションを含む撮影ツリーはPR1への書き出しを停止する。
+原本を消さず、別の正常な撮影先で仮提案を再生成する。
+出力後に原本が変更された場合は必ず再検証・再出力する（PR1のdigestはmetaを含まない）。
+作業・原本・登録先を外部から同時編集しない。OS排他は同ツールの保存・出力を直列化するが、
+外部プログラムによる任意のファイル差替えを完全に防ぐことはできない。
+大量撮影のPR4再計算は分単位になる可能性がある。画面の表示中は現在選択中の比較画像だけを読む。
+
+### 台帳・不足一覧・分担
+
+GUI「難易度別台帳」で撮影、仮提案、目視確認、書き出し、登録を区別し、
+枠、レベル、曲、理由で絞る。未割当の撮影は別リスト。
+全実在譜面が分母。旧8×8なし・別ジャケットのNOV/ADV/EXHを抽出できる。
+未撮影の兄弟枠を補完しない。既存addon未指定かつPR1検証なしは登録未集計。
+登録済み通常＋検出/保留が個別に検証された例外＋未対応＝実在譜面数。
+例外グループの所属だけでは対応済みにしない。
+
+GUIで当該回の export.json とPR1作業先を指定すると、入力・承認一覧・addon・
+統合結果・不足一覧・承認履歴・未完了トランザクションを照合。古い/失敗した結果は拒否。
+PR4で診断用ハッシュが残る切替中・不安定画像は、PR1で正しく除外
+（transitionエラー・ハッシュなし・通常承認や例外の根拠ではない）されている場合だけ、
+正常分の台帳照合を続行する。
+登録結果の照合は今回の明示出力と同じ既存addonを使った隔離作業先が対象。
+GUIまたは次のCLIで私用台帳を別先へ書き出せる。
+
+```powershell
+$ledger = Join-Path $env:TEMP ("sdvx-ledger-" + [guid]::NewGuid().ToString())
+Invoke-ReviewPython -m tools.select_review @common --resume --export-manifest "$export/export.json" --registration $export --ledger-out $ledger
+Get-Content "$ledger/ledger.json" -Encoding UTF8 | Select-Object -First 30
+# 実際の missing.json から必要キーだけを1行ずつ keys.txt に保存。
+$keys = '担当者に割り当てるキーのテキストファイル'
+$share = Join-Path $env:TEMP ("sdvx-assignment-" + [guid]::NewGuid().ToString())
+Invoke-ReviewPython -m tools.select_review @common --resume --export-manifest "$export/export.json" --registration $export --assign $keys --assignment-out $share
+# 同じ keys.txt は PR1 の --assign にも利用可能
+Invoke-ReviewPython -m tools.select_register $root $export --assign "$share/keys.txt"
+```
+
+未対応かつ当該回missing.jsonに含まれるキーだけ選択可能。登録後に再度PR1を
+実行する場合は指定済み外部addonも維持する。協力者に渡すのはassignment.json
+（公開マスタの曲/譜面キー・タイトル・枠・レベル等）だけ。画像・個人名・
+私用メモ・パス・履歴・校正・review_state.json・export.json・ledger.jsonは
+共有しない。合成マスタでは協力者用書き出し不可。
+
+## 開発検証
+
+```powershell
+Invoke-ReviewPython -m unittest tests.test_select_review tests.test_select_review_inputs tests.test_select_review_ledger tests.test_select_review_ui
+Invoke-ReviewPython -m unittest discover -s tests
+Invoke-ReviewPython -m tools.benchmark_select_review
+```
+
+ベンチマークは8,629件の合成検証済み行で、画像読み込み・PR4再計算・Qt起動を
+含まない。重複主体と異なる入力を区別する。実画像の精度、WindowsのGUI、
+実際の運用でのHDD等の負荷は別に確認する。
