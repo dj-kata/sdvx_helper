@@ -74,3 +74,52 @@ class PortalParallelTests(unittest.TestCase):
         view._pending_delete_entry = view._delete_worker = None
         ScoreViewer._refresh_portal_delete_button(view)
         view._portal_del_btn.setEnabled.assert_called_with(True)
+
+    def test_independent_managers_commit_parallel_upload_and_delete(self):
+        env = fixture.DistributionTests()
+        self.addCleanup(env.doCleanups)
+        env.setUp()
+        fixture.stage(env.app)
+        env.load_portal()
+        pm = env.pm
+        deleting = pm.PortalManager("dummy-token")
+        uploading = pm.PortalManager("dummy-token")
+        h = deleting._get_mng()
+        for rev in (18, 19):
+            h.push(pm.OneUploadedScore(revision=rev, music_id="7", difficulty="EXH"))
+        h.save()
+        # Force the upload manager to cache history before the delete commits.
+        uploading._get_mng()
+        uploading.master_db = [{"title": "Song", "music_id": "8",
+                                "charts": [{"difficulty": "EXH"}]}]
+        play = SimpleNamespace(title="Song", difficulty=pm.difficulty.exhaust,
+                               score=1000, exscore=1, lamp=pm.clear_lamp.clear)
+        upload_entered = threading.Event()
+        delete_done = threading.Event()
+        responses = {}
+
+        def server(url, **kw):
+            if url.endswith("/scores"):
+                upload_entered.set()
+                if not delete_done.wait(4):
+                    raise RuntimeError("network wait blocked local mutation")
+                return SimpleNamespace(status_code=200, text="", json=lambda: {"revision": 20})
+            return SimpleNamespace(status_code=200, text="")
+
+        def upload():
+            responses["upload"] = uploading.upload_scores(None, results=[play])
+
+        env.http.post.side_effect = server
+        thread = threading.Thread(target=upload)
+        thread.start()
+        try:
+            self.assertTrue(upload_entered.wait(3))
+            responses["delete"] = deleting.delete_score(18, "7", "EXH")
+        finally:
+            delete_done.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([responses[k].status_code for k in ("upload", "delete")], [200, 200])
+        self.assertTrue(all(r.portal_history_saved for r in responses.values()))
+        self.assertEqual([s.revision for s in pm.ManageUploadedScores().scores], [19, 20])
+        self.assertEqual([s.revision for s in h.snapshot()], [19, 20])

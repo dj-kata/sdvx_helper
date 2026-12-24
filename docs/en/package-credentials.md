@@ -26,6 +26,12 @@ matching `portal_secret.txt` next to the executable, including manually placed
 copies. Missing or invalid bundled data leaves the old file untouched.
 See the [release procedure](release-maintainer.md).
 
+Portal uploads and deletions use request-specific CSV bytes. Local upload history
+is written to a temporary file before replacement. A successful remote request
+with a failed local history save is reported separately; check the Portal before
+retrying. Concurrent updates by separate app processes to the same history file
+are not supported.
+
 - For builds without the resource, authorized users can provide the
   credentials **at runtime** through environment variables, a local `.env`
   file in the working directory, or `portal_secret.txt` next to the executable.

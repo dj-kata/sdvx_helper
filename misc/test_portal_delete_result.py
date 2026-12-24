@@ -33,6 +33,19 @@ class PortalDeleteResultTests(unittest.TestCase):
                         else:
                             self.assertIn("Portalの状態", msg)
 
+    def test_confirmed_remote_delete_with_failed_history_save(self):
+        viewer = Mock()
+        viewer._portal_table.selectedItems.return_value = []
+        response = SimpleNamespace(status_code=200, portal_history_saved=False)
+        with patch("src.score_viewer.QMessageBox.warning") as warn:
+            ScoreViewer._on_portal_delete_result(viewer, response)
+        warn.assert_called_once()
+        msg = warn.call_args.args[2]
+        self.assertIn("Portalでの削除は成功", msg)
+        self.assertIn("ローカルの送信履歴を保存できません", msg)
+        self.assertIn("再削除せず", msg)
+        viewer._refresh_portal_delete_button.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

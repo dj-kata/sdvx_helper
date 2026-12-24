@@ -1357,9 +1357,11 @@ class ScoreViewer(QMainWindow):
 
             # revision == -1 はリビジョン未記録: APIコールなしでローカルのみ削除
             if entry.revision == -1:
-                mng = self.portal_manager._get_mng()
-                mng.delete(entry.revision, entry.music_id, entry.difficulty)
-                mng.save()
+                try:
+                    self.portal_manager._get_mng().delete_and_save(
+                        entry.revision, entry.music_id, entry.difficulty)
+                except Exception:
+                    QMessageBox.warning(self, '警告', 'ローカルの送信履歴を保存できませんでした。')
                 self._show_portal_uploads(self._selected_title, self._selected_diff)
                 return
 
@@ -1387,18 +1389,21 @@ class ScoreViewer(QMainWindow):
         """portal削除スレッド完了時のコールバック（メインスレッドで呼ばれる）"""
         self._delete_worker = None  # ワーカー参照解放
         self._portal_del_btn.setText("選択を削除")
-        self._pending_delete_entry = None
-
-        self._show_portal_uploads(self._selected_title, self._selected_diff)
-
-        if res is None:
-            QMessageBox.warning(self, '警告',
-                'Portalでの削除を確認できません。再試行前にPortalの状態をご確認ください。')
-        elif res.status_code != 200:
-            QMessageBox.warning(self, '警告',
-                f'Portalでの削除に失敗しました（HTTP {res.status_code}）。送信履歴は保持しました。')
-        # 選択状態に応じてボタン有効化
-        self._refresh_portal_delete_button()
+        try:
+            self._show_portal_uploads(self._selected_title, self._selected_diff)
+            if res is None:
+                QMessageBox.warning(self, '警告',
+                    'Portalでの削除を確認できません。再試行前にPortalの状態をご確認ください。')
+            elif res.status_code != 200:
+                QMessageBox.warning(self, '警告',
+                    f'Portalでの削除に失敗しました（HTTP {res.status_code}）。送信履歴は保持しました。')
+            elif getattr(res, "portal_history_saved", True) is False:
+                QMessageBox.warning(self, '警告',
+                    'Portalでの削除は成功しましたが、ローカルの送信履歴を保存できませんでした。\n'
+                    '再削除せず、Portalの状態をご確認ください。')
+        finally:
+            self._pending_delete_entry = None
+            self._refresh_portal_delete_button()
 
     # ── 編集パネル ────────────────────────────────────────────────────────────
 

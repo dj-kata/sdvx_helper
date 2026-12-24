@@ -161,6 +161,7 @@ class PortalManager:
         self.token = token
         self.master_db: list = []
         self._uploaded_scores_mng: Optional[ManageUploadedScores] = None
+        self._history_init_lock = Lock()
         self.last_upload_error: str = ''
         if _HMAC_KEY:
             logger.info('PortalManager initialized (HMAC key OK)')
@@ -192,9 +193,10 @@ class PortalManager:
 
     def _get_mng(self) -> ManageUploadedScores:
         """ManageUploadedScores のキャッシュインスタンスを返す（初回のみロード）。"""
-        if self._uploaded_scores_mng is None:
-            self._uploaded_scores_mng = ManageUploadedScores()
-        return self._uploaded_scores_mng
+        with self._history_init_lock:
+            if self._uploaded_scores_mng is None:
+                self._uploaded_scores_mng = ManageUploadedScores()
+            return self._uploaded_scores_mng
 
     def update_token(self, token: str):
         self.token = token
@@ -530,8 +532,8 @@ class PortalManager:
                     revision = res.json().get('revision', -1)
                     logger.info(f'portal revision: {revision}')
                     mng = self._get_mng()
-                    for dat in tmp.values():
-                        mng.push(OneUploadedScore(
+                    mng.append_and_save([
+                        OneUploadedScore(
                             revision=revision,
                             music_id=dat['music_id'],
                             difficulty=dat['difficulty'],
@@ -539,10 +541,13 @@ class PortalManager:
                             exscore=dat['exscore'],
                             lamp=dat['lamp'],
                             uploaded_at=now,
-                        ))
-                    mng.save()
+                        ) for dat in tmp.values()
+                    ])
+                    res.portal_history_saved = True
                 except Exception:
-                    logger.warning(f'revision 記録失敗:\n{traceback.format_exc()}')
+                    res.portal_history_saved = False
+                    self.last_upload_error = 'Portal accepted upload; local history save failed'
+                    logger.warning('Portalで送信成功、ローカルの送信履歴を保存できませんでした')
 
             return res
         except Exception:
@@ -561,7 +566,7 @@ class PortalManager:
         music_id = music.get('music_id')
         cdiff    = chart.get('difficulty')
         mng = self._get_mng()
-        return [s for s in mng.scores if s.music_id == music_id and s.difficulty == cdiff]
+        return [s for s in mng.snapshot() if s.music_id == music_id and s.difficulty == cdiff]
 
     def delete_score(self, revision: int, music_id: str, cdiff: str) -> Optional[object]:
         """portal上のスコアを1件削除する。
@@ -610,9 +615,14 @@ class PortalManager:
                                 allow_redirects=False)
             logger.info(f'portal delete: status={res.status_code}')
             if res.status_code == 200:
-                mng = self._get_mng()
-                mng.delete(revision, music_id, cdiff)
-                mng.save()
+                try:
+                    self._get_mng().delete_and_save(revision, music_id, cdiff)
+                    res.portal_history_saved = True
+                except Exception:
+                    # The remote outcome is known. Keep the history and return
+                    # the original response; never retry the delete automatically.
+                    res.portal_history_saved = False
+                    logger.warning('Portalで削除成功、ローカルの送信履歴を保存できませんでした')
 
             return res
         except Exception:

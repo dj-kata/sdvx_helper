@@ -92,5 +92,27 @@ class PortalHistoryBoundaryTests(unittest.TestCase):
 
 
 
+    def test_local_write_failure_cannot_destroy_unrelated_history(self):
+        import src.portal_uploaded_scores as records
+        self.add_history("8")
+        before = self.file.read_bytes()
+        self.env.http.post.return_value.status_code = 200
+        error = OSError(errno.ENOSPC, "synthetic disk full")
+        with patch.object(records.pickle, "dump", side_effect=error) as inject:
+            response = self.manager.delete_score(18, "7", "EXH")
+        inject.assert_called_once()
+        self.assertEqual(response.status_code, 200)
+        self.assertIs(response.portal_history_saved, False)
+        self.assertEqual(self.env.http.post.call_count, 1)
+        # 未完了の保存では既存ファイルを保持。別の安全な保存方式への変更も許容する。
+        after = self.file.read_bytes()
+        restored = self.pm.ManageUploadedScores()
+        self.assertEqual(len(restored.get_by_revision(19)), 1,
+                         f"unrelated revision lost, history bytes {len(before)} -> {len(after)}")
+        if after == before:
+            self.assertEqual([s.revision for s in self.history.scores],
+                             [s.revision for s in restored.scores])
+
+
 if __name__ == "__main__":
     unittest.main()
