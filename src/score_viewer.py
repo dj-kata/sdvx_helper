@@ -1373,18 +1373,16 @@ class ScoreViewer(QMainWindow):
         """portal削除スレッド完了時のコールバック（メインスレッドで呼ばれる）"""
         self._delete_worker = None  # ワーカー参照解放
         self._portal_del_btn.setText("選択を削除")
-        entry = self._pending_delete_entry
         self._pending_delete_entry = None
 
-        # ローカルからは常に削除済みなのでテーブルを再描画
         self._show_portal_uploads(self._selected_title, self._selected_diff)
 
         if res is None:
             QMessageBox.warning(self, '警告',
-                f'portal との通信に失敗しました。\nローカルの記録は削除しました。')
+                'Portalでの削除を確認できません。再試行前にPortalの状態をご確認ください。')
         elif res.status_code != 200:
             QMessageBox.warning(self, '警告',
-                f'portal エラー: {res.status_code}\nローカルの記録は削除しました。\n{res.text[:200]}')
+                f'Portalでの削除に失敗しました（HTTP {res.status_code}）。送信履歴は保持しました。')
         # 選択状態に応じてボタン有効化
         self._portal_del_btn.setEnabled(bool(self._portal_table.selectedItems()))
 

@@ -44,6 +44,37 @@ class DistributionTests(unittest.TestCase):
         self.assertNotIn(DUMMY.encode(), self.resource.read_bytes())
         self.assertFalse((self.app / "portal_secret.txt").exists())
 
+    def test_rejected_delete_keeps_revision_on_disk(self):
+        stage(self.app)
+        self.load_portal()
+        manager = self.pm.PortalManager("dummy-user-token")
+        history = manager._get_mng()
+        history.push(self.pm.OneUploadedScore(revision=18, music_id="7", difficulty="EXH"))
+        history.push(self.pm.OneUploadedScore(revision=19, music_id="8", difficulty="MXM"))
+        history.save()
+        stored = self.root / "out" / "uploaded_score.pkl"
+        original = stored.read_bytes()
+        for status in (204, 302, 307, 401, 403, 404, 500):
+            with self.subTest(status=status):
+                self.http.post.return_value.status_code = status
+                self.assertEqual(manager.delete_score(18, "7", "EXH").status_code, status)
+                self.assertEqual(len(self.pm.ManageUploadedScores().get_by_revision(18)), 1)
+                self.assertEqual(len(history.get_by_revision(18)), 1)
+                self.assertFalse(self.http.post.call_args.kwargs["allow_redirects"])
+                self.assertEqual(stored.read_bytes(), original)
+        # A transport exception is not confirmation, even if the server may
+        # have processed the request before the connection was lost.
+        self.http.post.side_effect = OSError("synthetic connection failure")
+        self.assertIsNone(manager.delete_score(18, "7", "EXH"))
+        self.assertEqual(stored.read_bytes(), original)
+        self.assertEqual(len(history.get_by_revision(18)), 1)
+        self.http.post.side_effect = None
+        self.http.post.return_value.status_code = 200
+        self.assertEqual(manager.delete_score(18, "7", "EXH").status_code, 200)
+        self.assertEqual(self.pm.ManageUploadedScores().get_by_revision(18), [])
+        self.assertEqual(history.get_by_revision(18), [])
+        self.assertEqual(len(self.pm.ManageUploadedScores().get_by_revision(19)), 1)
+
     def test_invalid_input_and_stale_outputs(self):
         for value in ("", " ", " leading", "trailing ", "two\nlines", "x" * 4097):
             with self.subTest(length=len(value)), patch.dict(os.environ, {INPUT: value}):

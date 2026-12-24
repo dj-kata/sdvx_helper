@@ -611,16 +611,14 @@ class PortalManager:
             with open(csv_path, 'rb') as f:
                 file_binary = f.read()
             files = {'modify': (csv_path, file_binary)}
-            res   = requests.post(url, files=files,
-                                  headers={'X-Auth-Token': self.token}, timeout=5)
+            res = requests.post(url, files=files,
+                                headers={'X-Auth-Token': self.token}, timeout=5,
+                                allow_redirects=False)
             logger.info(f'portal delete: status={res.status_code}')
-            logger.debug(f'portal delete response: {res.text[:200]}')
-
-            # portal 側にリビジョンがなかった場合も含め、
-            # レスポンスに関わらずローカルの記録は常に削除する
-            mng = self._get_mng()
-            mng.delete(revision, music_id, cdiff)
-            mng.save()
+            if res.status_code == 200:
+                mng = self._get_mng()
+                mng.delete(revision, music_id, cdiff)
+                mng.save()
 
             return res
         except Exception:
