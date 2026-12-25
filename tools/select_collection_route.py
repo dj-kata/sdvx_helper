@@ -161,6 +161,9 @@ class _ArrowWitness:
     horizontal: bool = False
     horizontal_rows: tuple = ()
     rows: dict | None = None
+    # Negative evidence only. Never use this to establish a tracking link.
+    skip: dict | None = None
+    latest: tuple | None = None
 
 @dataclass(frozen=True)
 class Confirmed:
@@ -212,7 +215,6 @@ class Route:
         self._arrow_witness = None
         self._lineage_complete = False
         self._arrival_conflict = False
-        self._arrival_skip = False
 
     def _point(self, ob):
         guard(ob.kind == "song" and ob.geometry is not None and ob.sig is not None
@@ -333,12 +335,52 @@ class Route:
         # are not post-completion evidence, even if still fresh when read.
         return at > after
 
+    def _down_rows(self, source, current, above, *, tracked):
+        selected = getattr(source.sig, "row", None) if source.row_stable else None
+        return {
+            "expected": self._compare_row(source.adjacent_below, current, tracked=tracked),
+            "above": self._compare_row(selected, above, tracked=tracked),
+            "two_below": self._compare_row(source.adjacent_two_below, current, tracked=tracked),
+            "skip_above": self._compare_row(source.adjacent_below, above),
+        }
+
+    def _observe_down(self, w, ob, sequence) -> bool:
+        """Latch a veto even after link loss. Return True only for source echoes."""
+        if ob.geometry != w.source.geometry or w.skip is not None:
+            return False
+        current = getattr(ob.sig, "row", None)
+        upper = getattr(ob, "adjacent_above", None)
+        if w.arrived and (current is None or upper is None or
+                          w.source.adjacent_two_below is None or w.source.adjacent_below is None):
+            return False
+        source = w.source
+        if (ob.slot == source.slot and tuple(ob.levels) == source.levels
+                and self._compare_row(getattr(source.sig, "row", None), current, tracked=True) == "match"
+                and getattr(source.sig, "transition_song_matches", lambda _: False)(ob.sig)):
+            return True  # Still displaying the old selection.
+        rows = self._down_rows(source, current, upper, tracked=True)
+        if not w.arrived:
+            w.rows = rows
+        if rows["two_below"] == rows["skip_above"] == "match":
+            w.skip = {"skip_frame": sequence, **rows}
+        return False
+
     def observe_arrival(self, ob, *, generation, sequence, at, after, identity=None, origin=False):
-        """Pin only the first eligible post-key observation, not a late match."""
+        """Only the first arrival can authorize a link. Any fresh pair can veto."""
         w = self._arrow_witness
         if w is None or not self.arrival_fresh(generation=generation,sequence=sequence,
                                                at=at,after=after):
             return
+        if w.key == "DOWN":
+            if w.latest is not None:
+                if (sequence, at) == w.latest:
+                    return
+                guard(sequence > w.latest[0] and at > w.latest[1],
+                      "arrival acquisition identity/time regressed")
+            w.latest = sequence, at
+            if ob.kind == "song" and ob.sig is not None:
+                if self._observe_down(w, ob, sequence) and not w.arrived and at - w.at <= .40:
+                    return
         if w.arrived:
             if w.first is None or not w.valid:
                 return
@@ -373,17 +415,7 @@ class Route:
             return
         source = w.source
         first = Point.from_observation(ob)
-        if w.key == "DOWN":
-            # Do not consume the first destination witness on a genuine
-            # unchanged source publication while the arrow is taking effect.
-            old_row = getattr(source.sig,"row",None)
-            current = getattr(first.sig,"row",None)
-            old_cmp = self._compare_row(old_row,current,tracked=True)
-            if (first.slot == source.slot and first.levels == source.levels
-                    and first.geometry == source.geometry and old_cmp == "match"
-                    and getattr(source.sig,"transition_song_matches",lambda _:False)(first.sig)):
-                return
-        else:
+        if w.key != "DOWN":
             expected = source.slot + (1 if w.key == self.up else -1)
             if first.slot == source.slot:
                 return
@@ -393,17 +425,6 @@ class Route:
         w.arrived = True
         if first.geometry != source.geometry:
             return
-        if w.key == "DOWN":
-            # These early row observations are independently measured and
-            # may veto a skip even without a later authorized new track.
-            current = getattr(first.sig,"row",None)
-            selected = getattr(source.sig,"row",None) if source.row_stable else None
-            w.rows = {
-                "expected": self._compare_row(source.adjacent_below,current,tracked=True),
-                "above": self._compare_row(selected,first.adjacent_above,tracked=True),
-                "two_below": self._compare_row(source.adjacent_two_below,current,tracked=True),
-                "skip_above": self._compare_row(source.adjacent_below,first.adjacent_above),
-            }
         if (not origin or identity is None or identity in self._used_tracking_identities
                 or identity == source.tracking_identity or source.variant_anchor):
             return
@@ -460,23 +481,25 @@ class Route:
         """
         old = self.last
         current = getattr(point.sig, "row", None) if point.row_stable else None
-        source = getattr(old.sig, "row", None) if old.row_stable else None
-        expected = self._compare_row(old.adjacent_below, current, tracked=tracked)
-        above = self._compare_row(source, point.adjacent_above, tracked=tracked)
-        two_below = self._compare_row(old.adjacent_two_below, current, tracked=tracked)
-        skip_above = self._compare_row(old.adjacent_below, point.adjacent_above)
-        # Fill only unverified comparisons with an independent early match;
-        # never erase a current contradiction or a competing skip witness.
+        late_rows = self._down_rows(old, current, point.adjacent_above, tracked=tracked)
         link = self._arrival_link(point)
-        early_rows = getattr(self._arrow_witness,"rows",None) or {}
-        self._arrival_skip = (early_rows.get("two_below")==early_rows.get("skip_above")=="match")
-        late_rows = {"expected":expected,"above":above,"two_below":two_below,"skip_above":skip_above}
+        witness = self._arrow_witness
+        early_rows = witness.rows if witness and witness.rows else {}
+        if witness and witness.skip:
+            # Report the actual pair even when the final upper row is absent.
+            self.adjacency_detail = witness.skip
+            competing = any(rows[name] == "match" for rows in (early_rows, witness.skip, late_rows)
+                            for name in ("expected", "above"))
+            verified = witness.skip["expected"] == "contradiction" and not competing
+            self.adjacency_outcome = "verified_skip" if verified else "suspected_skip"
+            return
+        expected, above = late_rows["expected"], late_rows["above"]
+        two_below, skip_above = late_rows["two_below"], late_rows["skip_above"]
         self._arrival_conflict = (
             early_rows.get("expected") == "contradiction" or early_rows.get("above") == "contradiction"
             or any({early_rows.get(name),late}=={"match","contradiction"}
                    for name,late in late_rows.items()))
-        # A coherent early skip pair is an independent negative witness,
-        # never downgraded by later uncertain/contradicting comparisons.
+        # Only corroborate one-row evidence. Never join skip halves across frames.
         if link is not None and link.key == "DOWN" and link.rows:
             def corroborate(late, name):
                 early = link.rows[name]
@@ -485,8 +508,6 @@ class Route:
                 return "match" if early=="match" or late=="match" else "unverified"
             expected = corroborate(expected,"expected")
             above = corroborate(above,"above")
-            two_below = corroborate(two_below,"two_below")
-            skip_above = corroborate(skip_above,"skip_above")
         self.adjacency_detail = {"expected": expected, "above": above,
                                  "two_below": two_below, "skip_above": skip_above}
         if two_below == skip_above == "match":
@@ -586,10 +607,9 @@ class Route:
                 ordinary_different = different
                 adjacent = self.last.adjacent_below
                 self._assess_down_transition(point,tracked=tracked)
-                if self._arrival_skip:
-                    if self.adjacency_outcome != "verified_skip":
-                        self.adjacency_outcome = "suspected_skip"
-                    raise Halt("song change uncertain; early adjacent rows show a possible two-row skip")
+                if self._arrow_witness and self._arrow_witness.skip:
+                    raise Halt("song change uncertain; early adjacent rows show a two-row skip "
+                               f"({self.adjacency_outcome})")
                 if self._arrival_conflict:
                     self.adjacency_outcome = "contradiction"
                     raise Halt("song change uncertain; first and final row evidence conflict")

@@ -91,6 +91,62 @@ Manualは従来どおりフォールバックでも手動撮影可能（自動�
 ロック・未所持が通常画面と同じ証拠を示す場合の専用識別、微妙な暗転やスクロール、
 異なるスキン・機種なども実機で要確認。全曲完了と宣言せず、台帳で未取得を確認する。
 
+### 上の行が一時的に欠ける場合と Windows での比較
+
+↓送信直前まで確認した2行下と直下が、送信完了後の同じ新規フレームで
+選択行とその上にそれぞれ一致したら、後で上の行が見えなくなっても移動先を保存しない。
+`[ROW]` の `skip_frame` と `[OP]` の同じ↓の `transition`（`id`、`row_detail`）を照合する。
+`frame` は判定時、`skip_frame` は検出時の番号。1行移動とも競合する場合は
+`suspected_skip`、直下と選択行が明確に矛盾し競合もなければ `verified_skip`。
+どちらも重複確定・追加入力・再送・逆補正なし。最後の確定枠を確認して手動で再開する。
+実機で飛び越しを意図的に起こす必要はない。
+
+入力なしの診断は長題の同じ枠で30秒間行う。固定位置の追跡率と自動収集の完走率は別に記録する。
+以下はリポジトリ直下の PowerShell で、上記の `$cal` と Windows で実行可能な WUV を使う。
+出力先は校正・承認資料と重ならない新規ディレクトリにする。
+
+```powershell
+$uv = ((Get-Content .env | Where-Object { $_ -match '^WUV=' }) -split '=', 2)[1].Trim().Trim('"').Trim("'")
+$diag = Join-Path $env:LOCALAPPDATA ("sdvx-diag-" + [guid]::NewGuid())
+& $uv run --isolated --locked --python 3.12 python -m tools.select_collection_marquee_diagnostic --calibration $cal --seconds 30 --out $diag
+```
+
+R45 の比較は同じ4枠曲を選び、**各回とも手動で NOV に戻してから**実行する。
+`-Variants` を省略しても環境変数から読み込むため、関数内でプロセスの設定を一時解除する。
+下の関数を定義後、例のうち1行だけを実行し、出力と停止理由を確認してから次に進む。
+承認ありでは `$approvedJson` に別曲用の有効な承認 JSON のパスを設定する。承認なしで `[VARIANTS]` が出る、
+または承認ありで出ない場合は F8 を押さず終了する。ログの表示は設定の読み込みを示し、
+対象曲への例外適用までは意味しない。
+
+```powershell
+function Invoke-SelectComparison {
+    param([ValidateSet(1,2)][int]$Count = 1, [ValidateNotNullOrEmpty()][string]$Policy)
+    $previous = $env:SDVX_COLLECTION_VARIANTS
+    try {
+        Remove-Item Env:SDVX_COLLECTION_VARIANTS -ErrorAction SilentlyContinue
+        $options = @{
+            Mode = 'All'
+            Count = $Count
+            Calibration = $cal
+            Out = Join-Path $env:LOCALAPPDATA ("sdvx-all-" + [guid]::NewGuid())
+        }
+        if ($Policy) { $options.Variants = $Policy }
+        .\tools\Collect-Select.ps1 @options
+    }
+    finally {
+        $env:SDVX_COLLECTION_VARIANTS = $previous
+    }
+}
+# Invoke-SelectComparison -Count 1
+# Invoke-SelectComparison -Count 1 -Policy $approvedJson
+# Invoke-SelectComparison -Count 2
+# Invoke-SelectComparison -Count 2 -Policy $approvedJson
+```
+
+各回の起動後にゲームを前景にして NOV を再確認し、READY 後に F8 を1回押す。
+異常時は F9 で停止する。All 1 は第4枠で停止、All 2 は NOV へ戻ってから↓1回、
+次曲の実在枠だけを確認する。復路での再保存や、停止後の追加キーがないことも確認する。
+
 ### Windowsで境界を確認する（各ビュー別）
 
 1. 全曲ビューの末尾2曲前（残り3曲）を選択、NOVに合わせる。まずManualで1枚確認。
