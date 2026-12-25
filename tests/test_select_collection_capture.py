@@ -86,9 +86,10 @@ class DetectorTests(unittest.TestCase):
     def test_low_signal_ambiguous_and_missing_calibration_not_folder(self):
         src = frame(folder=True)
         for box in ((72, 1065, 80, 1102), (581, 983, 585, 1013), (151, 916, 160, 932)):
-            broken = src.copy()
-            broken.paste((100, 100, 100), box)
-            self.assertEqual(self.det.observe(broken).kind, "unknown")
+            for ink in (35, 100):
+                broken = src.copy()
+                broken.paste((ink, ink, ink), box)
+                self.assertEqual(self.det.observe(broken).kind, "unknown")
         badcal = {**self.cal, "digits": {}}
         self.assertEqual(cap.Detector(badcal).observe(src).kind, "unknown")
 

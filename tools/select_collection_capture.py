@@ -241,7 +241,7 @@ def _blank(image, box):
     # Only a clearly dark, essentially flat area qualifies. Dim strokes,
     # partial glyphs and colored/high-luma fields cannot establish blank.
     rgb = np.asarray(image.crop(box).convert("RGB"), dtype=np.int16)
-    return int(rgb.max()) <= 80 and int(np.ptp(rgb)) <= 45
+    return int(rgb.max()) <= 80 and int(np.ptp(rgb, axis=(0, 1)).max()) <= 12
 
 
 def _classify(image, calibration, geometry):
