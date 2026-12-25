@@ -304,8 +304,17 @@ class OperationTrace:
         outcome = ("not_sent" if not sent else "not_applicable" if op["key"] != "DOWN"
                    else "unverified" if press.get("status") == "unknown"
                    else getattr(route, "adjacency_outcome", "unverified"))
-        details = (getattr(route, "adjacency_detail", {})
-                   if sent and op["key"] == "DOWN" and press.get("status") != "unknown" else {})
+        details = {}
+        if sent and op["key"] == "DOWN" and press.get("status") != "unknown":
+            details = getattr(route, "adjacency_detail", {})
+            # F9, disconnect or track loss may end this operation before
+            # Route.step assesses the destination. Preserve the first pair
+            # without waiting for stability or changing the stop reason.
+            witness = op.get("witness")
+            if witness and witness.skip and "skip_frame" not in details:
+                outcome, details = "suspected_skip", witness.skip
+                fields = " ".join(f"{k}={v}" for k, v in details.items())
+                self.log(f"[ROW] id={op['id']} outcome={outcome} {fields}")
         self.emit("transition", id=op["id"], key=op["key"], first_new_frame=op["first_new_frame"],
                   decision_frame=self.frame(sample) if sample else None,
                   row_outcome=outcome,row_detail=details,stop_reason=reason)
@@ -597,6 +606,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         walk.route.before_arrow(key,last_ob,generation=final.generation,
                                                 sequence=final.sequence,at=final.at,temporal=temporal)
                         entry["pre_send_frame"] = operations.frame(final)
+                        if key == "DOWN":
+                            entry["witness"] = walk.route._arrow_witness
                         entry["adapter_called"] = True
                         if hasattr(win, "last_tap_receipt"):
                             win.last_tap_receipt = None

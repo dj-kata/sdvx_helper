@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -144,6 +145,30 @@ class IntermittentRows(unittest.TestCase):
         self.feed(replace(source, adjacent_above=source.adjacent_below), 12)
         self.assertFalse(self.route._arrow_witness.arrived)
         self.assertIsNone(self.route._arrow_witness.skip)
+
+    def test_interrupted_trace_uses_only_its_own_pair(self):
+        logs = []
+        trace = app.OperationTrace(logs.append)
+        walk = SimpleNamespace(route=self.route)
+        for seq in (10, 20):
+            self.route.before_arrow("DOWN", self.a, generation=4, sequence=seq, at=seq / 10)
+            witness = self.route._arrow_witness
+            entry = trace.begin("DOWN", witness)
+            entry.update(adapter_called=True, witness=witness, pre_send_frame=trace.frame(witness))
+            self.feed(replace(self.jump, adjacent_above=None), seq + 2)
+            if seq == 10:
+                self.feed(self.jump, seq + 3)
+            trace.end(walk, "focus lost")
+        first, second = [json.loads(line[5:]) for line in logs if line.startswith("[OP] ")]
+        self.assertEqual((first["id"], first["row_outcome"], first["stop_reason"]),
+                         (1, "suspected_skip", "focus lost"))
+        self.assertEqual(first["row_detail"]["skip_frame"], 13)
+        self.assertEqual((second["id"], second["row_detail"]), (2, {}))
+        rows = [line for line in logs if line.startswith("[ROW]")]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("id=1", rows[0])
+        for name, value in first["row_detail"].items():
+            self.assertIn(f"{name}={value}", rows[0])
 
     def test_new_arrow_drops_previous_veto(self):
         self.feed(self.jump, 12)
