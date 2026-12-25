@@ -15,8 +15,7 @@ from tools import select_propose as proposal
 from tools.select_review import ReviewSession
 from tools.select_review_inputs import load_inputs, _registration_safe_root
 from src.select_addon import parse
-
-MARKER = "collection-review-round.json"
+from tools.select_collection_capture import REVIEW_MARKER as MARKER, REVIEW_PREPARING
 
 
 def _fingerprint(payload):
@@ -99,7 +98,7 @@ def review_round(root, rounds, calibration, *, addon=None, condition=None,
     markers = ("review_state.json", "decisions.json", "demo-decisions.json",
                "proposals.json", "addon.json", "export.json", "addon.transaction",
                "addon.next", "local_approvals.json", ".collector.lock",
-               "collection-progress.json", MARKER)
+               "collection-progress.json", MARKER, REVIEW_PREPARING)
     proposal.require(not any((parent / name).exists() or (parent / name).is_symlink()
                              for parent in (rounds, *rounds.parents) for name in markers),
                      "review rounds folder overlaps an existing work/result")
@@ -130,6 +129,10 @@ def review_round(root, rounds, calibration, *, addon=None, condition=None,
         except (OSError, ValueError, KeyError, TypeError, UnicodeError) as exc:
             status("既存レビューは再利用しません: " + str(exc))
     path = Path(tempfile.mkdtemp(prefix="round-", dir=rounds))
+    # Reserve even a failed or interrupted preparation. The completed
+    # identity marker remains last and is required for resume.
+    with (path / REVIEW_PREPARING).open("x", encoding="utf-8") as out:
+        out.write("ReviewNew snapshot preparation\n")
     snapshot = path / "captures"
     status("新規の隔離レビュー集合へコピー中")
     _copy(root, snapshot, inventory)
@@ -147,4 +150,5 @@ def review_round(root, rounds, calibration, *, addon=None, condition=None,
     with (path / MARKER).open("x", encoding="utf-8", newline="\n") as out:
         json.dump(identity, out, ensure_ascii=False, sort_keys=True, allow_nan=False)
         out.write("\n")
+    (path / REVIEW_PREPARING).unlink()
     return session, path, False

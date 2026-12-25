@@ -32,12 +32,15 @@ class Sample:
     generation: object
     sequence: int
     at: float
+    # Explicit proof from the acquisition adapter, never assume a freshly
+    # read texture was freshly published by its sender.
+    sender_new: bool = False
 
 
 class SpoutSource:
     """Reuse the project's receiver; no duplicate Spout vendor or app startup."""
 
-    def __init__(self, sender, local_logs):
+    def __init__(self, sender, local_logs, *, allow_fallback=False):
         if os.name != "nt":
             raise ValueError("SpoutはWindows専用です。--input または --simulate を使用してください")
         from PySide6.QtGui import QGuiApplication
@@ -46,6 +49,8 @@ class SpoutSource:
         # Import before starting the receiver thread, then restore CWD.
         local_logs = proposal.safe_path(local_logs, missing=True)
         local_logs.mkdir(exist_ok=True)
+        from tools.select_collection_capture import validate_receiver_logs
+        validate_receiver_logs(local_logs)
         previous = Path.cwd()
         try:
             os.chdir(local_logs)
@@ -56,18 +61,42 @@ class SpoutSource:
         self.rx = SpoutCapture()
         self.sender = sender
         self.cached = None
+        self.allow_fallback = bool(allow_fallback)
+        self.poll_reason = None
+        self.poll_generation = None
         if not self.rx.start(sender):
             raise RuntimeError(str(self.rx.current_status() or "Spout initialization failed"))
 
     def poll(self):
         self.app.processEvents()
-        frame, token, at = self.rx.latest_sample()
-        if frame is None or at is None or not self.rx.is_connected:
+        # Obtain pixels AND new-frame evidence under one receiver lock.  Do not
+        # mix the flag of the latest publication into an older cached frame.
+        evidence = getattr(self.rx, "latest_sample_evidence", None)
+        if evidence is not None:
+            frame, token, at, sender_new, connected = evidence()
+        else:
+            # A receiver using only the old contract is still usable manually.
+            # It has no positive sender-new evidence for automatic operation.
+            frame, token, at = self.rx.latest_sample()
+            sender_new, connected = False, self.rx.is_connected
+        self.poll_generation = (self.sender, token[0]) if connected else None
+        if frame is None or at is None or not connected:
             self.cached = None
+            self.poll_reason = "disconnected" if not connected else "no_frame"
             return None
-        if (self.cached is None or self.cached.generation != (self.sender, token[0])
-                or self.cached.sequence != token[1]):
-            self.cached = Sample(Image.fromarray(frame), (self.sender, token[0]), token[1], at)
+        confirmed = sender_new is True
+        # Strict by default, including callers using poll() directly. Manual
+        # display/capture explicitly opts into the legacy readback behavior.
+        if not confirmed and not getattr(self, "allow_fallback", False):
+            self.cached = None
+            self.poll_reason = "sender_new_unconfirmed"
+            return None
+        if (self.cached is None or self.cached.generation != self.poll_generation
+                or self.cached.sequence != token[1]
+                or self.cached.sender_new != confirmed):
+            self.cached = Sample(Image.fromarray(frame), self.poll_generation,
+                                 token[1], at, sender_new=confirmed)
+        self.poll_reason = None
         return self.cached
 
     def close(self):
@@ -151,6 +180,15 @@ def _fresh(sample, now, max_age=.35):
     return sample is not None and 0 <= now - sample.at <= max_age
 
 
+def _sender_fresh(sample, now):
+    return _fresh(sample, now) and getattr(sample, "sender_new", False) is True
+
+
+def _unconfirmed_sender(source, sample):
+    return (sample is not None and getattr(sample, "sender_new", False) is not True
+            or sample is None and getattr(source, "poll_reason", None) == "sender_new_unconfirmed")
+
+
 def run_manual(source, detector, recorder, *, once=False, region=None, stop=lambda: False,
                clock=time.monotonic, sleep=time.sleep, log=log):
     stable = Stable(.60)
@@ -217,9 +255,29 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 win.check()
             sample = source.poll()
             now = clock()
+            unconfirmed = _unconfirmed_sender(source, sample)
             if walk:
+                # Fallback-only updates must never keep the actual-publication
+                # deadline alive; explain this stop separately from a broken
+                # video connection.
+                if unconfirmed and now - walk.last_frame > 1.2:
+                    raise Halt("Spout sender new-frame notification unavailable; no retry")
                 walk.check(now)
-            if sample is None:
+            if unconfirmed:
+                # Ignore fallback publications at *every* automatic gate.
+                # Retain the genuine-frame window until its normal gap limit
+                # expires; a slower sender can still provide positive evidence.
+                # A ready indication is revoked immediately until another
+                # verified frame arrives, and old F8 presses cannot rearm.
+                ready = None
+                generation = (sample.generation if sample is not None
+                              else getattr(source, "poll_generation", None))
+                if arm_generation is not None and generation is not None:
+                    guard(generation == arm_generation, "capture generation changed")
+                if last_reason != "sender_new_unconfirmed":
+                    log("[WAIT] Spoutの新規フレーム通知を確認できません。再取得のみでは自動入力しません")
+                    last_reason = "sender_new_unconfirmed"
+            elif sample is None:
                 if arm_point is not None or walk:
                     raise Halt("capture disconnected; explicit restart required")
                 ready_stable.reset()
@@ -227,7 +285,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 if last_reason != "disconnected":
                     log("[WAIT] Spout未接続。送信名を確認してください")
                     last_reason = "disconnected"
-            elif not _fresh(sample, now):
+            elif not _sender_fresh(sample, now):
+                if arm_generation is not None:
+                    guard(sample.generation == arm_generation, "capture generation changed")
                 if walk is None:
                     ready = None
                     ready_stable.reset()
@@ -265,24 +325,24 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         # Immediately recheck latest acquisition and actual foreground.
                         win.check()
                         current = source.poll()
-                        guard(_fresh(current, clock()) and current.generation == sample.generation
+                        guard(_sender_fresh(current, clock()) and current.generation == sample.generation
                               and current.sequence >= sample.sequence,
-                              "latest capture changed/disconnected before arrow")
+                              "latest sender frame unconfirmed/changed/disconnected before arrow")
                         if current.sequence != sample.sequence:
                             latest = observe(detector, current, region)
                             guard(walk.route.last.unchanged(latest),
                                   "selection changed immediately before arrow")
-                        guard(_fresh(current, clock()), "final selection verification too slow")
+                        guard(_sender_fresh(current, clock()), "final selection verification too slow")
                         # Also reject a newly disconnected/generation-changed stream.
                         final = source.poll()
-                        guard(_fresh(final, clock()) and final.generation == current.generation
+                        guard(_sender_fresh(final, clock()) and final.generation == current.generation
                               and final.sequence >= current.sequence
                               and final.image.size == current.image.size,
-                              "capture changed during final verification")
+                              "sender frame unconfirmed/changed during final verification")
                         if final.sequence != current.sequence:
                             guard(walk.route.last.unchanged(observe(detector, final, region)),
                                   "selection changed at final verification")
-                        guard(_fresh(final, clock()), "final capture no longer fresh")
+                        guard(_sender_fresh(final, clock()), "final capture no longer fresh")
                         win.tap(key)
 
                     walk.frame(ob, generation=sample.generation, sequence=sample.sequence,
@@ -297,7 +357,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             active = win.pressed(win.F8)
             if not started and active and not latch and ready is not None:
                 ob, s = ready
-                if _fresh(s, clock()):
+                if _sender_fresh(s, clock()):
                     win.arm()
                     arm_point = Point.from_observation(ob)
                     arm_generation = s.generation
@@ -430,7 +490,9 @@ def main(argv=None):
             if args.input:
                 return run_images(args.input, detector, recorder,
                                   once=args.once or args.force_once, region=args.region)
-            source = ScreenSource() if args.screen else SpoutSource(args.sender, catalog.root / "receiver-logs")
+            source = (ScreenSource() if args.screen else
+                      SpoutSource(args.sender, catalog.root / "receiver-logs",
+                                  allow_fallback=args.mode == "manual"))
             try:
                 if args.mode == "manual":
                     # Poll F9 only; manual never instantiates a key sender.

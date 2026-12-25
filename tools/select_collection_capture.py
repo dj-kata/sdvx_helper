@@ -41,7 +41,10 @@ BOXES = {
 INNER = (32, 33, 352, 319)  # Unobstructed comparison area, not storage ROI.
 TURN = {0: None, 90: Image.Transpose.ROTATE_270,
         180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
-MARKERS = ("review_state.json", "proposals.json", "decisions.json",
+REVIEW_MARKER = "collection-review-round.json"
+REVIEW_PREPARING = ".collection-review-preparing"
+RECEIVER_LOGS = "receiver-logs"
+MARKERS = (REVIEW_MARKER, REVIEW_PREPARING, "review_state.json", "proposals.json", "decisions.json",
            "demo-decisions.json", "addon.json", "addon.transaction", "addon.next",
            "local_approvals.json", "export.json")
 PROGRESS = "collection-progress.json"
@@ -237,11 +240,235 @@ def _thumbnail_match(image):
     return float((x*y).mean() / max(1., x.std()*y.std())) >= .55
 
 
+# The old flat-panel contrast ceiling remains the ceiling for unexplained
+# local contrast. Do not raise PR4's digit/badge limits to accept empty cells.
+BACKGROUND_RESIDUAL = 12
+
+
+def _rgb_region(image, box):
+    return np.asarray(image.crop(box).convert("RGB"), dtype=np.int16)
+
+
+def _background_residual(rgb):
+    """Separate smooth row/column shading from local strokes.
+
+    Median profiles are robust to a small number of corner/bevel/glyph pixels.
+    A thin stripe covering a whole row/column must not disappear into the
+    profiles: require the estimated profiles themselves to vary smoothly.
+    """
+    row = np.median(rgb, axis=1, keepdims=True)
+    remaining = rgb - row
+    col = np.median(remaining, axis=0, keepdims=True)
+    def smooth_profile(profile, axis):
+        # A blurred stripe covering the full width/height may have no
+        # abrupt individual step. It still creates a localized rise/fall,
+        # unlike a monotone shaded field. Preserve the local contrast cap
+        # for that excursion as well, allowing small quantization noise.
+        fall = np.max(np.maximum.accumulate(profile, axis=axis)-profile, axis=axis)
+        rise = np.max(profile-np.minimum.accumulate(profile, axis=axis), axis=axis)
+        if np.max(np.abs(np.diff(profile, axis=axis)), initial=0) > BACKGROUND_RESIDUAL:
+            return False
+        if np.max(np.minimum(fall, rise)) <= BACKGROUND_RESIDUAL:
+            return True
+        # Broad curved shading is possible as well. Fit only a low-order
+        # whole-panel profile, not local knots that could absorb a stroke.
+        values = np.moveaxis(profile, axis, 0).reshape(profile.shape[axis], -1)
+        x = np.linspace(-1., 1., len(values))
+        basis = np.column_stack((np.ones_like(x), x, x*x))
+        coefficients, *_ = np.linalg.lstsq(basis, values, rcond=None)
+        return np.max(np.abs(values-basis@coefficients)) <= BACKGROUND_RESIDUAL
+
+    smooth = smooth_profile(row, 0) and smooth_profile(col, 1)
+    return np.max(np.abs(remaining - col), axis=2) > BACKGROUND_RESIDUAL, smooth
+
+
+def _no_white_ink(rgb):
+    # A bright achromatic field is not reliable empty-panel evidence.
+    return not np.any(rgb.min(axis=2) > 155)
+
+
+def _plain_background(rgb):
+    if not _no_white_ink(rgb):
+        return False
+    if np.ptp(rgb, axis=(0, 1)).max() <= BACKGROUND_RESIDUAL:
+        return True
+    ink, smooth = _background_residual(rgb)
+    return smooth and not ink.any()
+
+
 def _blank(image, box):
-    # Only a clearly dark, essentially flat area qualifies. Dim strokes,
-    # partial glyphs and colored/high-luma fields cannot establish blank.
-    rgb = np.asarray(image.crop(box).convert("RGB"), dtype=np.int16)
-    return int(rgb.max()) <= 80 and int(np.ptp(rgb, axis=(0, 1)).max()) <= 12
+    """A clear smooth field, including shading, but no local glyph strokes."""
+    rgb = _rgb_region(image, box)
+    # Preserve the original dark-field bound; only the spatial contrast
+    # condition is replaced with background evidence.
+    return int(rgb.max()) <= 80 and _plain_background(rgb)
+
+
+def _remove_corner_bevel(ink, *, bottom, right):
+    """Accept only a small, connected, tapering wedge touching the corner.
+
+    A fixed masked strip would discard a partial digit. In particular,
+    disconnected strokes or an inset/constant-width bar are not bevels.
+    Each accepted row must start at the actual panel edge; a residual
+    component must end within the bounded corner cap.
+    """
+    view = ink[::-1 if bottom else 1, ::-1 if right else 1]
+    height, width = 12, 8
+    if not view[0, 0]:
+        return
+    spans = []
+    for row in view[:height]:
+        occupied = np.flatnonzero(row[:width])
+        if not len(occupied):
+            break
+        count = len(occupied)
+        if not np.array_equal(occupied, np.arange(count)):
+            return
+        spans.append(count)
+    # A genuine wedge tapers; a straight vertical stroke is not sufficient.
+    if (not spans or len(spans) >= height or spans[0] >= width
+            or spans[-1] >= spans[0] or spans[-1] > 2
+            or any(b > a for a, b in zip(spans, spans[1:]))):
+        return
+    if view[len(spans), :width].any():
+        return
+    for i, count in enumerate(spans):
+        view[i, :count] = False
+
+
+def _blank_cell(image, box):
+    """PR4 already measured both digits blank; verify background geometry too."""
+    rgb = _rgb_region(image, box)
+    if int(rgb.max()) > 80:
+        return False
+    if np.ptp(rgb, axis=(0, 1)).max() <= BACKGROUND_RESIDUAL:
+        return True
+    ink, smooth = _background_residual(rgb)
+    if not smooth:
+        return False
+    for bottom in (False, True):
+        for right in (False, True):
+            _remove_corner_bevel(ink, bottom=bottom, right=right)
+    # No blanket margin exclusion: every unexplained pixel is significant.
+    return not ink.any()
+
+
+def _unhighlighted_tabs(image, slot):
+    """Use relative evidence from the four strips, not an absolute dark cutoff."""
+    if slot is not None:
+        return False
+    tabs = np.stack([_rgb_region(image, (x, 4, x+62, 16)) for x in TAB_X])
+    if int(tabs.max()) > 80 or not all(_plain_background(tab) for tab in tabs):
+        return False
+    means = tabs.mean(axis=(1, 2))
+    # Reject unequal highlights even if PR4 couldn't choose one (including
+    # two tied bright tabs). All strips must be comparable in color/energy.
+    if np.ptp(means, axis=0).max() > BACKGROUND_RESIDUAL or np.ptp(means.mean(axis=1)) > 8:
+        return False
+    shaded = tabs - means[:, None, None, :]
+    return np.max(np.ptp(shaded, axis=0)) <= BACKGROUND_RESIDUAL
+
+
+def _runs(indices):
+    """Contiguous edge samples, representing one (possibly antialiased) seam."""
+    return np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+
+
+def _plane(rgb, mask):
+    """Fit a broad band's smooth background, then test every remaining pixel."""
+    y, x = np.indices(rgb.shape[:2])
+    coords = np.stack((np.ones_like(x), x / rgb.shape[1], y / rgb.shape[0]), axis=-1)
+    coefficients, *_ = np.linalg.lstsq(coords[mask], rgb[mask], rcond=None)
+    fitted = coords @ coefficients
+    if np.max(np.abs(rgb[mask] - fitted[mask]), initial=0) > BACKGROUND_RESIDUAL:
+        return None
+    return fitted
+
+
+def _coherent_badge_background(rgb):
+    """Verify broad shading or continuous panel seams, not dim glyphs.
+
+    A folder badge may show a sloped two-tone panel. A seam must cross the
+    whole inner panel with consistent slope, at most three contiguous edge
+    samples per column. Each adjacent band must be broad and planar. Thin
+    strokes, patchy edge fragments and arbitrary decorations cannot be fitted
+    as a panel background and therefore remain unknown.
+    """
+    # The selected-row badge may be brighter than the left empty panels,
+    # but must still include a substantial dark background area. A uniform
+    # dim-white or bright saturated block is not proof of absent glyphs.
+    if int(rgb.max()) > 155 or np.mean(rgb.max(axis=2) <= 80) < .05:
+        return False
+    if _plain_background(rgb):
+        return True
+    if not _no_white_ink(rgb):
+        return False
+    height, width = rgb.shape[:2]
+    edges = np.max(np.abs(np.diff(rgb, axis=0)), axis=2) > BACKGROUND_RESIDUAL
+    starts, ends = [], []
+    n = None
+    for i in range(width):
+        runs = _runs(np.flatnonzero(edges[:, i]))
+        if not all(1 <= len(run) <= 3 for run in runs):
+            return False
+        if n is None:
+            n = len(runs)
+        if n not in (1, 2) or len(runs) != n:
+            return False
+        starts.append([int(run[0]) for run in runs])
+        ends.append([int(run[-1]) for run in runs])
+    starts, ends = np.array(starts).T, np.array(ends).T
+    centers = (starts+ends)/2
+    x = np.arange(width)
+    for line in centers:
+        linear = np.polyval(np.polyfit(x, line, 1), x)
+        if np.max(np.abs(line-linear)) > 2.0 or np.max(np.abs(np.diff(line))) > 3:
+            return False
+    # Allow one adjacent interpolation pixel on each side of the measured
+    # seam (bilinear normalization can spread a step just below the edge
+    # detector's local contrast). These pixels are still checked below.
+    starts, ends = starts-1, ends+1
+    # Keep endpoints in the neighboring background bands; do not accept an
+    # arbitrarily thin stripe as a separate background.
+    band_bounds = list(zip(np.vstack((np.zeros(width, dtype=int), ends+1)),
+                           np.vstack((starts, np.full(width, height-1, dtype=int)))))
+    if any(np.min(upper-lower+1) < 6 for lower, upper in band_bounds):
+        return False
+    y = np.arange(height)[:, None]
+    fitted = []
+    for lower, upper in band_bounds:
+        mask = (y >= lower) & (y <= upper)
+        model = _plane(rgb, mask)
+        if model is None:
+            return False
+        fitted.append(model)
+    # Every transition pixel must interpolate the neighboring backgrounds.
+    # This also checks bilinear rescaling/antialiasing instead of ignoring a
+    # strip where a small text stroke might otherwise hide.
+    for i, (start, end) in enumerate(zip(starts, ends)):
+        transition = (y > start) & (y <= end)
+        if transition.any():
+            a, b = fitted[i][transition], fitted[i+1][transition]
+            delta = b-a
+            scale = np.sum(delta*delta, axis=1)
+            t = np.divide(np.sum((rgb[transition]-a)*delta, axis=1), scale,
+                          out=np.zeros_like(scale), where=scale > 0)
+            blend = a + np.clip(t, 0, 1)[:, None]*delta
+            if np.max(np.abs(rgb[transition]-blend)) > BACKGROUND_RESIDUAL:
+                return False
+            alpha = np.zeros(transition.shape)
+            alpha[transition] = t
+            for col in range(width):
+                profile = alpha[transition[:, col], col]
+                if np.any(np.diff(profile) < -.12):
+                    return False
+    return True
+
+
+def _blank_badge(image):
+    # Inspect the surrounding inner panel as well as both PR4 glyph ROIs:
+    # a real broad seam must continue outside a partial/individual number.
+    return _coherent_badge_background(_rgb_region(image, (4, 6, 80, 64)))
 
 
 def _classify(image, calibration, geometry):
@@ -250,29 +477,27 @@ def _classify(image, calibration, geometry):
     parts = crops(image)
     measured = analyze_images({k+".png": v for k, v in parts.items()}, calibration)
     levels, details = tuple(measured["levels"]), measured["level_details"]
-    slot, slot_details = measured["slot"], measured["slot_details"]
+    slot = measured["slot"]
     title = np.asarray(image.crop((151, 916, 529, 942)).convert("L"))
     level = np.asarray(image.crop((581, 977, 635, 1021)).convert("L"))
 
-    tab_empty = slot is None and slot_details.get("brightness", 1) < .08 and all(
-        _blank(parts["levels"], (x, 4, x+62, 16)) for x in TAB_X)
-    left_empty = (_blank(parts["title"], (2, 3, 382, 31))
-                  and _blank(parts["title"], (2, 35, 382, 64)))
-    right_empty = all(_blank(parts["difficulty"], box)
-                      for box in (RIGHT_LEVEL_BOX, RIGHT_SLOT_BOX))
-    # PR4 blank is necessary but insufficient: dim glyphs below its white
-    # transform are not proof of empty slots, nor is missing calibration.
-    cells_empty = len(details) == 4 and all(d["status"] == "blank" for d in details)
-    cells_empty = cells_empty and all(_blank(parts["levels"], (x, 20, x+54, 70))
-                                       for x in (47, 162, 276, 391))
-    if (set(calibration["digits"]) == set(range(10)) and tab_empty
-            and cells_empty and left_empty and right_empty):
-        # A selected folder name on the right is positive non-dark evidence.
-        # Do not call a transient blank list, missing crop or fade a folder.
-        if not _ink(_text_mask(parts["title_right"].crop((2, 5, 406, 35)), (404, 15))):
-            return Observation("unknown", "non-song row text not established", geometry)
-        return Observation("folder", "explicitly blank difficulty/left title; non-song candidate",
-                           geometry, parts, Signature.make(parts, folder=True))
+    # Only consider a folder when PR4 independently measured all four
+    # cells as blank, no selected tab, and complete digit calibration.
+    # This avoids trying any geometric background fit for an ordinary song.
+    if (slot is None and set(calibration["digits"]) == set(range(10))
+            and len(details) == 4 and all(d["status"] == "blank" for d in details)):
+        tab_empty = _unhighlighted_tabs(parts["levels"], slot)
+        cells_empty = tab_empty and all(_blank_cell(parts["levels"], (x, 20, x+54, 70))
+                                        for x in (47, 162, 276, 391))
+        left_empty = (cells_empty and _blank(parts["title"], (2, 3, 382, 31))
+                      and _blank(parts["title"], (2, 35, 382, 64)))
+        if left_empty and _blank_badge(parts["difficulty"]):
+            # A selected folder name on the right is positive non-dark
+            # evidence. Do not call a transient blank list or fade a folder.
+            if not _ink(_text_mask(parts["title_right"].crop((2, 5, 406, 35)), (404, 15))):
+                return Observation("unknown", "non-song row text not established", geometry)
+            return Observation("folder", "explicitly blank difficulty/left title; non-song candidate",
+                               geometry, parts, Signature.make(parts, folder=True))
     # Keep the prototype's song evidence gate (title, level, synchronized
     # illustration). PR4 adds selected-tab/level and reliable badge conflicts.
     if ((title > 135).sum() < 10 or np.median(title) > 115
@@ -284,7 +509,7 @@ def _classify(image, calibration, geometry):
             or any(v is not None and not 1 <= v <= 20 for v in levels)):
         return Observation("unknown", "cannot establish available chart levels and selected slot", geometry)
     # Distinguish a fourth-slot reading failure/low signal from real emptiness.
-    if details[3]["status"] == "blank" and not _blank(parts["levels"], (391, 20, 445, 70)):
+    if details[3]["status"] == "blank" and not _blank_cell(parts["levels"], (391, 20, 445, 70)):
         return Observation("unknown", "fourth-slot blank is not clear", geometry)
     idx = SLOTS.index(slot)
     if (levels[idx] is None or measured["right_check"]["status"] == "conflict"
@@ -406,14 +631,45 @@ def _sync_directory(path):
             os.close(fd)
 
 
+def validate_receiver_logs(path):
+    """Allow only the collector's existing logger layout.
+
+    The rotating logger uses ordinary log files directly in log/.  Never
+    follow a link or rotate a hard-linked file into a different work area.
+    An empty receiver-logs directory is valid after failed initialization.
+    """
+    import re
+    path = proposal.safe_path(path)
+    if not path.is_dir():
+        raise ValueError("receiver-logs must be a directory")
+    for child in path.iterdir():
+        info = child.lstat()
+        if (child.name != "log" or proposal.is_link(info)
+                or not stat.S_ISDIR(info.st_mode)):
+            raise ValueError("unexpected receiver-logs entry")
+        for entry in child.iterdir():
+            info = entry.lstat()
+            if (proposal.is_link(info) or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]+\.log(?:\.[1-3])?", entry.name)):
+                raise ValueError("unexpected or linked receiver log")
+
+
 def _ordinary_tree(root):
     def fail(error):
         raise error
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
         parent = Path(directory)
-        if parent == root and any(not name.startswith(("chart_", ".pending-")) for name in dirs):
-            raise ValueError("choose an individual collection directory, not its parent")
-        if any(name in files or name in dirs for name in MARKERS):
+        if parent == root:
+            if any(not (name.startswith(("chart_", ".pending-")) or
+                        name == RECEIVER_LOGS) for name in dirs):
+                raise ValueError("choose an individual collection directory, not its parent")
+            if RECEIVER_LOGS in files:
+                raise ValueError("receiver-logs must be a directory")
+            if RECEIVER_LOGS in dirs:
+                validate_receiver_logs(root / RECEIVER_LOGS)
+        if (any(name in files or name in dirs for name in MARKERS)
+                or any(name.casefold().startswith("round-") for name in dirs)):
             raise ValueError("collection overlaps an existing review or registration")
         for names, predicate in ((dirs, stat.S_ISDIR), (files, stat.S_ISREG)):
             for name in names:
@@ -429,8 +685,14 @@ def _safe_collection(root, protected):
     for item in protected:
         if proposal.overlap(root, proposal.safe_path(item, missing=True)):
             raise ValueError("collection overlaps a protected input/output")
-    if any(p.name.startswith("chart_") for p in (root, *root.parents)):
+    if any(p.name.casefold().startswith("chart_") for p in (root, *root.parents)):
         raise ValueError("collection cannot be a captured chart directory")
+    # ReviewNew reserves its round-* namespace before any snapshot is
+    # written. This also protects a freshly created round in the small
+    # interval before its preparing marker is installed.
+    if any(p.name.casefold().startswith("round-") or p.name.casefold() == RECEIVER_LOGS
+           for p in (root, *root.parents)):
+        raise ValueError("collection overlaps reserved review or receiver log directory")
     for parent in (root, *root.parents):
         if any((parent/name).exists() or (parent/name).is_symlink() for name in MARKERS):
             raise ValueError("collection overlaps an existing review or registration")

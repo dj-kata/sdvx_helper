@@ -162,7 +162,8 @@ class Source:
         if index not in self.cache:
             self.cache[index] = frame(min(self.song, 2), self.slot,
                                       folder=self.folder or self.song >= 2)
-        return Sample(self.cache[index], self.generation, round(20*self.clock.now), self.clock.now)
+        return Sample(self.cache[index], self.generation, round(20*self.clock.now), self.clock.now,
+                      sender_new=True)
 
 
 class Keys:
@@ -271,7 +272,7 @@ class DriverEntry(unittest.TestCase):
                 # Latest-sample race after the ordinary loop observation
                 # and before the first arrow. No focus manipulation or input.
                 if rec.saved and last[1] >= 2:
-                    return Sample(changed, sample.generation, sample.sequence+1, sample.at)
+                    return Sample(changed, sample.generation, sample.sequence+1, sample.at, sender_new=True)
                 return sample
             source.poll = poll
             with self.assertRaises(Halt):
