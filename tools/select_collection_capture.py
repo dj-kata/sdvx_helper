@@ -336,6 +336,125 @@ def _remove_corner_bevel(ink, *, bottom, right):
         view[i, :count] = False
 
 
+def _residual_values(rgb):
+    """Signed residual of the same robust separable background model."""
+    values = rgb - np.median(rgb, axis=1, keepdims=True)
+    return values - np.median(values, axis=0, keepdims=True)
+
+
+def _components(mask):
+    """Eight-connected components on these small panel masks."""
+    remaining = set(zip(*np.nonzero(mask)))
+    while remaining:
+        point = remaining.pop()
+        points = [point]
+        for y, x in points:
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    neighbor = y+dy, x+dx
+                    if neighbor in remaining:
+                        remaining.remove(neighbor)
+                        points.append(neighbor)
+        yield np.asarray(points, dtype=int).T
+
+
+def _embossed_cell_background(rgb, unexplained):
+    """Recognize a repeated, bilaterally symmetric, softly embossed motif.
+
+    This fallback is structural rather than a pixel template: two separated
+    pairs of compact lobes and a central compact lobe corroborate a symmetric
+    panel texture. A partial digit on its own, a long stroke, a bright spot,
+    or a single arbitrary symmetric blob does not establish that evidence.
+    Every >12 residual must belong to the corroborated motif. No interior
+    pixels are discarded, and the PR4 per-digit blank gate remains required.
+    """
+    height, width = rgb.shape[:2]
+    upper = height // 4  # reserved for the already checked corner bevels
+    if unexplained[:upper].any():
+        return False
+    residual = _residual_values(rgb)
+    # The median estimator must not swallow a new stroke as background
+    # simply because the two existing lobes already occupy part of a row.
+    # For embossed evidence the underlying profiles must vary much more
+    # slowly than the unexplained-pixel contrast ceiling.
+    interior = rgb[upper:]
+    row = np.median(interior, axis=1, keepdims=True)
+    col = np.median(interior-row, axis=0)
+    if (np.abs(np.diff(row, axis=0)).max() > BACKGROUND_RESIDUAL/3
+            or np.abs(np.diff(col, axis=0)).max() > BACKGROUND_RESIDUAL/3):
+        return False
+    # Texture is softly raised, not a dark cutout or a sharp overlaid glyph.
+    if np.any(residual[unexplained] < -BACKGROUND_RESIDUAL):
+        return False
+    if (np.max(np.abs(np.diff(rgb[upper:], axis=0))) > BACKGROUND_RESIDUAL
+            or np.max(np.abs(np.diff(rgb[upper:], axis=1))) > BACKGROUND_RESIDUAL):
+        return False
+    low = np.max(residual, axis=2) > BACKGROUND_RESIDUAL / 2
+    low[:upper] = False
+    lobes = []
+    for ys, xs in _components(low):
+        strong = bool(unexplained[ys, xs].any())
+        h, w = int(np.ptp(ys))+1, int(np.ptp(xs))+1
+        # Bounded, compact connected ornaments, not digit-length strokes.
+        if max(h, w) > min(height, width) / 4 or max(h, w) > 3*min(h, w):
+            if strong:
+                return False
+            continue
+        if len(xs) < 6:
+            if strong:
+                return False
+            continue
+        lobes.append((float(ys.mean()), float(xs.mean()), len(xs), h, w))
+    if not lobes:
+        return False
+
+    # Permit a small common offset of the symmetry axis from crop center
+    # (rescaling/ROI rounding). Matching is global; no per-pixel search.
+    max_shift = width // 14
+    for shift in range(-max_shift, max_shift+1):
+        indices = width-1-np.arange(width)+shift
+        valid = (indices >= 0) & (indices < width)
+        if unexplained[:, ~valid].any():
+            continue
+        reflected = residual[upper:, indices[valid]]
+        observed = residual[upper:, valid]
+        # Reflection is an additional positive identity check: require
+        # tighter agreement than the ordinary unexplained-contrast limit.
+        if np.max(np.abs(observed-reflected)) > BACKGROUND_RESIDUAL * .75:
+            continue
+        center = (width-1+shift)/2
+        middle = [i for i, (_, x, _, h, w) in enumerate(lobes)
+                  if abs(x-center) <= max(2., w/2) and max(h,w) <= 2*min(h,w)]
+        if len(middle) != 1:
+            continue
+        left = [i for i, (_, x, *_rest) in enumerate(lobes)
+                if i not in middle and x < center]
+        right = [i for i, (_, x, *_rest) in enumerate(lobes)
+                 if i not in middle and x > center]
+        used = set(middle)
+        pair_rows = []
+        for i in left:
+            y, x, area, *_ = lobes[i]
+            options = []
+            for j in right:
+                yy, xx, other_area, *_ = lobes[j]
+                if (j not in used and abs(y-yy) <= height*.06
+                        and abs(x+xx-2*center) <= width*.06
+                        and .4 <= area/other_area <= 2.5):
+                    options.append((abs(y-yy)+abs(x+xx-2*center), j))
+            if options:
+                _, j = min(options)
+                used.update((i,j))
+                pair_rows.append((y+lobes[j][0])/2)
+        # Distinct pairs in both vertical bands support a repeated ornament,
+        # not merely a coincidental mirror match of one marked glyph.
+        if (len(pair_rows) >= 2 and max(pair_rows)-min(pair_rows) >= height/4
+                and min(pair_rows) < lobes[middle[0]][0] < max(pair_rows)
+                and len(used) == len(lobes)):
+            return True
+    return False
+
+
 def _blank_cell(image, box):
     """PR4 already measured both digits blank; verify background geometry too."""
     rgb = _rgb_region(image, box)
@@ -349,16 +468,54 @@ def _blank_cell(image, box):
     for bottom in (False, True):
         for right in (False, True):
             _remove_corner_bevel(ink, bottom=bottom, right=right)
-    # No blanket margin exclusion: every unexplained pixel is significant.
-    return not ink.any()
+    if not ink.any():
+        return True
+    return _embossed_cell_background(rgb, ink)
+
+
+def _tab_end_evidence(rgb):
+    """A shallow raised strip may have bevels at the two ends.
+
+    Return an explanation mask only for signed residuals with the geometry
+    of edge-attached ends: dark lower corners and tiny bright upper tips.
+    No whole strip or arbitrary corner rectangle is masked.
+    """
+    ink, smooth = _background_residual(rgb)
+    if not smooth:
+        return None
+    residual = _residual_values(rgb)
+    height, width = ink.shape
+    lower_sides = set()
+    for ys, xs in _components(ink):
+        left = int(xs.max()) < width / 6 and int(xs.min()) == 0
+        right = int(xs.min()) >= width * 5 / 6 and int(xs.max()) == width-1
+        if not (left or right):
+            return None
+        if (int(ys.max()) == height-1 and int(ys.min()) >= height * 3 / 4
+                and np.all(residual[ys, xs] <= BACKGROUND_RESIDUAL)):
+            lower_sides.add("left" if left else "right")
+        elif (int(ys.max()) < 2 and len(xs) <= 2
+              and np.all(residual[ys, xs] >= -BACKGROUND_RESIDUAL)):
+            pass
+        else:
+            return None
+    if ink.any():
+        # The beveled ends must belong to an actual broad raised strip,
+        # not four arbitrary dark marks on otherwise flat tabs.
+        row = np.median(rgb, axis=(1, 2))
+        if (lower_sides != {"left", "right"}
+                or row[-1] - row[0] <= BACKGROUND_RESIDUAL
+                or row[-1] <= row[height//2]):
+            return None
+    return ink
 
 
 def _unhighlighted_tabs(image, slot):
-    """Use relative evidence from the four strips, not an absolute dark cutoff."""
+    """Use four comparable unhighlighted strips, with checked edge geometry."""
     if slot is not None:
         return False
     tabs = np.stack([_rgb_region(image, (x, 4, x+62, 16)) for x in TAB_X])
-    if int(tabs.max()) > 80 or not all(_plain_background(tab) for tab in tabs):
+    if int(tabs.max()) > 80:
         return False
     means = tabs.mean(axis=(1, 2))
     # Reject unequal highlights even if PR4 couldn't choose one (including
@@ -366,7 +523,19 @@ def _unhighlighted_tabs(image, slot):
     if np.ptp(means, axis=0).max() > BACKGROUND_RESIDUAL or np.ptp(means.mean(axis=1)) > 8:
         return False
     shaded = tabs - means[:, None, None, :]
-    return np.max(np.ptp(shaded, axis=0)) <= BACKGROUND_RESIDUAL
+    spread = np.max(np.ptp(shaded, axis=0), axis=2)
+    if all(_plain_background(tab) for tab in tabs):
+        return np.max(spread) <= BACKGROUND_RESIDUAL
+    masks = [_tab_end_evidence(tab) for tab in tabs]
+    if any(mask is None or not mask.any() for mask in masks):
+        return False
+    # Phase variation of the bevel is allowed only where a checked physical
+    # end actually explains the residual. Use robust median color alignment
+    # here: unequal widths of the end bevels should not bias the offset of
+    # the unaffected broad strip. The pointwise contrast limit is unchanged.
+    aligned = tabs - np.median(tabs, axis=(1, 2))[:, None, None, :]
+    spread = np.max(np.ptp(aligned, axis=0), axis=2)
+    return not np.any((spread > BACKGROUND_RESIDUAL) & ~np.any(masks, axis=0))
 
 
 def _runs(indices):
@@ -385,24 +554,8 @@ def _plane(rgb, mask):
     return fitted
 
 
-def _coherent_badge_background(rgb):
-    """Verify broad shading or continuous panel seams, not dim glyphs.
-
-    A folder badge may show a sloped two-tone panel. A seam must cross the
-    whole inner panel with consistent slope, at most three contiguous edge
-    samples per column. Each adjacent band must be broad and planar. Thin
-    strokes, patchy edge fragments and arbitrary decorations cannot be fitted
-    as a panel background and therefore remain unknown.
-    """
-    # The selected-row badge may be brighter than the left empty panels,
-    # but must still include a substantial dark background area. A uniform
-    # dim-white or bright saturated block is not proof of absent glyphs.
-    if int(rgb.max()) > 155 or np.mean(rgb.max(axis=2) <= 80) < .05:
-        return False
-    if _plain_background(rgb):
-        return True
-    if not _no_white_ink(rgb):
-        return False
+def _badge_full_width_bands(rgb):
+    """Check the original case of broad planar bands crossing every column."""
     height, width = rgb.shape[:2]
     edges = np.max(np.abs(np.diff(rgb, axis=0)), axis=2) > BACKGROUND_RESIDUAL
     starts, ends = [], []
@@ -463,6 +616,207 @@ def _coherent_badge_background(rgb):
                 if np.any(np.diff(profile) < -.12):
                     return False
     return True
+
+
+def _badge_dilate(mask):
+    expanded = mask.copy()
+    expanded[1:] |= mask[:-1]
+    expanded[:-1] |= mask[1:]
+    expanded[:, 1:] |= mask[:, :-1]
+    expanded[:, :-1] |= mask[:, 1:]
+    return expanded
+
+
+def _badge_seams(dark):
+    """Require open, broad-scale polygonal contours on the pixel grid."""
+    height, width = dark.shape
+    graph = {}
+
+    def add(a, b):
+        graph.setdefault(a, []).append(b)
+        graph.setdefault(b, []).append(a)
+
+    for y, x in np.argwhere(dark[:, 1:] != dark[:, :-1]):
+        add((y, x+1), (y+1, x+1))
+    for y, x in np.argwhere(dark[1:] != dark[:-1]):
+        add((y+1, x), (y+1, x+1))
+    if not graph or any(len(neighbors) > 2 for neighbors in graph.values()):
+        return False
+    ends = [p for p, links in graph.items() if len(links) == 1]
+    if not ends or any(y not in (0, height) and x not in (0, width) for y, x in ends):
+        return False
+    visited = set()
+
+    def broad_segments(points):
+        # Trace independent straight sections, not a fixed shape or slope.
+        # Bound work as soon as the maximum number of sections is exceeded;
+        # an arbitrary long zigzag must not trigger unbounded recursion.
+        pending = [points]
+        accepted = 0
+        while pending:
+            if len(pending) + accepted > 6:
+                return False
+            section = pending.pop()
+            vector = section[-1] - section[0]
+            length = np.linalg.norm(vector)
+            if length < min(height, width)/6:
+                return False
+            offset = section - section[0]
+            distance = np.abs(vector[0]*offset[:, 1]-vector[1]*offset[:, 0]) / length
+            split = int(distance.argmax())
+            # 1.75 px accounts for grid staircase and resize rounding.
+            if distance[split] <= 1.75:
+                accepted += 1
+            else:
+                pending.extend((section[:split+1], section[split:]))
+        return accepted > 0
+
+    for start in ends:
+        if start in visited:
+            continue
+        points = [start]
+        visited.add(start)
+        while (next_point := next((p for p in graph[points[-1]] if p not in visited), None)) is not None:
+            points.append(next_point)
+            visited.add(next_point)
+        if not broad_segments(np.array(points)):
+            return False
+    return len(visited) == len(graph)  # a closed contour can be a glyph
+
+
+def _badge_broad_components(mask):
+    # Every independently colored region must have a genuinely broad core.
+    # A narrow stripe reaching the edge is not a second background color.
+    inner = mask.copy()
+    for _ in range(3):
+        inner = ~_badge_dilate(~inner)
+        inner[[0, -1], :] = False
+        inner[:, [0, -1]] = False
+    if not inner.any():
+        return False
+    reachable = inner
+    while True:
+        expanded = _badge_dilate(reachable) & mask
+        if np.array_equal(expanded, reachable):
+            return np.array_equal(expanded, mask)
+        reachable = expanded
+
+
+def _badge_shaded_band(rgb, mask):
+    """One smooth row profile plus a broad cross-panel shade, not local knots."""
+    x = np.linspace(-1., 1., rgb.shape[1])
+    rows = np.flatnonzero(mask.sum(axis=1) >= 6)
+    if len(rows) < 6:
+        return None
+    # Estimate the broad quadratic shade using only within-row comparisons.
+    basis = np.stack((x, x*x), axis=1)
+    groups = [basis[m] for m in mask[rows]]
+    samples = [rgb[y, m] for y, m in zip(rows, mask[rows])]
+    dx = np.concatenate([g-g.mean(axis=0) for g in groups])
+    differences = np.concatenate([v-v.mean(axis=0) for v in samples])
+    coefficients, *_ = np.linalg.lstsq(dx, differences, rcond=None)
+    ramp = basis @ coefficients
+    if np.max(np.abs(np.diff(ramp, axis=0))) > BACKGROUND_RESIDUAL:
+        return None
+    profile = np.array([np.median((rgb[y]-ramp)[mask[y]], axis=0) for y in rows])
+    values = np.stack([np.interp(np.arange(len(rgb)), rows, v) for v in profile.T], axis=1)
+    if (np.max(np.abs(np.diff(values, axis=0))) > BACKGROUND_RESIDUAL
+            or np.max(np.minimum(np.maximum.accumulate(values, axis=0)-values,
+                                 values-np.minimum.accumulate(values, axis=0))) > BACKGROUND_RESIDUAL):
+        return None
+    return values[:, None, :] + ramp
+
+
+def _badge_transition_order(transition, dark, mixing, contrast):
+    """Across each local crossing the color must progress in seam order."""
+    for inside, labels, values, strength in ((transition, dark, mixing, contrast),
+                                              (transition.T, dark.T, mixing.T, contrast.T)):
+        for zone, labels_row, alpha, scale in zip(inside, labels, values, strength):
+            for run in _runs(np.flatnonzero(zone)):
+                if not len(run):
+                    continue
+                left, right = max(0, run[0]-1), min(len(zone)-1, run[-1]+1)
+                section = slice(left, right+1)
+                label = labels_row[section]
+                if np.count_nonzero(label[:-1] != label[1:]) != 1:
+                    continue
+                direction = slice(None, None, 1 if label[0] else -1)
+                a, local = alpha[section][direction], scale[section][direction]
+                if np.max((np.maximum.accumulate(a)-a)*local) > BACKGROUND_RESIDUAL:
+                    return False
+    return True
+
+
+def _badge_piecewise_seams(rgb):
+    """Check broad seams that meet, change slope or leave at a side edge."""
+    lo, hi = np.percentile(rgb, (20, 80), axis=(0, 1))
+    channel = int(np.argmax(hi-lo))
+    span = hi[channel]-lo[channel]
+    if span <= 2*BACKGROUND_RESIDUAL:
+        return False
+    # These are segmentation proposals, not ink-acceptance thresholds. Try
+    # an upper quantile per row as an additional reference: a broad monotone
+    # end shade can reach the global midtone without creating another region.
+    signal = rgb[:, :, channel]
+    cut = lo[channel] + span/2
+    local_cut = np.percentile(signal, 90, axis=1)[:, None] - span/2
+    for threshold in (cut, np.minimum(cut, local_cut)):
+        dark = signal < threshold
+        if not _badge_seams(dark) or not all(_badge_broad_components(m) for m in (dark, ~dark)):
+            continue
+        edge = np.zeros(dark.shape, dtype=bool)
+        across = dark[:, :-1] != dark[:, 1:]
+        down = dark[:-1] != dark[1:]
+        edge[:, :-1] |= across
+        edge[:, 1:] |= across
+        edge[:-1] |= down
+        edge[1:] |= down
+        transition = _badge_dilate(_badge_dilate(edge))
+        models = []
+        for region in (dark, ~dark):
+            solid = region & ~transition
+            for source, mask, transpose in ((rgb, solid, False),
+                                             (rgb.transpose(1, 0, 2), solid.T, True)):
+                model = _badge_shaded_band(source, mask)
+                if model is None:
+                    continue
+                if transpose:
+                    model = model.transpose(1, 0, 2)
+                if np.max(np.abs(rgb[solid]-model[solid]), initial=0) <= BACKGROUND_RESIDUAL:
+                    models.append(model)
+                    break
+        if len(models) != 2:
+            continue
+        a, b = models
+        # At a geometrically established edge, luma and chroma are the
+        # useful residuals: subsampled chroma can shift a little relative
+        # to a luma edge. Solid backgrounds retain the stricter RGB check.
+        ycc = np.array(((.299, -.168736, .5), (.587, -.331264, -.418688),
+                        (.114, .5, -.081312)))
+        delta = (b-a) @ ycc
+        observed = (rgb-a) @ ycc
+        scale = np.sum(delta*delta, axis=2)
+        alpha = np.divide(np.sum(observed*delta, axis=2), scale,
+                          out=np.zeros_like(scale), where=scale > 0)
+        alpha = np.clip(alpha, 0, 1)
+        error = observed - alpha[:, :, None]*delta
+        if (np.max(np.abs(error[transition]), initial=0) <= BACKGROUND_RESIDUAL
+                and _badge_transition_order(transition, dark, alpha, np.max(np.abs(b-a), axis=2))
+                # The underlying segmentation alone can miss a stroke that
+                # resembles a blend. Verify independent isocolor contours.
+                and all(_badge_seams(np.where(transition, alpha < t, dark)) for t in (.5, .75))):
+            return True
+    return False
+
+
+def _coherent_badge_background(rgb):
+    """Check the entire inner panel, including strokes on seam pixels."""
+    # Keep the original dark-area and local residual bounds. Geometry only
+    # explains contrast from broad bands, not arbitrary bright or dim marks.
+    if int(rgb.max()) > 155 or np.mean(rgb.max(axis=2) <= 80) < .05:
+        return False
+    return (_plain_background(rgb) or _badge_full_width_bands(rgb)
+            or _badge_piecewise_seams(rgb))
 
 
 def _blank_badge(image):
