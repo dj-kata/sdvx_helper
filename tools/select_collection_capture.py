@@ -209,23 +209,28 @@ def _clipped_green_status(image):
     return (left, max(0, top-margin), right, min(height, bottom+margin))
 
 
+def _right_title_mask(image, *, clipped_status=True):
+    detached = _detached_right_badge(image)
+    if detached is None and clipped_status:
+        detached = _clipped_green_status(image)
+    if detached is not None:
+        image = image.copy()
+        # Suppress only the independently established UI field before
+        # interpolation. The actual right title and all saved pixels
+        # remain untouched outside this temporary mask.
+        image.paste((0, 0, 0), detached)
+    return _text_mask(image.crop(TITLE_BOXES[2][1]), (404, 15))
+
+
 def _collection_text_masks(parts, *, clipped_status=True):
     """Collection-only masks; retain all original pixels and PR4 features."""
     masks = []
     for name, box in TITLE_BOXES:
         image = parts[name.removesuffix(".png")]
         if name == "title_right.png":
-            detached = _detached_right_badge(image)
-            if detached is None and clipped_status:
-                detached = _clipped_green_status(image)
-            if detached is not None:
-                image = image.copy()
-                # Suppress only the independently established UI field before
-                # interpolation. The actual right title and all saved pixels
-                # remain untouched outside this temporary mask.
-                image.paste((0, 0, 0), detached)
-        masks.append(_text_mask(image.crop(box),
-                                (380, 14) if name == "title.png" else (404, 15)))
+            masks.append(_right_title_mask(image, clipped_status=clipped_status))
+        else:
+            masks.append(_text_mask(image.crop(box), (380, 14)))
     return tuple(masks)
 
 
@@ -300,6 +305,132 @@ def _different_text_reason(a, b):
     return "text difference below independent-evidence threshold"
 
 
+def _pinned_text_position(a, b):
+    """Stricter position witness only for the adjacent-row transition."""
+    if not (_ink(a) and _ink(b)) or a.shape != b.shape:
+        return False
+    delta = np.abs(a-b)
+    return bool(delta.sum() <= .035*int(a.sum()+b.sum()) and delta.max() <= 18)
+
+
+def _shared_title_extent(a, b):
+    """Reject a substantial common prefix or any matching shifted overlap.
+
+    A clipped title can show different portions of one scrolling string.
+    Run this more expensive ambiguity check only after independent row
+    matching, never as positive identification or a general title matcher.
+    """
+    def trim(mask):
+        _, xs = np.nonzero(mask > 20)
+        return mask[:, xs.min():xs.max()+1]
+
+    a, b = trim(a), trim(b)
+    # Too little visible text cannot corroborate a long-title transition.
+    n = min(a.shape[1], b.shape[1], 40)
+    if n < 32:
+        return True
+    if _similar_text_position(a[:, :n], b[:, :n]):
+        return True
+    # Check every entire visible overlap (beyond the ordinary bounded
+    # marquee-shift detector), including the case where one is a substring.
+    for shift in range(64-b.shape[1], a.shape[1]-63):
+        left, right = max(shift, 0), min(a.shape[1], shift+b.shape[1])
+        x, y = a[:, left:right], b[:, left-shift:right-shift]
+        if _ink(x) and _ink(y) and _similar_text_position(x, y):
+            return True
+    return False
+
+
+def _adjacent_title_differs(a, b):
+    if not (_ink(a) and _ink(b)) or text_matches(a, b):
+        return False
+    delta = np.abs(a-b)
+    return (delta.sum() >= .42*int(a.sum()+b.sum())
+            and np.count_nonzero(delta > 50) >= 22
+            and not _shared_title_extent(a, b))
+
+
+def _thumbnail_correlation(a, b):
+    x, y = a-a.mean(), b-b.mean()
+    return float((x*y).mean()/max(1., x.std()*y.std()))
+
+
+@dataclass(eq=False, frozen=True)
+class RowEvidence:
+    """Independent right-list row evidence, not a chart ID or saved crop."""
+    title: np.ndarray
+    thumbnail: np.ndarray
+
+    def same_position(self, other):
+        return (isinstance(other, RowEvidence)
+                and _pinned_text_position(self.title, other.title)
+                and mae(self.thumbnail, other.thumbnail) <= 8
+                and _thumbnail_correlation(self.thumbnail, other.thumbnail) >= .94)
+
+    def same_song(self, sig):
+        current = getattr(sig, "row", None)
+        if (not isinstance(current, RowEvidence) or sig.folder
+                or _may_scroll(self.title) or _may_scroll(current.title)):
+            return False
+        # The unselected and selected row can differ slightly in background
+        # and size, but require a high-confidence position-preserving match
+        # of both actual row title and an unobstructed piece of its thumbnail.
+        delta = np.abs(self.title-current.title)
+        return (_ink(self.title) and _ink(current.title)
+                and delta.sum() < .10*int(self.title.sum()+current.title.sum())
+                and np.count_nonzero(delta > 78) < 14
+                and mae(self.thumbnail, current.thumbnail) <= 10
+                and _thumbnail_correlation(self.thumbnail, current.thumbnail) >= .94)
+
+    def source_matches(self, previous, current, adjacent):
+        """Confirm the observed row pair and same title position before DOWN."""
+        return (previous.row is not None and previous.row.same_position(current.row)
+                and self.same_position(adjacent)
+                and previous.stationary_title_positions(current))
+
+    def clipped_transition_reason(self, previous, current):
+        """Return the reason to withhold the clipped-title-specific proof."""
+        if not self.same_song(current):
+            return "next song does not match the previous adjacent row"
+        if (previous.row is None
+                or mae(previous.row.thumbnail, self.thumbnail) < 18
+                or _thumbnail_correlation(previous.row.thumbnail, self.thumbnail) > .88):
+            return "previous selected and adjacent thumbnails not independently distinct"
+        if not any(_may_scroll(sig.titles[i]) for sig in (previous, current) for i in (0, 2)):
+            return "no clipped title requiring adjacent evidence"
+        for i, name in ((0, "left title"), (2, "right title")):
+            if not _adjacent_title_differs(previous.titles[i], current.titles[i]):
+                return name + ": independent difference not established (overlap/prefix)"
+        return None
+
+
+def _list_row_evidence(image, offset, title=None):
+    """Read a row only with visible list structure at the normalized pitch.
+
+    A guessed vertical offset alone is insufficient. Verify a dark header,
+    the broad light-to-dark junction before the title strip and (for a
+    nonselected row) its separator. The old selected-row UI gate remains
+    independent; no new classification accepts a previously unknown screen.
+    """
+    if offset not in (0, 174):
+        return None
+    x, right = 748, 1044
+    gray = np.asarray(image.crop((x, 874+offset, right, 1053+offset)).convert("L"))
+    if (np.max((gray[:10] < 40).mean(axis=1)) < .90
+            or np.count_nonzero((gray[123:127] > 130).mean(axis=1) > .75) < 2
+            or np.median(gray[133:161]) > 90
+            or (offset and np.max((gray[-9:] < 60).mean(axis=1)) < .90)):
+        return None
+    if title is None:
+        title = _right_title_mask(image.crop((648, 1002+offset, 1056, 1044+offset)))
+    if not _ink(title) or (offset and _may_scroll(title)):
+        return None
+    thumbnail = small(image.crop((578, 884+offset, 724, 972+offset)), (24, 16))
+    if np.std(thumbnail.mean(axis=2)) < 12:
+        return None
+    return RowEvidence(title, thumbnail)
+
+
 def _parts_check(parts):
     if set(parts) != set(BOXES):
         raise ValueError("capture must contain exactly five crops")
@@ -327,6 +458,7 @@ class Signature:
     titles: tuple[np.ndarray, np.ndarray, np.ndarray]
     exact_key: bytes
     folder: bool = False
+    row: RowEvidence | None = None
 
     @classmethod
     def make(cls, parts, *, folder=False):
@@ -369,6 +501,11 @@ class Signature:
                      if not _similar_text_position(self.titles[i], other.titles[i])
                      and _matching_text_shift(self.titles[i], other.titles[i]))
 
+    def stationary_title_positions(self, other):
+        return (not self.folder and not other.folder
+                and all(_pinned_text_position(self.titles[i], other.titles[i])
+                        for i in (0, 2)))
+
     def same(self, other, settling=False):
         if self.folder != other.folder:
             return False
@@ -401,7 +538,7 @@ class Observation:
     sig: Signature | None = None
     slot: int | None = None
     levels: tuple | None = None
-    adjacent_below: Signature | None = None
+    adjacent_below: Signature | RowEvidence | None = None
 
     def stable_with(self, other):
         return (self.kind in ("song", "folder") and self.kind == other.kind
@@ -1199,8 +1336,15 @@ def _classify(image, calibration, geometry):
     sig = Signature.make(parts)
     if not all(_ink(mask) for mask in sig.titles):
         return Observation("unknown", "title/artist evidence not strong enough", geometry)
+    # The neighboring row is only supplementary evidence for DOWN from a
+    # clipped title. Leave ordinary two-pane positive transitions untouched.
+    # This adds no raw data to stored captures or registration inputs.
+    sig.row = _list_row_evidence(image, 0, sig.titles[2])
+    adjacent = (_list_row_evidence(image, 174)
+                if sig.row is not None and any(_may_scroll(sig.titles[i]) for i in (0, 2))
+                else None)
     reason = "song" + ("; right badge unverified" if measured["right_check"]["status"] != "match" else "")
-    return Observation("song", reason, geometry, parts, sig, idx, levels)
+    return Observation("song", reason, geometry, parts, sig, idx, levels, adjacent)
 
 
 def centered(size, horizontal):

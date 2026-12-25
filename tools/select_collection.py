@@ -6,7 +6,7 @@ arm a foreground Windows game with F8; F9/Ctrl+C stop without auto-restart.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -20,6 +20,7 @@ from tools.select_collection_capture import (
     Catalog, Detector, Stable, apply_region, load_calibration,
 )
 from tools.select_collection_route import Halt, Point, Route, Walk, SLOTS, guard
+from tools.select_collection_start import InitialSelection
 
 
 def log(msg):
@@ -257,6 +258,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     last_token = None
     ready = None
     arm_point = None
+    initial = None
     arm_generation = None
     walk = None
     started = False
@@ -273,6 +275,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             sample = source.poll()
             now = clock()
             unconfirmed = _unconfirmed_sender(source, sample)
+            if initial is not None:
+                generation = (sample.generation if sample is not None
+                              else getattr(source, "poll_generation", None))
+                initial.poll(sample, generation, now, unconfirmed=unconfirmed)
             if walk:
                 # Fallback-only updates must never keep the actual-publication
                 # deadline alive; explain this stop separately from a broken
@@ -316,12 +322,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 if ob.reason != last_reason:
                     log("[OBS] " + ob.reason)
                     last_reason = ob.reason
-                if arm_point is not None:
-                    guard(sample.generation == arm_generation and arm_point.unchanged(ob),
-                          "selection/source changed during explicit start")
+                original_position = initial.observe(ob, now, log=log) if initial is not None else True
                 if walk is None:
-                    valid = ready_stable.push(ob, generation=sample.generation,
-                                              sequence=sample.sequence, at=sample.at)
+                    if not original_position:
+                        ready_stable.reset()
+                        ready = None
+                    valid = original_position and ready_stable.push(ob, generation=sample.generation,
+                                                                     sequence=sample.sequence, at=sample.at)
                     old_ready = ready
                     ready = (ob, sample) if (valid and ob.kind == "song" and
                                             (mode == "down" or ob.slot == 0)) else None
@@ -329,11 +336,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         log(f"[READY] {mode} count={count} slot={SLOTS[ob.slot]}; F8押下・解放")
                 else:
                     guard(sample.generation == arm_generation, "capture generation changed")
-                    if walk.last_confirmed is None:
-                        guard(arm_point.unchanged(ob), "selection changed before initial capture")
-
                     def save(current):
                         win.check()
+                        if initial is not None:
+                            initial.check_deadline(clock())
                         return recorder.record(current, stable_frames=walk.stable_frames,
                             stable_ms=round(1000*(sample.at-walk.stable_since)),
                             song_number=len(walk.route.starts))
@@ -348,11 +354,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         latest = ob
                         if current.sequence != sample.sequence:
                             latest = observe(detector, current, region)
-                            guard(walk.route.last.unchanged(latest, walk.route.variant_policy),
+                            walk.route.last.require_unchanged(latest, walk.route.variant_policy,
                                   "selection changed immediately before arrow")
+                            if key == "DOWN":
+                                guard(walk.route.last.down_evidence_unchanged(latest),
+                                      "adjacent row changed immediately before arrow")
                             if walk.route.last.variant_anchor:
-                                guard(Point.from_observation(ob, True).unchanged(
-                                    latest, walk.route.variant_policy),
+                                Point.from_observation(ob, True).require_unchanged(
+                                    latest, walk.route.variant_policy,
                                     "approved variant evidence changed immediately before arrow")
                         guard(_sender_fresh(current, clock()), "final selection verification too slow")
                         # Also reject a newly disconnected/generation-changed stream.
@@ -363,31 +372,41 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                               "sender frame unconfirmed/changed during final verification")
                         if final.sequence != current.sequence:
                             last_ob = observe(detector, final, region)
-                            guard(walk.route.last.unchanged(last_ob, walk.route.variant_policy),
+                            walk.route.last.require_unchanged(last_ob, walk.route.variant_policy,
                                   "selection changed at final verification")
+                            if key == "DOWN":
+                                guard(walk.route.last.down_evidence_unchanged(last_ob),
+                                      "adjacent row changed at final verification")
                             if walk.route.last.variant_anchor:
-                                guard(Point.from_observation(latest, True).unchanged(
-                                    last_ob, walk.route.variant_policy),
+                                Point.from_observation(latest, True).require_unchanged(
+                                    last_ob, walk.route.variant_policy,
                                     "approved variant evidence changed during final verification")
                         guard(_sender_fresh(final, clock()), "final capture no longer fresh")
                         walk.check(clock())
                         win.tap(key)
 
-                    walk.frame(ob, generation=sample.generation, sequence=sample.sequence,
+                    # A corroborated motion frame is not stationary evidence.
+                    # Report it as unavailable to the initial stability gate
+                    # so Walk counts freshness but resets its capture window.
+                    initial_frame = (ob if original_position else replace(
+                        ob, kind="unknown", reason="initial title motion; waiting for pinned position"))
+                    walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
                                timestamp=sample.at, save=save, tap=tap, now=now)
                     if walk.last_confirmed is not None:
                         # Initial arm point is retained only for identity of the
                         # source; after the first capture use route evidence.
                         arm_point = None
+                        initial = None
                     if walk.done:
                         reason = walk.reason
                         return 0 if walk.completed else 1
             active = win.pressed(win.F8)
-            if not started and active and not latch and ready is not None:
+            if not started and arm_point is None and active and not latch and ready is not None:
                 ob, s = ready
                 if _sender_fresh(s, clock()):
                     win.arm()
-                    arm_point = Point.from_observation(ob)
+                    initial = InitialSelection(ob, s)
+                    arm_point = initial.point
                     arm_generation = s.generation
                     log("[ARMED] F8を離してください。フォーカス喪失・F9で停止")
             if not started and arm_point is not None and not active:
@@ -408,6 +427,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         reason = str(exc)
         if walk:
             walk.stop(reason)
+        else:
+            log(f"[STOP] {reason}; explicit restart required")
         raise
     finally:
         win.disarm()

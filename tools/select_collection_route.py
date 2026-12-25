@@ -7,7 +7,7 @@ another key.  No operation retries or automatic restart are performed.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 import os
 from pathlib import Path
@@ -57,6 +57,29 @@ class Point:
         # recognizable at every gate where it is used to permit input.
         return (bool(variant_policy and variant_policy.establishes(ob))
                 and not _text_motion(self.sig, ob.sig))
+
+    def require_unchanged(self, ob, variant_policy, context):
+        if self.unchanged(ob, variant_policy):
+            return
+        # Keep the established generic stop message and add the reason from
+        # the same approval comparator. No crop contents or private paths.
+        if self.variant_anchor:
+            assess = getattr(variant_policy, "assess", None)
+            if assess is not None:
+                evidence = assess(ob)
+                if not evidence.approved:
+                    raise Halt(context + "; " + evidence.reason)
+            if ob.kind == "song" and ob.sig is not None:
+                moving = _text_motion(self.sig, ob.sig)
+                if moving:
+                    raise Halt(context + "; observed title motion: " + ", ".join(sorted(moving)))
+        raise Halt(context)
+
+    def down_evidence_unchanged(self, ob):
+        """If a neighboring-row witness was retained, it must still hold."""
+        check = getattr(self.adjacent_below, "source_matches", None)
+        return (check is None
+                or check(self.sig, ob.sig, getattr(ob, "adjacent_below", None)))
 
 
 def _text_motion(a, b):
@@ -122,8 +145,11 @@ class Route:
         return Point.from_observation(
             ob, bool(self.variant_policy and self.variant_policy.establishes(ob)))
 
-    def _authorize_crossing(self, point, action):
-        if self.variant_policy is None or not self.last.variant_anchor or not point.variant_anchor:
+    def _crossing_anchors(self, point, action):
+        # The already confirmed NOV/EXH and the immediately preceding
+        # selection are necessary even to wait for a stationary reference.
+        # This does not authorize the new observation.
+        if not self.variant_policy or self.last is None or not self.last.variant_anchor:
             return False
         if (self.last.slot, point.slot, action) not in (
             (2, 3, self.up), (3, 2, self.back),
@@ -134,6 +160,22 @@ class Route:
                 and nov.geometry == exh.geometry == point.geometry
                 and nov.levels == exh.levels == point.levels)
 
+    def _authorize_crossing(self, point, action):
+        return point.variant_anchor and self._crossing_anchors(point, action)
+
+    def _variant_reason(self, ob):
+        if not self.variant_policy:
+            return "local variant approval disabled"
+        missing = [SLOTS[i] for i in (0, 2) if not (
+            self.visited.get(i) and self.visited[i].variant_anchor)]
+        if missing:
+            return "earlier reference not established: " + ", ".join(missing)
+        if not self.last.variant_anchor:
+            return "previous reference not established"
+        assess = getattr(self.variant_policy, "assess", None)
+        return (assess(ob).reason if assess is not None
+                else "current reference not established")
+
     def step(self, ob):
         guard(self.finished_reason is None, "route already finished")
         self.variant_authorized = False
@@ -142,6 +184,9 @@ class Route:
         title_motion = getattr(self, "_next_title_motion", set())
         self._next_title_motion = set()
         earlier_motion = getattr(self, "_last_title_motion", set())
+        stationary = getattr(self, "_next_titles_stationary", False)
+        adjacent_consistent = getattr(self, "_next_adjacent_consistent", False)
+        self._next_titles_stationary = self._next_adjacent_consistent = False
         if ob.kind == "folder":
             guard(self.last is not None and action == "DOWN",
                   "non-song selection before start or after horizontal move")
@@ -149,10 +194,17 @@ class Route:
             self.waiting, self.finished_reason = None, "folder_boundary"
             return False, None
         point = self._point(ob)
+        if (getattr(point.adjacent_below, "source_matches", None) is not None
+                and not adjacent_consistent):
+            # A useful-looking single frame is not independent evidence.
+            point = replace(point, adjacent_below=None)
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
         if action is not None and self.last.unchanged(ob, self.variant_policy):
             self._last_title_motion = earlier_motion | title_motion
+            if action == "DOWN" and not self.last.down_evidence_unchanged(ob):
+                self.last = replace(self.last, adjacent_below=None)
+                self._last_titles_stationary = False
             return None  # Wait for change; do not repeat the previous arrow.
         if action in (None, "DOWN"):
             if self.mode == "all":
@@ -165,15 +217,39 @@ class Route:
                     if moving:
                         detail.append(when + ": matching horizontal shift in " + ", ".join(sorted(moving)))
                 different = self.last.sig.different_song(point.sig)
-                diagnostic = getattr(self.last.sig, "different_song_reason", None)
-                if not different and diagnostic is not None:
-                    detail.append(diagnostic(point.sig))
+                adjacent = self.last.adjacent_below
+                if not different:
+                    # Clipping alone is not measured motion, but absence of
+                    # motion alone is not proof of song change. The narrow
+                    # fallback requires continuous position evidence, two
+                    # independently different title panes and a witnessed
+                    # matching next row. No policy exception is used here.
+                    diagnose = getattr(self.last.sig, "different_song_reason", None)
+                    if diagnose is not None:
+                        diagnostic = diagnose(point.sig)
+                    else:
+                        diagnostic = ""
+                    check = getattr(adjacent, "clipped_transition_reason", None)
+                    pinned = stationary and getattr(self, "_last_titles_stationary", False)
+                    if not detail and pinned and check is not None:
+                        reason = check(self.last.sig, point.sig)
+                        different = reason is None
+                        if reason:
+                            detail.append(reason)
+                    if not different:
+                        if diagnostic:
+                            detail.append(diagnostic)
+                        if pinned:
+                            detail.append("title positions held in consecutive observations")
+                        else:
+                            detail.append("stationary title positions not established")
+                        if check is None:
+                            detail.append("adjacent row unverified")
                 guard(different and not detail,
                       "song change uncertain (both titles not independently different)"
                       + ("; " + "; ".join(detail) if detail else ""))
                 guard(not any(p.sig.same_song(point.sig) for p in self.starts),
                       "returned to an earlier song")
-                adjacent = self.last.adjacent_below
                 if adjacent is not None:
                     # Only a reliable signature provided by the detector can
                     # make this check. Missing evidence is explicitly reported.
@@ -189,16 +265,23 @@ class Route:
             guard(point.slot == expected,
                   f"unexpected difficulty after {action}: expected {expected}, got {point.slot}")
             guard(self.last.levels == point.levels,
-                  "song or level list changed during difficulty movement")
-            if not self.last.sig.same_song(point.sig):
-                self.variant_authorized = (not title_motion and
-                                           self._authorize_crossing(point, action))
-                guard(self.variant_authorized,
-                      "song or level list changed during difficulty movement")
+                  "song or level list changed during difficulty movement; level list differs")
+            same_song = self.last.sig.same_song(point.sig)
+            crossing = self._crossing_anchors(point, action)
+            if not same_song or crossing:
+                # A configured, already verified crossing cannot silently
+                # fall back to ordinary similarity after losing its reference.
+                authorized = not title_motion and self._authorize_crossing(point, action)
+                guard(authorized,
+                      "song or level list changed during difficulty movement; "
+                      + ("observed title motion: " + ", ".join(sorted(title_motion))
+                         if title_motion else self._variant_reason(ob)))
+                self.variant_authorized = not same_song
             if action == self.back:
                 previous = self.visited.get(point.slot)
-                guard(previous is not None and previous.unchanged(ob, self.variant_policy),
-                      "return did not match an earlier checked chart")
+                guard(previous is not None, "return did not match an earlier checked chart")
+                previous.require_unchanged(ob, self.variant_policy,
+                                           "return did not match an earlier checked chart")
             self._last_title_motion = earlier_motion | title_motion
         saving = action != self.back
         if saving:
@@ -213,6 +296,7 @@ class Route:
         else:
             key = "DOWN"
         self.waiting, self.last = key, point
+        self._last_titles_stationary = stationary
         if key is None:
             self.finished_reason = "count_limit"
         return saving, key
@@ -232,9 +316,11 @@ class _Stability:
         self.count = 0
         self.title_motion = set()
         self.anchor = False
+        self.titles_stationary = self.adjacent_consistent = False
 
-    def push(self, ob, at):
-        anchor = bool(self.variant_policy and self.variant_policy.establishes(ob))
+    def push(self, ob, at, *, assessed_anchor=None):
+        anchor = (bool(self.variant_policy and self.variant_policy.establishes(ob))
+                  if assessed_anchor is None else assessed_anchor)
         # Every fresh frame in an approved window must independently match.
         # A similar but unapproved sample cannot contribute to an approved
         # window; nor can two approved samples at different text positions.
@@ -247,11 +333,23 @@ class _Stability:
         if not compatible or anchor != self.anchor or (anchor and moving):
             self.reset()
             self.first, self.start, self.anchor = ob, at, anchor
+            check = getattr(ob.sig, "stationary_title_positions", None)
+            self.titles_stationary = bool(ob.kind == "song" and check and check(ob.sig))
+            adjacent = getattr(ob, "adjacent_below", None)
+            check = getattr(adjacent, "source_matches", None)
+            self.adjacent_consistent = bool(
+                self.titles_stationary and check and check(ob.sig, ob.sig, adjacent))
         elif ob.kind == "song":
             # Only matching shifts across distinct fresh acquisitions in the
             # same stability window are observed motion. A static edge-heavy
             # title remains mere clipping risk, never proof of movement.
             self.title_motion.update(moving)
+            for earlier in (self.first, self.previous):
+                if self.titles_stationary:
+                    self.titles_stationary = earlier.sig.stationary_title_positions(ob.sig)
+                if self.adjacent_consistent:
+                    self.adjacent_consistent = earlier.adjacent_below.source_matches(
+                        earlier.sig, ob.sig, getattr(ob, "adjacent_below", None))
         self.previous, self.last = ob, at
         self.count += 1
         return self.count >= 3 and at - self.start >= self.seconds
@@ -279,6 +377,7 @@ class Walk:
         self._geometry = None
         self._stable = _Stability(settle, route.variant_policy)
         self._last_unknown = ""
+        self._waiting_reference = False
         self.done = False
         self.reason = None
         self.completed = False
@@ -380,12 +479,16 @@ class Walk:
             if ob.kind not in ("song", "folder"):
                 self._stable.reset()
                 self._last_unknown = ob.reason or "unknown screen"
+                guard(not self._waiting_reference, "selection lost while awaiting approved reference")
                 guard(self.pending is None, "selection lost before arrow")
                 return
             self._last_unknown = ""
             if self.pending is not None:
-                guard(self.route.last.unchanged(ob, self.route.variant_policy),
+                self.route.last.require_unchanged(ob, self.route.variant_policy,
                       "selection or approved variant evidence changed after save/before arrow")
+                if self.pending == "DOWN":
+                    guard(self.route.last.down_evidence_unchanged(ob),
+                          "adjacent row or title position changed after save/before arrow")
                 # Timestamp, not merely a distinct token, must be later than
                 # the completion of the save/check that caused this key.
                 if timestamp <= self._after:
@@ -409,18 +512,47 @@ class Walk:
             if (last is not None and last.variant_anchor and ob.kind == "song"
                     and ob.slot == last.slot
                     and self.route.waiting in (self.route.up, self.route.back)):
-                guard(last.unchanged(ob, self.route.variant_policy),
+                last.require_unchanged(ob, self.route.variant_policy,
                       "approved variant evidence lost while awaiting movement")
-            if timestamp <= self._after or not self._stable.push(ob, timestamp):
+            if timestamp <= self._after:
+                return
+            assessment = None
+            assess = getattr(self.route.variant_policy, "assess", None)
+            if (assess is not None and ob.kind == "song" and
+                    self.route._crossing_anchors(Point.from_observation(ob), self.route.waiting)):
+                assessment = assess(ob)
+                if not assessment.approved and assessment.trackable:
+                    # No stable-time credit, no durable capture and no key
+                    # while the independently tracked title is off reference.
+                    # The existing movement deadline is never extended.
+                    self._stable.reset()
+                    if not self._waiting_reference:
+                        self.log("[WAIT] " + assessment.reason)
+                    self._waiting_reference = True
+                    self._last_unknown = "timeout awaiting reference position; " + assessment.reason
+                    return
+                if self._waiting_reference:
+                    guard(assessment.approved,
+                          "approved reference tracking lost; " + assessment.reason)
+            elif self._waiting_reference:
+                self._halt("expected slot/reference tracking lost while waiting")
+            if not self._stable.push(ob, timestamp,
+                    assessed_anchor=None if assessment is None else assessment.approved):
+                if assessment is not None:
+                    self._last_unknown = ("timeout waiting for continuous approved stability"
+                        if assessment.approved else "timeout waiting for reference; " + assessment.reason)
                 return
             current = self.clock()
             if current - timestamp > .35:
                 self._stable.reset()
                 return
             self.route._next_title_motion = self._stable.title_motion.copy()
+            self.route._next_titles_stationary = self._stable.titles_stationary
+            self.route._next_adjacent_consistent = self._stable.adjacent_consistent
             result = self.route.step(ob)
             if result is None:
                 return
+            self._waiting_reference = False
             saving, key = result
             if self.route.adjacency_unverified:
                 self.adjacency_warnings += 1

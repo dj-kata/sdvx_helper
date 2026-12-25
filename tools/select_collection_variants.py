@@ -17,9 +17,10 @@ from PIL import Image
 from src.select_addon import parse, valid_hash
 from tools import select_propose as proposal
 from tools.select_collection_capture import (
-    BOXES, Detector, _RECAPTURE_CENTER, _recapture_same, crop_digest, load_calibration,
+    BOXES, Detector, _RECAPTURE_CENTER, _collection_text_masks, _matching_text_shift,
+    _recapture_panes_match, _similar_text_position, crop_digest, load_calibration,
 )
-from tools.select_propose_image import legacy_hash
+from tools.select_propose_image import SLOTS, TITLE_BOXES, digit_crop, legacy_hash, tab_measure
 from tools.select_propose_match import (
     MAX_OLD_DISTANCE, MIN_OLD_GAP, _legacy_index, _master_levels, _ranking,
 )
@@ -59,6 +60,111 @@ def _approved_outer_only(parts, reference):
     return bool(np.std(np.asarray(center.convert("L"))) >= 12)
 
 
+# The new path is deliberately conservative: a small photometric change
+# cannot turn a high-contrast stroke into background, nor excuse even one
+# unexplained strongly colored pixel. These are local approval limits, NOT
+# OCR, global title matching or duplicate-capture thresholds.
+_WEAK_RGB = 6
+_PANES = ("left title", "artist", "right title")
+
+
+@dataclass(frozen=True)
+class VariantEvidence:
+    approved: bool
+    reason: str
+    trackable: bool = False  # wait only; never save or send a key
+
+
+def _weak_rgb(a, b):
+    return np.max(np.abs(np.asarray(a, dtype=np.int16) -
+                         np.asarray(b, dtype=np.int16))) <= _WEAK_RGB
+
+
+def _glyph_support(image):
+    gray = np.asarray(image.convert("L"), dtype=np.int16)
+    # Reference-position foreground from full resolution, not a resized
+    # hash or a substring. Use local row contrast as well as brightness
+    # so low-amplitude background shading cannot count as letters.
+    return (gray >= 75) & (gray - np.median(gray, axis=1, keepdims=True) >= 28)
+
+
+def _positioned_glyphs(a, b):
+    if not _weak_rgb(a, b):
+        return False
+    x, y = _glyph_support(a), _glyph_support(b)
+    rows, cols = np.nonzero(x)
+    return (len(cols) >= 45 and np.ptp(cols) >= 12 and np.ptp(rows) >= 5
+            and np.array_equal(x, y))
+
+
+def _level_evidence(parts, reference):
+    a, b = parts["levels"], reference["levels"]
+    # A tab contrast/background difference cannot change its selected slot.
+    # The reference and live observations have already passed Detector;
+    # compare the independently rendered tab and each digit again.
+    if tab_measure(a)[0] != tab_measure(b)[0]:
+        return "selected level tab changed"
+    for slot in SLOTS:
+        for position in ("tens", "ones"):
+            x, y = digit_crop(a, slot, position), digit_crop(b, slot, position)
+            if (np.max(np.abs(x-y)) > _WEAK_RGB/85 + 1e-6
+                    or not np.array_equal(x > .5, y > .5)):
+                return "level digit position/shape changed"
+    if not _weak_rgb(a, b):
+        return "level background/appearance differs beyond weak RGB limit"
+    return None
+
+
+def _region_evidence(parts, reference):
+    # R31's outer-only path remains independent. For a nonexact title/level
+    # background, the full RGB crops bound changes outside glyph subregions
+    # too. Compare each named pane independently, at its original position.
+    level_problem = _level_evidence(parts, reference)
+    pane_ok = []
+    for file, box in TITLE_BOXES:
+        a, b = parts[file.removesuffix(".png")].crop(box), reference[file.removesuffix(".png")].crop(box)
+        pane_ok.append(_positioned_glyphs(a, b))
+    whole_weak = all(_weak_rgb(parts[name], reference[name]) for name in ("title", "title_right"))
+    if level_problem is None and all(pane_ok) and whole_weak:
+        return VariantEvidence(True, "static glyph positions; weak background differences")
+    # Preserve the old full-text path for complete masks, but not strong
+    # isolated RGB changes that disappear during resizing. Do not reuse the
+    # clip-status exclusion newly enabled for general collection titles.
+    masks = _collection_text_masks(parts, clipped_status=False)
+    approved_masks = _collection_text_masks(reference, clipped_status=False)
+    if level_problem is None and whole_weak and _recapture_panes_match(masks, approved_masks):
+        return VariantEvidence(True, "complete stationary title panes; weak background differences")
+    # Waiting is allowed only with the independently fixed artwork, badge,
+    # slot/level digits, artist and both titles consistent with this reference.
+    # A shift is never approved, even if the overlapping visible text matches.
+    shifted = [False, False, False]
+    for i in (0, 2):
+        if not pane_ok[i]:
+            shifted[i] = (not _similar_text_position(approved_masks[i], masks[i])
+                          and _matching_text_shift(approved_masks[i], masks[i]))
+    surroundings_weak = True
+    for name in ("title", "title_right"):
+        a, b = parts[name], reference[name]
+        outside = np.ones((a.height, a.width), dtype=bool)
+        for file, (x, y, right, bottom) in TITLE_BOXES:
+            if file == name + ".png":
+                outside[y:bottom, x:right] = False
+        diff = np.abs(np.asarray(a, dtype=np.int16)-np.asarray(b, dtype=np.int16))
+        surroundings_weak &= bool(np.max(diff[outside]) <= _WEAK_RGB)
+    trackable = (level_problem is None and surroundings_weak and pane_ok[1]
+                 and all(pane_ok[i] or shifted[i] for i in (0, 2)) and any(shifted))
+    bad = [name for name, ok in zip(_PANES, pane_ok, strict=True) if not ok]
+    if trackable:
+        return VariantEvidence(False, "reference title position differs (possible marquee); "
+                               + ", ".join(bad), True)
+    problems = [level_problem] if level_problem else []
+    if bad:
+        problems.append("reference glyph/position or RGB differs: " + ", ".join(bad))
+    if not surroundings_weak:
+        problems.append("title surrounding background/appearance differs beyond weak RGB limit")
+    return VariantEvidence(False, "; ".join(problems) or "reference appearance not confirmed")
+
+
 @dataclass(frozen=True)
 class VariantPolicy:
     """Prepared authorization for one song, pinned to reviewed source frames."""
@@ -68,32 +174,38 @@ class VariantPolicy:
     calibration_identity: dict | None = None
 
     def establishes(self, ob):
+        return self.assess(ob).approved
+
+    def assess(self, ob):
         if (ob.slot not in (0, 2, 3) or ob.kind != "song"
                 or getattr(ob, "parts", None) is None or ob.sig is None):
-            return False
+            return VariantEvidence(False, "reference slot/selection not established")
         ref = self.references[{0: 0, 2: 1, 3: 2}[ob.slot]]
-        if ob.geometry != ref.geometry or tuple(ob.levels) != ref.levels:
-            return False
-        # Recompute current full-resolution data rather than accepting a
-        # stale/copied signature. An exact still can be approved even for
-        # clipped text; if the jacket alone changes outside its center,
-        # identical original text crops can still establish that position.
+        if ob.geometry != ref.geometry:
+            return VariantEvidence(False, "reference input geometry differs")
+        if tuple(ob.levels or ()) != ref.levels:
+            return VariantEvidence(False, "reference level list differs")
         try:
             digest = crop_digest(ob.parts)
             if digest != getattr(ob.sig, "exact_key", None):
-                return False
+                return VariantEvidence(False, "current crop signature differs")
             if digest == ref.digest:
-                return True
+                return VariantEvidence(True, "exact reference")
             if ref.parts is None or crop_digest(ref.parts) != ref.digest:
-                return False
-            if _approved_outer_only(ob.parts, ref.parts):
-                return True
-            # Existing full-text fallback: identical badge and central RGB
-            # (including BEST), unchanged level digits and complete,
-            # position-matched title panes. No translation or substring match.
-            return _recapture_same(ob.parts, ref.parts)
-        except (OSError, TypeError, ValueError, AttributeError):
-            return False
+                return VariantEvidence(False, "reference crops unavailable/changed")
+            parts, prior = ob.parts, ref.parts
+            center = parts["jacket"].crop(_RECAPTURE_CENTER)
+            if center.tobytes() != prior["jacket"].crop(_RECAPTURE_CENTER).tobytes():
+                return VariantEvidence(False, "jacket center/BEST differs")
+            if np.std(np.asarray(center.convert("L"))) < 12:
+                return VariantEvidence(False, "jacket center insufficient signal")
+            if parts["difficulty"].tobytes() != prior["difficulty"].tobytes():
+                return VariantEvidence(False, "right difficulty badge differs")
+            if _approved_outer_only(parts, prior):
+                return VariantEvidence(True, "only jacket outer area differs")
+            return _region_evidence(parts, prior)
+        except (OSError, TypeError, ValueError, AttributeError, IndexError):
+            return VariantEvidence(False, "reference/current crop evidence invalid")
 
 
 def load_policy(config_path):
