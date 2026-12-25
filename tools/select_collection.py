@@ -481,12 +481,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         original_position = active_track.observe(ob, now, log=log)
                 except Halt as exc:
                     if active_track is not None and ob.parts is not None and active_track.reference.parts is not None:
-                        # Explain the existing raw-level gate, never change it.
-                        # In particular a pixel/shape delta is not a change
-                        # in the independently decoded semantic level list.
+                        # Separate raw differences, digit continuity and actual tracking.
                         from tools.select_collection_variants import _region_stats
+                        from tools.select_collection_start import digit_failures
                         try:
-                            report = {"reference_levels": active_track.reference.levels,
+                            trace = active_track.evaluated_trace
+                            report = {"tracking": trace.status if trace else "not evaluated",
+                                      "digit_failures": digit_failures(active_track.reference, ob),
+                                      "reference_levels": active_track.reference.levels,
                                       "observed_levels": ob.levels,
                                       "reference_geometry": active_track.reference.geometry,
                                       "observed_geometry": ob.geometry,

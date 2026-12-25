@@ -12,6 +12,7 @@ import numpy as np
 
 from tools import select_collection_capture as cap
 from tools.select_collection_route import Point, guard, Halt
+from tools.select_propose_image import DIGIT_BLANK_MAX
 
 START_MOTION_WAIT = 2.8
 _NAMES = ("left title", "artist", "right title")
@@ -101,6 +102,79 @@ def _position_shift(a, b):
     return None
 
 
+def _outline_difference(a, b):
+    """Reject unless both normalized digits describe the same strokes in place.
+
+    There is no translation search. A half-contrast crossing is only credible
+    on the shared contour, never inside a solid stroke or in the background.
+    """
+    left, right = a >= .5, b >= .5
+    common = left & right
+    if not common.any() or not (a.max() >= .8 and b.max() >= .8):
+        return "insufficient shared ink"
+    delta = np.abs(a - b)
+    if delta.max() >= .5:
+        return "strong contrast change"
+    if np.count_nonzero(left ^ right) > .08 * common.sum():
+        return "stroke shape changed"
+    # Every changed sample must be within one pixel of both stable ink
+    # and stable background. Check both polarities symmetrically.
+    def touches(mask):
+        windows = np.lib.stride_tricks.sliding_window_view(np.pad(mask, 1), (3, 3))
+        return windows.any(axis=(2, 3))
+
+    changed = delta > 0
+    contour = touches(common) & touches(~(left | right))
+    outside = changed & ~contour
+    if outside.any():
+        # Only a distributed background fluctuation below the existing
+        # blank signal floor may extend beyond a stroke's contour.
+        background = np.maximum(a, b) <= DIGIT_BLANK_MAX
+        if np.any(outside & ~background) or outside.sum() < .5 * background.sum():
+            return "change outside shared contour"
+        delta = np.where(contour, delta, 0)
+        if not delta.any():
+            return None
+    # A rendering pulse is distributed along the glyph. Reject isolated
+    # defects and opposite-edge changes that move the center of mass.
+    y, x = np.nonzero(common)
+    dy, dx = np.nonzero(delta >= .25 * delta.max())
+    if np.ptp(dy) < .5 * np.ptp(y) or np.ptp(dx) < .5 * np.ptp(x):
+        return "localized contour change"
+    ink_a = np.where(a > DIGIT_BLANK_MAX, a, 0)
+    ink_b = np.where(b > DIGIT_BLANK_MAX, b, 0)
+    for axis in (0, 1):
+        weights = np.arange(a.shape[1-axis])
+        shift = (np.average(weights, weights=ink_a.sum(axis=axis))
+                 - np.average(weights, weights=ink_b.sum(axis=axis)))
+        if abs(shift) > .25:
+            return "stroke position changed"
+    return None
+
+
+def digit_failures(reference, current):
+    """Collection continuity only. Decoding, approvals and dedup stay independent."""
+    before, after = reference.parts["levels"], current.parts["levels"]
+    if before.tobytes() == after.tobytes():
+        return []
+    failures = []
+    for index, slot in enumerate(cap.SLOTS):
+        for place in ("tens", "ones"):
+            a = cap.digit_crop(before, slot, place)
+            b = cap.digit_crop(after, slot, place)
+            if np.array_equal(a, b):
+                continue
+            if index != reference.slot or index != current.slot:
+                reason = "unselected digit"
+            elif reference.levels != current.levels or reference.levels[index] is None:
+                reason = "level unavailable or changed"
+            else:
+                reason = _outline_difference(a, b)
+            if reason:
+                failures.append(f"level digit image changed ({slot}.{place}: {reason})")
+    return failures
+
+
 def _raw_stationary_support(reference, current):
     # A shared jacket alone never permits waiting: this is only one of
     # several independent guards used in addition to both title panes.
@@ -119,11 +193,7 @@ def _raw_stationary_support(reference, current):
             reasons.append("jacket center evidence insufficient")
         if a["difficulty"].tobytes() != b["difficulty"].tobytes():
             reasons.append("difficulty badge image changed")
-        for slot in cap.SLOTS:
-            for place in ("tens", "ones"):
-                if not np.array_equal(cap.digit_crop(a["levels"], slot, place),
-                                      cap.digit_crop(b["levels"], slot, place)):
-                    reasons.append("level digit image changed")
+        reasons.extend(digit_failures(reference, current))
         return list(dict.fromkeys(reasons))
     except (KeyError, TypeError, ValueError, AttributeError):
         return ["raw image evidence unavailable"]
@@ -181,6 +251,7 @@ class InitialSelection:
         self.tracked_authorized = False
         self._had_provisional = False
         self.restored_static = False
+        self.evaluated_trace = None
         self._cached_trace = None
         self._trace_token = None
         if track_temporal and observation.parts is not None:
@@ -252,9 +323,11 @@ class InitialSelection:
             return None
         token = (self.seq,self.at,key)
         if token == self._trace_token:
+            self.evaluated_trace = self._cached_trace
             return self._cached_trace
         trace = self.tracker.observe(masks, generation=self.generation,
                                      sequence=self.seq, at=self.at)
+        self.evaluated_trace = trace
         self._trace_token,self._cached_trace = token,trace
         panes = getattr(trace, "panes", ())
         periods = tuple(getattr(p, "period", None) for p in panes)
@@ -287,12 +360,20 @@ class InitialSelection:
     def observe(self, ob, now, *, log):
         """True = original position or current positive text proof; False = wait."""
         a, b = self.reference, ob
+        self.evaluated_trace = None
         self.tracking = None
         self.restored_static = False
         guard(b.kind == "song" and b.sig is not None, "song screen unavailable during arm")
         guard(a.geometry == b.geometry, "input geometry changed during arm")
         guard(a.slot == b.slot, "selected slot changed during arm")
-        guard(a.levels == b.levels, "level list changed during arm")
+        if a.levels != b.levels:
+            changed = []
+            for slot, old, new in zip(cap.SLOTS, a.levels or (), b.levels or ()):
+                if old != new:
+                    for place, value in (("tens", 10), ("ones", 1)):
+                        if old is None or new is None or old // value % 10 != new // value % 10:
+                            changed.append(f"{slot}.{place}")
+            raise Halt("level list changed during arm: " + ", ".join(changed) + "; tracking not evaluated")
         guard(self._row_support(a,b), "neighboring row contradiction during arm")
         if self.deadline is None and a.sig.exact_key == b.sig.exact_key:
             if self.tracker is not None:
@@ -318,6 +399,10 @@ class InitialSelection:
         shifted = tuple(i for i, status in enumerate(shifts) if status == "unique")
         ambiguous = "ambiguous" in shifts
         if self.deadline is None and ordinary and not (motion or shifted or ambiguous):
+            if raw_a and raw_b:
+                failures = digit_failures(a, b)
+                if failures:
+                    raise Halt("initial selection changed: " + "; ".join(failures) + "; tracking not evaluated")
             if raw_b:
                 trace=self._trace(raw_b,log,b.sig.exact_key)
                 if self.tracked_authorized:
@@ -358,6 +443,7 @@ class InitialSelection:
                        and shifted[0] in (0, 2) and stationary_titles
                        and shifted[0] not in stationary_titles)
         motion_witness = False
+        previous_failures = []
         if supported and same and not all(same) and shifts:
             # Check all three against the fixed F8 reference, and also against
             # the last new observation. When continuous independent monotonic
@@ -371,7 +457,8 @@ class InitialSelection:
                 # The tracker already established all current pane transitions
                 # against the previous genuine frame. Preserve independent
                 # selection/row witnesses across the same comparison.
-                motion_witness = (not _raw_stationary_support(previous,b)
+                previous_failures = _raw_stationary_support(previous, b)
+                motion_witness = (not previous_failures
                                   and self._row_support(previous,b,require_retained=True))
             else:
                 direct = self._motion_pair(a,b,raw_a,raw_b,same,shifts)
@@ -380,7 +467,8 @@ class InitialSelection:
                     prev_raw = cap._collection_text_masks(previous.parts,clipped_status=False)
                     prev_same = tuple(_same_position(x,y) for x,y in zip(prev_raw,raw_b))
                     prev_shifts = tuple(_position_shift(x,y) for x,y in zip(prev_raw,raw_b))
-                    continuous = (not _raw_stationary_support(previous,b)
+                    previous_failures = _raw_stationary_support(previous, b)
+                    continuous = (not previous_failures
                                   and self._motion_pair(previous,b,prev_raw,raw_b,prev_same,prev_shifts))
                 motion_witness = direct and continuous
             motion_witness = motion_witness and self._row_support(a,b,require_retained=True)
@@ -412,6 +500,9 @@ class InitialSelection:
         if not artist_fixed and not motion_witness:
             details.append("artist position/ink not established")
         details.extend(support_failures)
+        details.extend("previous: " + reason for reason in previous_failures)
+        if support_failures:
+            details.append("tracking not evaluated")
         if self.deadline is not None and not details:
             details.append("pinned position evidence lost")
         raise Halt("initial selection changed: " +

@@ -17,6 +17,7 @@ import time
 import numpy as np
 
 from tools import select_collection_capture as cap
+from tools.select_collection_start import digit_failures
 from tools.select_collection import SpoutSource, _sender_fresh, observe
 from tools.select_collection_marquee import (
     internal_gaps, translation, MarqueeTracker,
@@ -38,6 +39,7 @@ def _core(anchor, current):
         "center_exact": (a["jacket"].crop(cap._RECAPTURE_CENTER).tobytes()
                          == b["jacket"].crop(cap._RECAPTURE_CENTER).tobytes()),
         "badge_exact": a["difficulty"].tobytes()==b["difficulty"].tobytes(),
+        "collection_digit_failures": digit_failures(anchor, current),
         "digits_exact": all(np.array_equal(cap.digit_crop(a["levels"],slot,place),
                                            cap.digit_crop(b["levels"],slot,place))
                             for slot in cap.SLOTS for place in ("tens","ones")),
