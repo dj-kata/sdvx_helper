@@ -83,13 +83,22 @@ class IncomingClipped(unittest.TestCase):
     def test_ordinary_short_transitions_do_not_need_candidate(self):
         first, second = self.scenes(clipped=False)
         b = self.observe(second)
-        # Candidate might be missing, contradict the destination, or become
-        # unavailable before input. The original title rule is sufficient.
+        # R40: missing or lost row evidence is not a contradiction.
         wrong = self.observe(add_adjacent(first, scene(1, 28)))
         missing = self.observe(first)
-        for a, pending in ((missing, None), (wrong, None), (wrong, missing)):
+        for a, pending in ((missing, None), (wrong, missing)):
             self.assertEqual(self.route([a], [b], pending=pending),
                              (["DOWN"], 2, 0, "count_limit"))
+
+    def test_ordinary_short_transitions_reject_observed_contradiction(self):
+        first, second = self.scenes(clipped=False)
+        # R40 explicitly supersedes the old allowance: a stable observed
+        # neighboring row that contradicts the new complete title blocks.
+        wrong = self.observe(add_adjacent(first, scene(1, 28)))
+        b = self.observe(second)
+        result = self.route([wrong], [b])
+        self.assertEqual(result[:3], (["DOWN"], 1, 0))
+        self.assertIn("observed row contradiction", result[3])
 
     def test_no_effect_never_sends_another_down(self):
         first, second = self.scenes()

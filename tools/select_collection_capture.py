@@ -350,6 +350,15 @@ def _adjacent_title_differs(a, b):
             and not _shared_title_extent(a, b))
 
 
+def _tracked_text_alignment(a, b):
+    # Strict full-overlap shift evidence, not the R39 ambiguity/veto path.
+    # Local import avoids a module-load cycle with the F8 tracker.
+    if _pinned_text_position(a, b):
+        return True
+    from tools.select_collection_start import _position_shift
+    return _position_shift(a, b) == "unique"
+
+
 def _thumbnail_correlation(a, b):
     x, y = a-a.mean(), b-b.mean()
     return float((x*y).mean()/max(1., x.std()*y.std()))
@@ -367,20 +376,50 @@ class RowEvidence:
                 and mae(self.thumbnail, other.thumbnail) <= 8
                 and _thumbnail_correlation(self.thumbnail, other.thumbnail) >= .94)
 
-    def same_song(self, sig):
-        current = getattr(sig, "row", None)
-        if (not isinstance(current, RowEvidence) or sig.folder
-                or _may_scroll(self.title) or _may_scroll(current.title)):
-            return False
-        # The unselected and selected row can differ slightly in background
-        # and size, but require a high-confidence position-preserving match
-        # of both actual row title and an unobstructed piece of its thumbnail.
-        delta = np.abs(self.title-current.title)
-        return (_ink(self.title) and _ink(current.title)
-                and delta.sum() < .10*int(self.title.sum()+current.title.sum())
-                and np.count_nonzero(delta > 78) < 14
-                and mae(self.thumbnail, current.thumbnail) <= 10
+    def same_art(self, current):
+        # Used only when an external, continuously renewed three-pane track
+        # independently proves selected-title continuity. Neighbor witnesses
+        # themselves must still be position-preserving.
+        return (isinstance(current, RowEvidence)
+                and mae(self.thumbnail, current.thumbnail) <= 8
                 and _thumbnail_correlation(self.thumbnail, current.thumbnail) >= .94)
+
+    def compare_row(self, current, *, tracked=False):
+        """Three-way comparison: same row, independent conflict, or unknown.
+
+        Never equate a failed match with a contradiction. The selected and
+        unselected versions may differ slightly (e.g. artwork by difficulty),
+        and an edge-heavy title can be clipped but stationary. For that
+        title, require position-preserving ink; a matching shifted fragment
+        alone does not identify a row.
+        """
+        if not isinstance(current, RowEvidence) or not (
+                _ink(self.title) and _ink(current.title)):
+            return "unverified"
+        clipped = _may_scroll(self.title) or _may_scroll(current.title)
+        delta = np.abs(self.title-current.title)
+        matching_text = (_pinned_text_position(self.title, current.title) if clipped
+                         else delta.sum() < .10*int(self.title.sum()+current.title.sum())
+                         and np.count_nonzero(delta > 78) < 14)
+        if tracked and clipped and not matching_text:
+            matching_text = _tracked_text_alignment(self.title, current.title)
+        art_error = mae(self.thumbnail, current.thumbnail)
+        art_correlation = _thumbnail_correlation(self.thumbnail, current.thumbnail)
+        if matching_text and art_error <= 10 and art_correlation >= .94:
+            return "match"
+        # Complete disjoint titles contradict even with shared artwork.
+        # A clipped title alone can show another part of the same string:
+        # also require independent contrasting artwork and reject common
+        # prefix/shifted overlap before calling it a conflict.
+        if (not clipped and _different_text(self.title, current.title)
+                or clipped and art_error >= 18 and art_correlation <= .88
+                and _adjacent_title_differs(self.title, current.title)):
+            return "contradiction"
+        return "unverified"
+
+    def same_song(self, sig, *, tracked=False):
+        return (not sig.folder and self.compare_row(getattr(sig, "row", None),
+                                                    tracked=tracked) == "match")
 
     def optional_source(self, sig):
         """A complete source title need not rely on the adjacent-row witness."""
@@ -392,9 +431,9 @@ class RowEvidence:
                 and self.same_position(adjacent)
                 and previous.stationary_title_positions(current))
 
-    def clipped_transition_reason(self, previous, current):
+    def clipped_transition_reason(self, previous, current, *, tracked=False):
         """Return the reason to withhold the clipped-title-specific proof."""
-        if not self.same_song(current):
+        if not self.same_song(current, tracked=tracked):
             return "next song does not match the previous adjacent row"
         if (previous.row is None
                 or mae(previous.row.thumbnail, self.thumbnail) < 18
@@ -416,7 +455,7 @@ def _list_row_evidence(image, offset, title=None):
     nonselected row) its separator. The old selected-row UI gate remains
     independent; no new classification accepts a previously unknown screen.
     """
-    if offset not in (0, 174):
+    if offset not in (-174, 0, 174, 348):
         return None
     x, right = 748, 1044
     gray = np.asarray(image.crop((x, 874+offset, right, 1053+offset)).convert("L"))
@@ -427,7 +466,9 @@ def _list_row_evidence(image, offset, title=None):
         return None
     if title is None:
         title = _right_title_mask(image.crop((648, 1002+offset, 1056, 1044+offset)))
-    if not _ink(title) or (offset and _may_scroll(title)):
+    # A clipped title is a candidate, not proof of continuity. Stability
+    # and position-preserving comparison are mandatory for its use.
+    if not _ink(title):
         return None
     thumbnail = small(image.crop((578, 884+offset, 724, 972+offset)), (24, 16))
     if np.std(thumbnail.mean(axis=2)) < 12:
@@ -483,6 +524,30 @@ class Signature:
         return (not self.folder and not other.folder
                 and (self.exact_key == other.exact_key or
                      all(text_matches(self.titles[i], other.titles[i]) for i in (1, 0, 2))))
+
+    def tracked_song_matches(self, other):
+        """Independent, strict horizontal alignment for a tracked slot move.
+
+        The old track identity is never consulted to prove a new slot/song.
+        All three raw text panes must corroborate the relationship.
+        """
+        return (not self.folder and not other.folder
+                and all(_tracked_text_alignment(a, b)
+                        for a, b in zip(self.titles, other.titles, strict=True)))
+
+    def nontext_matches(self, other):
+        # Independent defense in depth for the trusted text-track path, using
+        # exactly the existing settling limits on non-title observations.
+        return (not self.folder and not other.folder
+                and mae(self.jacket, other.jacket) <= 6
+                and np.abs(self.level-other.level).mean() <= 9
+                and np.count_nonzero(np.abs(self.level-other.level) > 80) < 6
+                and mae(self.label, other.label) <= 10
+                and max(c.mean() for c in np.array_split(np.abs(self.levels-other.levels), 4, axis=1)) <= 12)
+
+    def tracked_chart_matches(self, other):
+        # No approved-variant path uses this alternate text proof.
+        return self.nontext_matches(other) and self.tracked_song_matches(other)
 
     def different_song(self, other):
         # Both title panes must provide positive different-text evidence. A
@@ -543,6 +608,8 @@ class Observation:
     slot: int | None = None
     levels: tuple | None = None
     adjacent_below: Signature | RowEvidence | None = None
+    adjacent_above: RowEvidence | None = None
+    adjacent_two_below: RowEvidence | None = None
 
     def stable_with(self, other):
         return (self.kind in ("song", "folder") and self.kind == other.kind
@@ -1340,15 +1407,16 @@ def _classify(image, calibration, geometry):
     sig = Signature.make(parts)
     if not all(_ink(mask) for mask in sig.titles):
         return Observation("unknown", "title/artist evidence not strong enough", geometry)
-    # The neighboring row is supplementary evidence for a DOWN transition
-    # involving a clipped title. Even a complete source may lead to a
-    # clipped destination, so retain the candidate before moving. Ordinary
-    # two-pane transitions need not rely on this optional witness. No new
-    # raw data goes into stored captures or registration inputs.
+    # Supplementary, position-specific row evidence only; no extra raw data
+    # goes into the five saved crops. Check surrounding row geometry rather
+    # than infer it from an observed candidate title or image hash alone.
     sig.row = _list_row_evidence(image, 0, sig.titles[2])
-    adjacent = _list_row_evidence(image, 174) if sig.row is not None else None
+    adjacent, above, two_below = (
+        tuple(_list_row_evidence(image, dy) for dy in (174, -174, 348))
+        if sig.row is not None else (None, None, None))
     reason = "song" + ("; right badge unverified" if measured["right_check"]["status"] != "match" else "")
-    return Observation("song", reason, geometry, parts, sig, idx, levels, adjacent)
+    return Observation("song", reason, geometry, parts, sig, idx, levels,
+                       adjacent, above, two_below)
 
 
 def centered(size, horizontal):

@@ -26,6 +26,28 @@ def guard(condition, reason):
         raise Halt(reason)
 
 
+def _tracking_identity(tracking):
+    return getattr(tracking, "identity", None)
+
+
+def _tracking_continuous(tracking):
+    return _tracking_identity(tracking) is not None and bool(getattr(tracking, "continuous", False))
+
+
+def _tracking_ready(tracking):
+    return _tracking_continuous(tracking) and bool(getattr(tracking, "ready", False))
+
+
+def _same_selection_geometry(a, b):
+    return (a.kind == b.kind == "song" and a.geometry == b.geometry
+            and a.slot == b.slot and tuple(a.levels) == tuple(b.levels))
+
+
+def _nontext_support(a, b):
+    check = getattr(a, "nontext_matches", None)
+    return bool(check and check(b))
+
+
 @dataclass(frozen=True)
 class Point:
     """Lightweight retained selection; no full-resolution PNGs in route history."""
@@ -36,17 +58,38 @@ class Point:
     levels: tuple
     adjacent_below: object | None = None
     variant_anchor: bool = False
+    adjacent_above: object | None = None
+    adjacent_two_below: object | None = None
+    row_stable: bool = False
+    tracking_identity: object | None = None
 
     @classmethod
     def from_observation(cls, ob, variant_anchor=False):
         return cls(ob.geometry, ob.sig, ob.slot, tuple(ob.levels),
-                   getattr(ob, "adjacent_below", None), variant_anchor)
+                   getattr(ob, "adjacent_below", None), variant_anchor,
+                   getattr(ob, "adjacent_above", None),
+                   getattr(ob, "adjacent_two_below", None))
 
     @property
     def name(self):
         return SLOTS[self.slot]
 
-    def unchanged(self, ob, variant_policy=None):
+    def tracks(self, ob, tracking):
+        return (self.tracking_identity is not None
+                and _tracking_ready(tracking)
+                and self.tracking_identity == _tracking_identity(tracking)
+                and ob.kind == "song" and self.geometry == ob.geometry
+                and self.slot == ob.slot and self.levels == tuple(ob.levels)
+                and _nontext_support(self.sig, ob.sig))
+
+    def unchanged(self, ob, variant_policy=None, *, tracking=None):
+        # A committed track must still be fresh and proven through this very
+        # observation; ordinary similarity cannot substitute after loss.
+        if self.tracking_identity is not None:
+            if not self.tracks(ob, tracking):
+                return False
+            if not self.variant_anchor:
+                return True
         same = (ob.kind == "song" and self.geometry == ob.geometry
                 and self.slot == ob.slot and self.levels == tuple(ob.levels)
                 and self.sig.same(ob.sig, settling=True))
@@ -56,10 +99,11 @@ class Point:
         # of the artwork. An approved anchor must remain independently
         # recognizable at every gate where it is used to permit input.
         return (bool(variant_policy and variant_policy.establishes(ob))
-                and not _text_motion(self.sig, ob.sig))
+                and not _text_motion(self.sig, ob.sig)
+                and not bool(getattr(tracking, "moving", False)))
 
-    def require_unchanged(self, ob, variant_policy, context):
-        if self.unchanged(ob, variant_policy):
+    def require_unchanged(self, ob, variant_policy, context, *, tracking=None):
+        if self.unchanged(ob, variant_policy, tracking=tracking):
             return
         # Keep the established generic stop message and add the reason from
         # the same approval comparator. No crop contents or private paths.
@@ -79,11 +123,17 @@ class Point:
         optional = getattr(self.adjacent_below, "optional_source", None)
         return bool(optional and optional(self.sig))
 
-    def down_evidence_unchanged(self, ob):
+    def down_evidence_unchanged(self, ob, *, tracking=None):
         """If a neighboring-row witness was retained, it must still hold."""
         check = getattr(self.adjacent_below, "source_matches", None)
-        return (check is None
-                or check(self.sig, ob.sig, getattr(ob, "adjacent_below", None)))
+        if check is None:
+            return True
+        if self.tracks(ob, tracking) and not self.variant_anchor:
+            art = getattr(getattr(self.sig, "row", None), "same_art", None)
+            check_row = getattr(self.adjacent_below, "same_position", None)
+            return bool(art and art(getattr(ob.sig, "row", None)) and check_row
+                        and check_row(getattr(ob, "adjacent_below", None)))
+        return check(self.sig, ob.sig, getattr(ob, "adjacent_below", None))
 
 
 def _text_motion(a, b):
@@ -135,6 +185,9 @@ class Route:
         self.last = None
         self.finished_reason = None
         self.adjacency_unverified = False
+        self.adjacency_outcome = "not_applicable"
+        self.adjacency_detail = {}
+        self._used_tracking_identities = []
 
     def _point(self, ob):
         guard(ob.kind == "song" and ob.geometry is not None and ob.sig is not None
@@ -183,11 +236,24 @@ class Route:
     def invalidate_down_evidence(self):
         # Once a candidate loses continuity it must not be revived by a
         # later matching frame. The ordinary two-title rule is unaffected.
-        self.last = replace(self.last, adjacent_below=None)
+        self.last = replace(self.last, adjacent_below=None, adjacent_two_below=None)
         self._last_titles_stationary = False
 
-    def require_down_evidence(self, ob, reason):
-        if self.last.down_evidence_unchanged(ob):
+    def retain_down_row_witnesses(self, ob, *, tracking=None):
+        """Irreversibly drop optional row evidence if a later source frame disagrees."""
+        if self.last.row_stable:
+            row = getattr(self.last.sig, "row", None)
+            tracked = self.last.tracks(ob, tracking) and not self.last.variant_anchor
+            check = getattr(row, "same_art" if tracked else "same_position", None)
+            if check is None or not check(getattr(ob.sig, "row", None)):
+                self.last = replace(self.last, row_stable=False)
+        check = getattr(self.last.adjacent_two_below, "same_position", None)
+        if check is not None and not check(getattr(ob, "adjacent_two_below", None)):
+            self.last = replace(self.last, adjacent_two_below=None)
+
+    def require_down_evidence(self, ob, reason, *, tracking=None):
+        self.retain_down_row_witnesses(ob, tracking=tracking)
+        if self.last.down_evidence_unchanged(ob, tracking=tracking):
             return
         if not self.last.optional_down_evidence():
             raise Halt(reason)
@@ -196,35 +262,98 @@ class Route:
         # the one otherwise-authorized ordinary DOWN from a short title.
         self.invalidate_down_evidence()
 
-    def step(self, ob):
+    @staticmethod
+    def _compare_row(a, b, *, tracked=False):
+        compare = getattr(a, "compare_row", None)
+        return compare(b, tracked=tracked) if compare is not None else "unverified"
+
+    def _assess_down_transition(self, point, *, tracked=False):
+        """Compare independently stable rows; the result cannot authorize a key.
+
+        The short-title path may proceed when row information is missing but
+        never when it contains a positive contradiction. A fully observed
+        two-row skip requires both the previous second-below row and its
+        above neighbor to match the new selected/above row.
+        """
+        old = self.last
+        current = getattr(point.sig, "row", None) if point.row_stable else None
+        source = getattr(old.sig, "row", None) if old.row_stable else None
+        expected = self._compare_row(old.adjacent_below, current, tracked=tracked)
+        above = self._compare_row(source, point.adjacent_above, tracked=tracked)
+        two_below = self._compare_row(old.adjacent_two_below, current, tracked=tracked)
+        skip_above = self._compare_row(old.adjacent_below, point.adjacent_above)
+        self.adjacency_detail = {"expected": expected, "above": above,
+                                 "two_below": two_below, "skip_above": skip_above}
+        if expected == "contradiction" and two_below == skip_above == "match":
+            self.adjacency_outcome = "verified_skip"
+        elif expected == "contradiction" or above == "contradiction":
+            self.adjacency_outcome = "contradiction"
+        elif expected == above == "match":
+            self.adjacency_outcome = "verified_one_row"
+        elif expected == "match":
+            self.adjacency_outcome = "adjacent_matched"
+        else:
+            self.adjacency_outcome = "unverified"
+
+    def step(self, ob, *, tracking=None):
         guard(self.finished_reason is None, "route already finished")
         self.variant_authorized = False
         self.adjacency_unverified = False
         action = self.waiting
+        if action != "DOWN":
+            self.adjacency_outcome = "not_applicable"
+            self.adjacency_detail = {}
         title_motion = getattr(self, "_next_title_motion", set())
         self._next_title_motion = set()
         earlier_motion = getattr(self, "_last_title_motion", set())
         stationary = getattr(self, "_next_titles_stationary", False)
         adjacent_consistent = getattr(self, "_next_adjacent_consistent", False)
+        row_stable = getattr(self, "_next_row_stable", False)
+        above_consistent = getattr(self, "_next_above_consistent", False)
+        two_consistent = getattr(self, "_next_two_consistent", False)
         self._next_titles_stationary = self._next_adjacent_consistent = False
+        self._next_row_stable = self._next_above_consistent = self._next_two_consistent = False
         if ob.kind == "folder":
             guard(self.last is not None and action == "DOWN",
                   "non-song selection before start or after horizontal move")
             guard(ob.geometry == self.last.geometry, "input geometry changed")
+            self.adjacency_outcome = "folder_boundary"
+            self.adjacency_detail = {}
             self.waiting, self.finished_reason = None, "folder_boundary"
             return False, None
-        point = self._point(ob)
+        point = replace(self._point(ob), row_stable=row_stable,
+                        tracking_identity=_tracking_identity(tracking) if _tracking_ready(tracking) else None,
+                        adjacent_above=ob.adjacent_above if above_consistent else None,
+                        adjacent_two_below=ob.adjacent_two_below if two_consistent else None)
         if (getattr(point.adjacent_below, "source_matches", None) is not None
                 and not adjacent_consistent):
             # A useful-looking single frame is not independent evidence.
-            point = replace(point, adjacent_below=None)
+            point = replace(point, adjacent_below=None, adjacent_two_below=None)
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
-        if action is not None and self.last.unchanged(ob, self.variant_policy):
+        # Reuse of an old track after an arrow is never a new selection.
+        # The old pixels may remain during animation, but metadata must not
+        # change under the same track ID.
+        if action is not None and point.tracking_identity is not None and (
+                point.tracking_identity == self.last.tracking_identity):
+            guard(self.last.tracks(ob, tracking), "tracking identity reused after arrow")
+        unchanged = action is not None and (
+            self.last.unchanged(ob, self.variant_policy, tracking=tracking)
+            or self.last.tracking_identity is not None
+            and point.tracking_identity != self.last.tracking_identity
+            and replace(self.last, tracking_identity=None).unchanged(ob, self.variant_policy))
+        if unchanged:
             self._last_title_motion = earlier_motion | title_motion
-            if action == "DOWN" and not self.last.down_evidence_unchanged(ob):
-                self.invalidate_down_evidence()
+            if action == "DOWN":
+                self.adjacency_outcome = "no_movement"
+                self.adjacency_detail = {}
+                self.retain_down_row_witnesses(ob, tracking=tracking)
+                if not self.last.down_evidence_unchanged(ob, tracking=tracking):
+                    self.invalidate_down_evidence()
             return None  # Wait for change; do not repeat the previous arrow.
+        guard(point.tracking_identity is None or
+              point.tracking_identity not in self._used_tracking_identities,
+              "tracking identity reused after arrow")
         if action in (None, "DOWN"):
             if self.mode == "all":
                 guard(point.slot == 0, "All mode requires NOV at every song start")
@@ -232,12 +361,24 @@ class Route:
                 # A different jacket is never sufficient evidence. Both title
                 # panes must clearly change; a scroll or ambiguous title halts.
                 detail = []
+                tracked = (self.last.tracking_identity != point.tracking_identity
+                           and (self.last.tracking_identity is not None or
+                                getattr(self,"_last_titles_stationary",False))
+                           and (point.tracking_identity is not None or stationary)
+                           and not (self.last.variant_anchor or point.variant_anchor))
                 for when, moving in (("before", earlier_motion), ("after", title_motion)):
-                    if moving:
+                    if moving and not tracked:
                         detail.append(when + ": matching horizontal shift in " + ", ".join(sorted(moving)))
                 different = self.last.sig.different_song(point.sig)
                 ordinary_different = different
                 adjacent = self.last.adjacent_below
+                self._assess_down_transition(point,tracked=tracked)
+                # Known row contradictions override the ordinary two-title
+                # path. Missing or inconclusive evidence is not a conflict.
+                guard(self.adjacency_outcome not in ("verified_skip", "contradiction"),
+                      "song change uncertain; next song does not match the previous adjacent row"
+                      + ("; verified two-row skip" if self.adjacency_outcome == "verified_skip"
+                         else "; observed row contradiction"))
                 if not different:
                     # Clipping alone is not measured motion, but absence of
                     # motion alone is not proof of song change. The narrow
@@ -251,8 +392,8 @@ class Route:
                         diagnostic = ""
                     check = getattr(adjacent, "clipped_transition_reason", None)
                     pinned = stationary and getattr(self, "_last_titles_stationary", False)
-                    if not detail and pinned and check is not None:
-                        reason = check(self.last.sig, point.sig)
+                    if not detail and (pinned or tracked) and check is not None:
+                        reason = check(self.last.sig, point.sig, tracked=tracked)
                         different = reason is None
                         if reason:
                             detail.append(reason)
@@ -261,6 +402,8 @@ class Route:
                             detail.append(diagnostic)
                         if pinned:
                             detail.append("title positions held in consecutive observations")
+                        elif tracked:
+                            detail.append("continuous title tracking established")
                         else:
                             detail.append("stationary title positions not established")
                         if check is None:
@@ -270,17 +413,20 @@ class Route:
                       + ("; " + "; ".join(detail) if detail else ""))
                 guard(not any(p.sig.same_song(point.sig) for p in self.starts),
                       "returned to an earlier song")
-                if adjacent is not None and not (
-                        ordinary_different and self.last.optional_down_evidence()):
-                    # The clipped-title proof requires its corroborating row.
-                    # Short-title ordinary transitions remain independently
-                    # authorized; do not make every optional new row a gate.
-                    # Existing explicit (nonoptional) adjacent evidence
-                    # retains its previous contradiction check.
+                if adjacent is not None and getattr(adjacent, "compare_row", None) is None:
+                    # Explicit older/mock adjacent signatures retain their
+                    # previous match requirement.
                     guard(adjacent.same_song(point.sig),
                           "next song does not match the previous adjacent row")
+                elif not ordinary_different:
+                    # Clipped-title proof requires a matching row, not merely
+                    # the absence of a contradiction.
+                    guard(adjacent is not None and adjacent.same_song(point.sig, tracked=tracked)
+                          and point.row_stable,
+                          "next song does not match the previous adjacent row")
+                    self.adjacency_unverified = self.adjacency_outcome != "verified_one_row"
                 else:
-                    self.adjacency_unverified = True
+                    self.adjacency_unverified = self.adjacency_outcome != "verified_one_row"
             self.starts.append(point)
             self.visited = {}
             self._last_title_motion = title_motion
@@ -291,6 +437,14 @@ class Route:
             guard(self.last.levels == point.levels,
                   "song or level list changed during difficulty movement; level list differs")
             same_song = self.last.sig.same_song(point.sig)
+            tracked = (self.last.tracking_identity != point.tracking_identity
+                       and (self.last.tracking_identity is not None or
+                            getattr(self,"_last_titles_stationary",False))
+                       and (point.tracking_identity is not None or stationary)
+                       and not (self.last.variant_anchor or point.variant_anchor))
+            if not same_song and tracked:
+                compare = getattr(self.last.sig, "tracked_song_matches", None)
+                same_song = bool(compare and compare(point.sig))
             crossing = self._crossing_anchors(point, action)
             if not same_song or crossing:
                 # A configured, already verified crossing cannot silently
@@ -304,8 +458,16 @@ class Route:
             if action == self.back:
                 previous = self.visited.get(point.slot)
                 guard(previous is not None, "return did not match an earlier checked chart")
-                previous.require_unchanged(ob, self.variant_policy,
-                                           "return did not match an earlier checked chart")
+                compare = getattr(previous.sig, "tracked_chart_matches", None)
+                returned = (tracked and not previous.variant_anchor
+                            and compare and compare(point.sig)
+                            and previous.geometry == point.geometry
+                            and previous.slot == point.slot and previous.levels == point.levels)
+                if not returned:
+                    # The prior slot's track is historic only; recheck the
+                    # actual chart, never reuse its tracking identity.
+                    replace(previous, tracking_identity=None).require_unchanged(
+                        ob, self.variant_policy, "return did not match an earlier checked chart")
             self._last_title_motion = earlier_motion | title_motion
         saving = action != self.back
         if saving:
@@ -320,6 +482,8 @@ class Route:
         else:
             key = "DOWN"
         self.waiting, self.last = key, point
+        if point.tracking_identity is not None:
+            self._used_tracking_identities.append(point.tracking_identity)
         self._last_titles_stationary = stationary
         if key is None:
             self.finished_reason = "count_limit"
@@ -341,15 +505,33 @@ class _Stability:
         self.title_motion = set()
         self.anchor = False
         self.titles_stationary = self.adjacent_consistent = False
+        self.row_stable = self.above_consistent = self.two_consistent = False
+        self.tracking_identity = None
 
-    def push(self, ob, at, *, assessed_anchor=None):
+    @staticmethod
+    def _same_row(a, b):
+        check = getattr(a, "same_position", None)
+        return bool(check and check(b))
+
+    def push(self, ob, at, *, assessed_anchor=None, tracking=None):
         anchor = (bool(self.variant_policy and self.variant_policy.establishes(ob))
                   if assessed_anchor is None else assessed_anchor)
         # Every fresh frame in an approved window must independently match.
         # A similar but unapproved sample cannot contribute to an approved
         # window; nor can two approved samples at different text positions.
-        compatible = (self.first is not None and 0 < at - self.last <= .40
-                      and self.previous.stable_with(ob) and self.first.stable_with(ob))
+        valid_interval = self.first is not None and 0 < at-self.last <= .40
+        tracking_id = _tracking_identity(tracking)
+        bridge = (valid_interval and _tracking_continuous(tracking)
+                  and self.tracking_identity == tracking_id and not anchor and not self.anchor
+                  and _same_selection_geometry(self.previous, ob)
+                  and _same_selection_geometry(self.first, ob)
+                  and _nontext_support(self.previous.sig, ob.sig)
+                  and _nontext_support(self.first.sig, ob.sig))
+        compatible = valid_interval and (
+            bridge or self.previous.stable_with(ob) and self.first.stable_with(ob))
+        if tracking is not None and (not _tracking_continuous(tracking)
+                                     or self.tracking_identity != tracking_id):
+            compatible = False
         moving = set()
         if compatible and ob.kind == "song":
             for earlier in (self.first, self.previous):
@@ -357,12 +539,19 @@ class _Stability:
         if not compatible or anchor != self.anchor or (anchor and moving):
             self.reset()
             self.first, self.start, self.anchor = ob, at, anchor
+            self.tracking_identity = tracking_id
             check = getattr(ob.sig, "stationary_title_positions", None)
             self.titles_stationary = bool(ob.kind == "song" and check and check(ob.sig))
             adjacent = getattr(ob, "adjacent_below", None)
             check = getattr(adjacent, "source_matches", None)
             self.adjacent_consistent = bool(
                 self.titles_stationary and check and check(ob.sig, ob.sig, adjacent))
+            row = getattr(ob.sig, "row", None)
+            above = getattr(ob, "adjacent_above", None)
+            two = getattr(ob, "adjacent_two_below", None)
+            self.row_stable = self._same_row(row, row)
+            self.above_consistent = self._same_row(above, above)
+            self.two_consistent = self._same_row(two, two)
         elif ob.kind == "song":
             # Only matching shifts across distinct fresh acquisitions in the
             # same stability window are observed motion. A static edge-heavy
@@ -371,12 +560,24 @@ class _Stability:
             for earlier in (self.first, self.previous):
                 if self.titles_stationary:
                     self.titles_stationary = earlier.sig.stationary_title_positions(ob.sig)
+                row_a, row_b = getattr(earlier.sig, "row", None), getattr(ob.sig, "row", None)
+                art = getattr(row_a, "same_art", None)
+                row_same = bool(art and art(row_b)) if bridge else self._same_row(row_a, row_b)
                 if self.adjacent_consistent:
-                    self.adjacent_consistent = earlier.adjacent_below.source_matches(
-                        earlier.sig, ob.sig, getattr(ob, "adjacent_below", None))
+                    self.adjacent_consistent = (
+                        row_same and self._same_row(earlier.adjacent_below, getattr(ob, "adjacent_below", None))
+                        if bridge else earlier.adjacent_below.source_matches(
+                            earlier.sig, ob.sig, getattr(ob, "adjacent_below", None)))
+                self.row_stable &= row_same
+                self.above_consistent &= self._same_row(getattr(earlier, "adjacent_above", None),
+                                                        getattr(ob, "adjacent_above", None))
+                self.two_consistent &= self._same_row(getattr(earlier, "adjacent_two_below", None),
+                                                      getattr(ob, "adjacent_two_below", None))
         self.previous, self.last = ob, at
         self.count += 1
-        return self.count >= 3 and at - self.start >= self.seconds
+        return (self.count >= 3 and at-self.start >= self.seconds
+                and (tracking is None or _tracking_ready(tracking)
+                     and (not anchor or not bool(getattr(tracking, "moving", False)))))
 
 
 class Walk:
@@ -409,6 +610,10 @@ class Walk:
         self.last_confirmed = None
         self.adjacency_warnings = 0
         self.last_key = None
+        self._row_logged = None
+        self._tracking_required = False
+        self._initial_track_identity = None
+        self._initial_continuity = False
 
     @property
     def songs(self):
@@ -487,7 +692,17 @@ class Walk:
         self.last_frame = timestamp
         return True
 
-    def frame(self, ob, *, generation, sequence, timestamp, save, tap, now=None):
+    def restart_stationary_window(self, identity):
+        """Discard provisional credit when the driver proved the original position."""
+        guard(self.pending is None and self._stable.tracking_identity in (None,identity),
+              "cannot replace a committed or different track")
+        self._stable.reset()
+        self._tracking_required = False
+        if self.route.last is None:
+            self._initial_track_identity = None
+            self._initial_continuity = False
+
+    def frame(self, ob, *, generation, sequence, timestamp, save, tap, now=None, tracking=None):
         now = self.clock() if now is None else now
         if not self.check(now):
             return
@@ -502,17 +717,33 @@ class Walk:
                 self._geometry = ob.geometry
             if ob.kind not in ("song", "folder"):
                 self._stable.reset()
+                if self.pending is None:
+                    self._tracking_required = False
                 self._last_unknown = ob.reason or "unknown screen"
                 guard(not self._waiting_reference, "selection lost while awaiting approved reference")
                 guard(self.pending is None, "selection lost before arrow")
                 return
             self._last_unknown = ""
+            if tracking is not None:
+                self._tracking_required = True
+            if self._tracking_required and ob.kind == "song":
+                guard(tracking is not None, "continuous title tracking lost")
+                if self.route.last is None:
+                    identity = _tracking_identity(tracking)
+                    if self._initial_track_identity is None:
+                        self._initial_track_identity = identity
+                    else:
+                        guard(identity == self._initial_track_identity
+                              and (not self._initial_continuity or _tracking_continuous(tracking)),
+                              "initial selection tracking lost; explicit restart required")
+                    self._initial_continuity |= _tracking_continuous(tracking)
             if self.pending is not None:
                 self.route.last.require_unchanged(ob, self.route.variant_policy,
-                      "selection or approved variant evidence changed after save/before arrow")
+                      "selection or approved variant evidence changed after save/before arrow",
+                      tracking=tracking)
                 if self.pending == "DOWN":
                     self.route.require_down_evidence(ob,
-                          "adjacent row or title position changed after save/before arrow")
+                          "adjacent row or title position changed after save/before arrow", tracking=tracking)
                 # Timestamp, not merely a distinct token, must be later than
                 # the completion of the save/check that caused this key.
                 if timestamp <= self._after:
@@ -525,6 +756,13 @@ class Walk:
                 self.pending = None
                 tap(key)  # one attempt; exceptions never schedule a retry
                 self.last_key = key
+                # A new slot/row must establish its own proof. A short,
+                # static destination need not inherit the previous track.
+                self._tracking_required = False
+                if key == "DOWN":
+                    self.route.adjacency_outcome = "unverified"
+                    self.route.adjacency_detail = {}
+                    self._row_logged = None
                 self.log(f"[KEY] {key}")
                 self._stable.reset()
                 self._after = self.clock()
@@ -533,15 +771,21 @@ class Walk:
             # After a horizontal key, do not retain an anchor that is still
             # visible but has lost its evidence while awaiting the next slot.
             last = self.route.last
-            if (last is not None and self.route.waiting == "DOWN"
-                    and getattr(last.adjacent_below, "source_matches", None)
-                    and last.unchanged(ob, self.route.variant_policy)
-                    and not last.down_evidence_unchanged(ob)):
-                self.route.invalidate_down_evidence()
+            if last is not None and self.route.waiting == "DOWN":
+                # Fresh same-source observations still must preserve optional
+                # row witnesses, even before the new selection stabilizes.
+                old_visible = (last.unchanged(ob, self.route.variant_policy, tracking=tracking)
+                               or last.tracking_identity is not None
+                               and replace(last, tracking_identity=None).unchanged(ob, self.route.variant_policy))
+                if old_visible:
+                    self.route.retain_down_row_witnesses(ob, tracking=tracking)
+                    if getattr(last.adjacent_below, "source_matches", None) and not (
+                            last.down_evidence_unchanged(ob, tracking=tracking)):
+                        self.route.invalidate_down_evidence()
             if (last is not None and last.variant_anchor and ob.kind == "song"
                     and ob.slot == last.slot
                     and self.route.waiting in (self.route.up, self.route.back)):
-                last.require_unchanged(ob, self.route.variant_policy,
+                replace(last, tracking_identity=None).require_unchanged(ob, self.route.variant_policy,
                       "approved variant evidence lost while awaiting movement")
             if timestamp <= self._after:
                 return
@@ -566,7 +810,8 @@ class Walk:
             elif self._waiting_reference:
                 self._halt("expected slot/reference tracking lost while waiting")
             if not self._stable.push(ob, timestamp,
-                    assessed_anchor=None if assessment is None else assessment.approved):
+                    assessed_anchor=None if assessment is None else assessment.approved,
+                    tracking=tracking if ob.kind == "song" else None):
                 if assessment is not None:
                     self._last_unknown = ("timeout waiting for continuous approved stability"
                         if assessment.approved else "timeout waiting for reference; " + assessment.reason)
@@ -578,7 +823,17 @@ class Walk:
             self.route._next_title_motion = self._stable.title_motion.copy()
             self.route._next_titles_stationary = self._stable.titles_stationary
             self.route._next_adjacent_consistent = self._stable.adjacent_consistent
-            result = self.route.step(ob)
+            self.route._next_row_stable = self._stable.row_stable
+            self.route._next_above_consistent = self._stable.above_consistent
+            self.route._next_two_consistent = self._stable.two_consistent
+            try:
+                result = self.route.step(ob, tracking=tracking if ob.kind == "song" else None)
+            finally:
+                outcome = self.route.adjacency_outcome
+                if outcome != "not_applicable" and outcome != self._row_logged:
+                    self._row_logged = outcome
+                    detail = " ".join(f"{k}={v}" for k,v in self.route.adjacency_detail.items())
+                    self.log(f"[ROW] frame={sequence} outcome={outcome} {detail}".rstrip())
             if result is None:
                 return
             self._waiting_reference = False
@@ -665,6 +920,7 @@ class Win:
         api(self.k.CloseHandle, w.BOOL, w.HANDLE)
         self.target = None
         self._image_path = None
+        self.last_tap_receipt = None
 
     def pressed(self, vk):
         return bool(self.u.GetAsyncKeyState(vk) & 0x8000)
@@ -719,33 +975,86 @@ class Win:
               "arrow or modifier held; stop and restart")
 
     def tap(self, key):
-        guard(key in ARROWS, "only DOWN/LEFT/RIGHT are supported")
-        self.check()
-        guard(not self.pressed(self.F8), "release F8 before sending arrows")
-        guard(self.process_path(self.target) == self._image_path,
-              "foreground process identity changed")
-        # Recheck the actual focus immediately before emitting a key-down.
-        self.check()
-        guard(not self.pressed(self.F8), "F8 held")
-        scan = ARROWS[key]
+        """Request one arrow, retaining a local API receipt even on failure.
+
+        The receipt is memory-only. Callers may record it after tap returns
+        or raises, never during the key-down interval. A successful API
+        return is not proof that the game consumed the event.
+        """
+        begun = time.monotonic()
+        receipt = {"key": key, "status": "stopped",
+                   "press": {"attempted": False, "status": "not_attempted",
+                             "at_ms": None, "completed_ms": None, "error": None},
+                   "release_attempts": [], "hold_ms": None,
+                   "error": None, "reason": None}
+        self.last_tap_receipt = receipt
+
+        def elapsed_ms():
+            return (time.monotonic() - begun) * 1000
 
         def emit(up):
-            inp = self.Input()
-            inp.kind = 1
-            inp.data.ki.scan = scan
-            inp.data.ki.flags = 0x0008 | 0x0001 | (0x0002 if up else 0)
-            return self.u.SendInput(1, self.c.byref(inp), self.c.sizeof(inp)) == 1
+            if up:
+                event = {"attempted": False, "status": "not_attempted",
+                         "at_ms": None, "completed_ms": None, "error": None}
+                receipt["release_attempts"].append(event)
+            else:
+                event = receipt["press"]
+            try:
+                inp = self.Input()
+                inp.kind = 1
+                inp.data.ki.scan = scan
+                inp.data.ki.flags = 0x0008 | 0x0001 | (0x0002 if up else 0)
+                # Mark API invocation, rather than claiming an event merely
+                # because the caller requested one.
+                event["at_ms"] = elapsed_ms()
+                event["attempted"] = True
+                event["status"] = "unknown"
+                accepted = self.u.SendInput(1, self.c.byref(inp), self.c.sizeof(inp)) == 1
+                event["status"] = "accepted" if accepted else "rejected"
+                return accepted
+            except BaseException as exc:
+                event["error"] = type(exc).__name__
+                raise
+            finally:
+                event["completed_ms"] = elapsed_ms()
 
         try:
-            guard(emit(False), "arrow press rejected")
-            time.sleep(.048)
-        finally:
+            guard(key in ARROWS, "only DOWN/LEFT/RIGHT are supported")
+            self.check()
+            guard(not self.pressed(self.F8), "release F8 before sending arrows")
+            guard(self.process_path(self.target) == self._image_path,
+                  "foreground process identity changed")
+            # Recheck actual focus immediately before emitting a key-down.
+            self.check()
+            guard(not self.pressed(self.F8), "F8 held")
+            scan = ARROWS[key]
+
             try:
-                released = emit(True)
-            except BaseException:
-                # Even an interrupted release gets one more release attempt.
-                emit(True)
-                raise
-            if not released:
-                guard(emit(True), "key release failed; release manually and stop")
-        self._check_target()
+                guard(emit(False), "arrow press rejected")
+                time.sleep(.048)
+            finally:
+                try:
+                    released = emit(True)
+                except BaseException:
+                    # Even an interrupted release gets one more release
+                    # attempt, never another press.
+                    emit(True)
+                    raise
+                if not released:
+                    guard(emit(True), "key release failed; release manually and stop")
+            self._check_target()
+            receipt["status"] = "completed"
+        except BaseException as exc:
+            receipt["error"] = type(exc).__name__
+            if isinstance(exc, Halt):
+                receipt["reason"] = str(exc)
+            raise
+        finally:
+            # Elapsed adapter-side interval between acknowledged API
+            # events; no claim about hardware/game consumption or motion.
+            press = receipt["press"]
+            if press["status"] == "accepted" and press["completed_ms"] is not None:
+                for release in receipt["release_attempts"]:
+                    if release["status"] == "accepted" and release["completed_ms"] is not None:
+                        receipt["hold_ms"] = max(0, release["completed_ms"] - press["completed_ms"])
+                        break

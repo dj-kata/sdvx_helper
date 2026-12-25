@@ -167,13 +167,20 @@ class R34(unittest.TestCase):
         self.assertIn("thumbnails not independently distinct", reason)
 
     def test_ordinary_complete_titles_do_not_require_new_witness(self):
-        a, b = scene(0, 21), scene(1, 77)
-        # The new evidence is irrelevant to the ordinary, independent two
-        # complete-title rule. Unknown row styles remain unverified.
-        a = self.observe(add_adjacent(a, scene(0, 113)))
-        b = self.observe(b)
+        # R40 retains ordinary completion when no independently observed
+        # neighboring row exists.
+        a, b = map(self.observe, (scene(0, 21), scene(1, 77)))
         self.assertTrue(a.sig.different_song(b.sig))
         self.assertEqual(self.run_route([a], [b]), (["DOWN"], 2, "count_limit"))
+
+    def test_ordinary_complete_titles_reject_observed_contradiction(self):
+        # R40: a known contrasting neighboring row is no longer ignored.
+        a = self.observe(add_adjacent(scene(0, 21), scene(0, 113)))
+        b = self.observe(scene(1, 77))
+        self.assertTrue(a.sig.different_song(b.sig))
+        keys, saves, reason = self.run_route([a], [b])
+        self.assertEqual((keys, saves), (["DOWN"], 1))
+        self.assertIn("observed row contradiction", reason)
 
 
 if __name__ == "__main__":

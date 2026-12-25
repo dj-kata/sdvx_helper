@@ -20,7 +20,10 @@ from tools.select_collection_capture import (
     BOXES, Detector, _RECAPTURE_CENTER, _collection_text_masks, _matching_text_shift,
     _recapture_panes_match, _similar_text_position, crop_digest, load_calibration,
 )
-from tools.select_propose_image import SLOTS, TITLE_BOXES, digit_crop, legacy_hash, tab_measure
+from tools.select_propose_image import (
+    SLOTS, TITLE_BOXES, DIGIT_X, DIGIT_WIDTH, DIGIT_HEIGHT, TAB_X,
+    digit_crop, legacy_hash, tab_measure,
+)
 from tools.select_propose_match import (
     MAX_OLD_DISTANCE, MIN_OLD_GAP, _legacy_index, _master_levels, _ranking,
 )
@@ -172,6 +175,94 @@ def _region_evidence(parts, reference):
     return VariantEvidence(False, "; ".join(problems) or "reference appearance not confirmed")
 
 
+def _rgb_stats(current, reference, mask=None):
+    a, b = np.asarray(current, dtype=np.int16), np.asarray(reference, dtype=np.int16)
+    if a.shape != b.shape or a.ndim != 3 or a.shape[2] != 3:
+        raise ValueError("RGB comparison needs equal three-channel crops")
+    delta = np.max(np.abs(a - b), axis=2)
+    if mask is not None:
+        delta = delta[mask]
+    return {"pixels": int(delta.size),
+            "max_rgb": int(delta.max(initial=0)),
+            "changed": int(np.count_nonzero(delta)),
+            "over_weak_rgb": int(np.count_nonzero(delta > _WEAK_RGB))}
+
+
+def _pane_stats(a, b):
+    # Exactly the same reference row median as the approval gate. Counts
+    # describe evidence, not a new threshold or a substitute for the RGB gate.
+    current = np.asarray(a.convert("L"), dtype=np.int16)
+    reference = np.asarray(b.convert("L"), dtype=np.int16)
+    baseline = np.median(reference, axis=1, keepdims=True)
+    x = _glyph_support(current, baseline)
+    y = _glyph_support(reference, baseline)
+    return {"rgb": _rgb_stats(a, b),
+            "glyph_changed": int(np.count_nonzero(x != y)),
+            "current_glyph_pixels": int(x.sum()),
+            "reference_glyph_pixels": int(y.sum()),
+            "background": _rgb_stats(a, b, ~(x | y)),
+            "max_row_median_delta": float(np.abs(
+                np.median(current, axis=1, keepdims=True) - baseline).max(initial=0))}
+
+
+def _geometry_stats(geometry):
+    if geometry is None:
+        return None
+    size, bounds, flip_y, rotation = geometry
+    return {"input_size": list(size), "bounds": list(bounds),
+            "flip_y": bool(flip_y), "rotation": int(rotation)}
+
+
+def _region_stats(parts, prior):
+    center = parts["jacket"].crop(_RECAPTURE_CENTER)
+    report = {
+        "jacket_center": _rgb_stats(center, prior["jacket"].crop(_RECAPTURE_CENTER)),
+        "jacket_center_luma_std": float(np.std(np.asarray(center.convert("L")))),
+        "difficulty": _rgb_stats(parts["difficulty"], prior["difficulty"]),
+        "levels": _rgb_stats(parts["levels"], prior["levels"]),
+        "panes": {}, "title_surroundings": {},
+    }
+    for label, (file, box) in zip(_PANES, TITLE_BOXES, strict=True):
+        name = file.removesuffix(".png")
+        report["panes"][label] = _pane_stats(parts[name].crop(box), prior[name].crop(box))
+    for name in ("title", "title_right"):
+        outside = np.ones((parts[name].height, parts[name].width), dtype=bool)
+        for file, (x, y, right, bottom) in TITLE_BOXES:
+            if file == name + ".png":
+                outside[y:bottom, x:right] = False
+        report["title_surroundings"][name] = _rgb_stats(parts[name], prior[name], outside)
+
+    a, b = parts["levels"], prior["levels"]
+    current_tab, current_measure = tab_measure(a)
+    reference_tab, reference_measure = tab_measure(b)
+    report["tabs"] = {"current": current_tab, "reference": reference_tab,
+                      "current_measure": current_measure, "reference_measure": reference_measure,
+                      "rgb": {}}
+    outside = np.ones((a.height, a.width), dtype=bool)
+    for slot, x in zip(SLOTS, TAB_X, strict=True):
+        box = (x, 4, x+62, 16)
+        outside[4:16, x:x+62] = False
+        report["tabs"]["rgb"][slot] = _rgb_stats(a.crop(box), b.crop(box))
+    report["digits"] = {}
+    for slot, start in zip(SLOTS, DIGIT_X, strict=True):
+        report["digits"][slot] = {}
+        for i, position in enumerate(("tens", "ones")):
+            left = start + i*DIGIT_WIDTH
+            box = (left, 20, left+DIGIT_WIDTH, 20+DIGIT_HEIGHT)
+            outside[20:20+DIGIT_HEIGHT, left:left+DIGIT_WIDTH] = False
+            x, y = digit_crop(a, slot, position), digit_crop(b, slot, position)
+            delta = np.abs(x-y)
+            report["digits"][slot][position] = {
+                "rgb": _rgb_stats(a.crop(box), b.crop(box)),
+                "value_changed": int(np.count_nonzero(delta)),
+                "binary_shape_changed": int(np.count_nonzero((x > .5) != (y > .5))),
+                "max_normalized_delta": float(delta.max(initial=0)),
+                "over_weak_value": int(np.count_nonzero(delta > _WEAK_RGB/85 + 1e-6)),
+            }
+    report["level_background"] = _rgb_stats(a, b, outside)
+    return report
+
+
 @dataclass(frozen=True)
 class VariantPolicy:
     """Prepared authorization for one song, pinned to reviewed source frames."""
@@ -182,6 +273,38 @@ class VariantPolicy:
 
     def establishes(self, ob):
         return self.assess(ob).approved
+
+    def diagnose(self, ob):
+        """Read-only integer/float counts for the exact observation being saved.
+
+        No file names, source pixels, image hashes or private configuration are
+        returned. Always retain the actual assess() verdict even if ancillary
+        comparison metrics fail. Never use the report to grant authorization.
+        """
+        evidence = self.assess(ob)
+        applicable = ob.slot in (0, 2, 3) and ob.kind == "song"
+        report = {"slot": SLOTS[ob.slot] if type(ob.slot) is int and ob.slot in range(4) else None,
+                  "applicable": applicable, "approved": bool(evidence.approved),
+                  "reason": evidence.reason, "trackable": bool(evidence.trackable)}
+        if not applicable:
+            return report
+        ref = self.references[{0: 0, 2: 1, 3: 2}[ob.slot]]
+        report["reference_levels"] = list(ref.levels)
+        report["observed_levels"] = list(ob.levels) if ob.levels is not None else None
+        report["levels_equal"] = tuple(ob.levels or ()) == ref.levels
+        report["geometry_equal"] = ob.geometry == ref.geometry
+        try:
+            report["reference_geometry"] = _geometry_stats(ref.geometry)
+            report["observed_geometry"] = _geometry_stats(ob.geometry)
+            if ref.parts is None or crop_digest(ref.parts) != ref.digest:
+                raise ValueError("reference crops unavailable/changed")
+            if ob.parts is None or crop_digest(ob.parts) != getattr(ob.sig, "exact_key", None):
+                raise ValueError("current crop signature invalid")
+            report["regions"] = _region_stats(ob.parts, ref.parts)
+        except (OSError, TypeError, ValueError, AttributeError, IndexError, KeyError):
+            report["metrics_unavailable"] = True
+        return report
+
 
     def assess(self, ob):
         if (ob.slot not in (0, 2, 3) or ob.kind != "song"

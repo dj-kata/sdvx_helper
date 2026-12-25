@@ -1,11 +1,12 @@
 """Pinned F8 selection evidence, separate from traversal and duplicate rules.
 
-Only one narrowly corroborated kind of motion can delay the original explicit
-start. No moving observation can authorize a save, and there is no re-arming.
+Corroborated title motion can delay the original explicit start.
+No moving observation can authorize a save, and there is no re-arming.
 """
 from __future__ import annotations
 
 from math import isfinite
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -154,8 +155,17 @@ def _difference_details(a, b, shifts=()):
     return result
 
 
+@dataclass(frozen=True)
+class FrameTracking:
+    """Trusted, current per-selection proof, never reused across a key."""
+    identity: object
+    continuous: bool
+    ready: bool
+    moving: bool
+
+
 class InitialSelection:
-    def __init__(self, observation, sample):
+    def __init__(self, observation, sample, *, track_temporal=True):
         self.reference = observation
         self.point = Point.from_observation(observation)
         self.generation = sample.generation
@@ -163,6 +173,24 @@ class InitialSelection:
         self.seq, self.at = sample.sequence, sample.at
         self.deadline = None
         self.wait_detail = ""
+        self.last_observation = observation
+        self.tracker = None
+        self.last_periods = None
+        self.identity = object()
+        self.tracking = None
+        self.tracked_authorized = False
+        self._had_provisional = False
+        self.restored_static = False
+        self._cached_trace = None
+        self._trace_token = None
+        if track_temporal and observation.parts is not None:
+            from tools.select_collection_marquee import MarqueeTracker
+            masks = cap._collection_text_masks(observation.parts, clipped_status=False)
+            if any(cap._may_scroll(mask) for mask in masks):
+                self.tracker = MarqueeTracker(measure_candidates=False)
+                self._cached_trace = self.tracker.observe(masks, generation=self.generation,
+                                                          sequence=self.seq, at=self.at)
+                self._trace_token = (self.seq,self.at,observation.sig.exact_key)
 
     def check_deadline(self, now):
         guard(self.deadline is None or now <= self.deadline,
@@ -187,14 +215,94 @@ class InitialSelection:
         guard(now-self.at <= 1.2,
               "initial capture stalled or sender notification unavailable; explicit restart required")
 
+    @staticmethod
+    def _row_support(a, b, *, require_retained=False):
+        # A missing optional neighbor is not a contradiction on the ordinary
+        # path. During marquee tracking do not resurrect previously observed
+        # structural evidence once it has disappeared.
+        rows = [(getattr(a.sig, "row", None), getattr(b.sig, "row", None))]
+        rows += [(getattr(a, k, None), getattr(b, k, None)) for k in
+                 ("adjacent_above", "adjacent_below", "adjacent_two_below")]
+        for x, y in rows:
+            compare = getattr(x, "compare_row", None)
+            if compare is None:
+                continue
+            if y is None:
+                if require_retained:
+                    return False
+            elif compare(y) == "contradiction":
+                return False
+        return True
+
+    @staticmethod
+    def _motion_pair(a, b, x, y, same, shifts):
+        """Each of the three panes has to corroborate its own position/motion.
+
+        No fixed artist, common phase/period or opposite-title margin is
+        assumed. A nonzero alignment permits waiting, never a save.
+        """
+        from tools.select_collection_marquee import translation
+        if not same or not InitialSelection._row_support(a,b,require_retained=True):
+            return False
+        return all(same[i] or shifts[i] == "unique"
+                   or translation(x[i], y[i]) is not None for i in range(3))
+
+    def _trace(self, masks, log, key):
+        if self.tracker is None:
+            return None
+        token = (self.seq,self.at,key)
+        if token == self._trace_token:
+            return self._cached_trace
+        trace = self.tracker.observe(masks, generation=self.generation,
+                                     sequence=self.seq, at=self.at)
+        self._trace_token,self._cached_trace = token,trace
+        panes = getattr(trace, "panes", ())
+        periods = tuple(getattr(p, "period", None) for p in panes)
+        if periods and any(p is not None for p in periods) and periods != self.last_periods:
+            self.last_periods = periods
+            log("[MARQUEE] independent period candidates " + str(periods))
+        return trace
+
+    def _track_current(self, trace, *, moving):
+        if trace is None or trace.status != "tracking":
+            self.tracking = None
+            return False
+        panes = getattr(trace,"panes",())
+        continuous = len(panes)==3 and all(getattr(p,"latest_positive",False) for p in panes)
+        if not continuous:
+            self.tracking = None
+            return False
+        ready = bool(getattr(trace,"ready",False))
+        self.tracking = FrameTracking(self.identity,True,ready,moving)
+        self._had_provisional = True
+        return ready
+
+    def observe_fresh(self, ob, sample, now, *, log):
+        # This path is used for an already tracked selection and distinct
+        # pre-send/current samples only. Keep the normal Walk stall clock for
+        # non-tracked legacy observations.
+        self.poll(sample,sample.generation,now,unconfirmed=False)
+        return self.observe(ob,now,log=log)
+
     def observe(self, ob, now, *, log):
-        """True = original stationary reference still usable; False = wait."""
+        """True = original position or current positive text proof; False = wait."""
         a, b = self.reference, ob
+        self.tracking = None
+        self.restored_static = False
         guard(b.kind == "song" and b.sig is not None, "song screen unavailable during arm")
         guard(a.geometry == b.geometry, "input geometry changed during arm")
         guard(a.slot == b.slot, "selected slot changed during arm")
         guard(a.levels == b.levels, "level list changed during arm")
+        guard(self._row_support(a,b), "neighboring row contradiction during arm")
         if self.deadline is None and a.sig.exact_key == b.sig.exact_key:
+            if self.tracker is not None:
+                trace=self._trace(cap._collection_text_masks(b.parts, clipped_status=False),log,b.sig.exact_key)
+                if self.tracked_authorized:
+                    ready=self._track_current(trace,moving=False)
+                    guard(self.tracking is not None,"initial tracked selection continuity lost; no arrow")
+                    self.last_observation=b
+                    return ready
+            self.last_observation = b
             return True
 
         ordinary = self.point.unchanged(ob)
@@ -210,25 +318,90 @@ class InitialSelection:
         shifted = tuple(i for i, status in enumerate(shifts) if status == "unique")
         ambiguous = "ambiguous" in shifts
         if self.deadline is None and ordinary and not (motion or shifted or ambiguous):
+            if raw_b:
+                trace=self._trace(raw_b,log,b.sig.exact_key)
+                if self.tracked_authorized:
+                    ready=self._track_current(trace,moving=False)
+                    guard(self.tracking is not None,"initial tracked selection continuity lost; no arrow")
+                    self.last_observation=b
+                    return ready
+            self.last_observation = b
             return True
 
         support_failures = _raw_stationary_support(a, b)
-        if not (same and same[1] and _complete(raw_a[1]) and _complete(raw_b[1])):
-            support_failures.append("artist position/ink not established")
+        # Artist is independent evidence, not necessarily stationary.
+        # Raw selection invariants still have to hold throughout a wait.
         supported = not support_failures
+        artist_fixed = bool(same and same[1] and _complete(raw_a[1]) and _complete(raw_b[1]))
+        trace = self._trace(raw_b,log,b.sig.exact_key) if supported and raw_b else None
         stationary_titles = [i for i in (0, 2) if same and same[i]
                              and _complete(raw_a[i]) and _complete(raw_b[i])]
         # The original position must be fully re-established after waiting,
         # and Walk will still require its normal new-frame stability window.
-        if (self.deadline is not None and supported and stationary_titles and all(same)):
+        if (self.deadline is not None and supported and same and all(same)
+                and self._row_support(a, b, require_retained=True)):
+            if self.tracked_authorized:
+                ready=self._track_current(trace,moving=False)
+                guard(self.tracking is not None,"initial tracked selection continuity lost; no arrow")
+                self.last_observation=b
+                return ready
+            if self._had_provisional:
+                # Legacy bounded return to the original position may still
+                # use a wholly new stationary window. Discard all provisional
+                # tracking credit; never authorize a moved position this way.
+                self.restored_static = True
+                self._had_provisional = False
+                self.tracker = None
+            self.last_observation = b
             return True
-        if (supported and not ambiguous and len(shifted) == 1 and shifted[0] in (0, 2)
-                and stationary_titles and shifted[0] not in stationary_titles):
+        old_witness = (supported and artist_fixed and not ambiguous and len(shifted) == 1
+                       and shifted[0] in (0, 2) and stationary_titles
+                       and shifted[0] not in stationary_titles)
+        motion_witness = False
+        if supported and same and not all(same) and shifts:
+            # Check all three against the fixed F8 reference, and also against
+            # the last new observation. When continuous independent monotonic
+            # travel is established, the anchor may be outside the overlap;
+            # that extends waiting only, never replaces the reference.
+            previous = self.last_observation
+            tracked = bool(trace and trace.progressed and trace.status=="tracking"
+                           and len(getattr(trace,"panes",()))==3
+                           and all(getattr(p,"latest_positive",False) for p in trace.panes))
+            if tracked:
+                # The tracker already established all current pane transitions
+                # against the previous genuine frame. Preserve independent
+                # selection/row witnesses across the same comparison.
+                motion_witness = (not _raw_stationary_support(previous,b)
+                                  and self._row_support(previous,b,require_retained=True))
+            else:
+                direct = self._motion_pair(a,b,raw_a,raw_b,same,shifts)
+                continuous = direct
+                if direct and previous is not a and previous is not b:
+                    prev_raw = cap._collection_text_masks(previous.parts,clipped_status=False)
+                    prev_same = tuple(_same_position(x,y) for x,y in zip(prev_raw,raw_b))
+                    prev_shifts = tuple(_position_shift(x,y) for x,y in zip(prev_raw,raw_b))
+                    continuous = (not _raw_stationary_support(previous,b)
+                                  and self._motion_pair(previous,b,prev_raw,raw_b,prev_same,prev_shifts))
+                motion_witness = direct and continuous
+            motion_witness = motion_witness and self._row_support(a,b,require_retained=True)
+        if (old_witness and self._row_support(a, b, require_retained=True)) or motion_witness:
+            qualified = self._track_current(trace,moving=True) if motion_witness else False
+            if self.tracked_authorized and self.tracking is None:
+                raise Halt("initial tracked selection continuity lost; no arrow")
             if self.deadline is None:
                 self.deadline = now + START_MOTION_WAIT
-                self.wait_detail = _NAMES[shifted[0]]
-                log("[WAIT] initial title motion; waiting for pinned position (" + self.wait_detail + ")")
+                self.wait_detail = ", ".join(_NAMES[i] for i in range(3) if not same[i])
+                log("[WAIT] initial title motion; verifying continuous scroll or pinned position (" + self.wait_detail + ")")
             self.check_deadline(now)
+            self.last_observation = b
+            if qualified:
+                if not self.tracked_authorized:
+                    self.tracked_authorized = True
+                    log("[READY_TO_CAPTURE] continuous evidence across all three panes")
+                # No stationary-position substitution. The current real
+                # observation may enter Walk only with its fresh tracking
+                # proof and the independent selection guards above.
+                return True
             return False
         # Neither a shifted fragment, approximate art, nor old approval
         # establishes the selected song. Do not re-arm or adopt new imagery.
@@ -236,6 +409,8 @@ class InitialSelection:
             details.extend(_NAMES[i] + " motion" for i in shifted)
             if not stationary_titles:
                 details.append("no complete stationary title pane")
+        if not artist_fixed and not motion_witness:
+            details.append("artist position/ink not established")
         details.extend(support_failures)
         if self.deadline is not None and not details:
             details.append("pinned position evidence lost")
