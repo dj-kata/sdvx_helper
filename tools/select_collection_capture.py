@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image, ImageOps
 from tools import select_propose as proposal
 from tools.select_capture import capture_digest
+from tools.select_collection_timing import mark
 from tools.select_propose_image import (
     SLOTS, TAB_X, RIGHT_LEVEL_BOX, RIGHT_SLOT_BOX, TITLE_BOXES,
     analyze_images, digit_crop, tab_measure, load_calibration as _load_calibration,
@@ -1921,12 +1922,14 @@ class Catalog:
         target = self.root/name
         stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=self.root))
         try:
+            mark("png_start")
             for key, part in parts.items():
                 path = stage/(key+".png")
                 with path.open("xb") as stream:
                     part.save(stream, format="PNG", compress_level=2)
                     stream.flush()
                     os.fsync(stream.fileno())
+            mark("png_end")
             png_digest = capture_digest((p.name, proposal.read_bytes(p, proposal.MAX_PNG_BYTES))
                                         for p in sorted(stage.glob("*.png")))
             stable_frames = info.get("stable_frames")
@@ -1948,15 +1951,18 @@ class Catalog:
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
+            mark("verify_start")
             staged_parts, staged_meta = self._read_record(stage)
             if crop_digest(staged_parts) != sig.exact_key:
                 raise ValueError("staged capture verification failed")
+            mark("verify_end")
             _sync_directory(stage)
             self._check()
             if target.exists() or target.is_symlink():
                 raise ValueError("capture destination already exists")
             stage.rename(target)
             _sync_directory(self.root)
+            mark("commit_end")
         finally:
             if stage.exists():
                 shutil.rmtree(stage)

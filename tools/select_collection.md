@@ -91,6 +91,59 @@ Manualは従来どおりフォールバックでも手動撮影可能（自動�
 ロック・未所持が通常画面と同じ証拠を示す場合の専用識別、微妙な暗転やスクロール、
 異なるスキン・機種なども実機で要確認。全曲完了と宣言せず、台帳で未取得を確認する。
 
+### Windows で最初の保存前後を測定する（矢印送信なし）
+
+まず旧校正と通常の Spout 送信元で、前回止まった長い曲を1曲だけ確認する。
+下記は同じ認識・重複検索・PNG 保存・読み戻し検証・進捗更新を実行する。
+30秒の固定位置診断とは異なり、**実際に1枠を新規の隔離先へ保存**する。
+F8 で開始し、F9 で終了できる。矢印の要求を作る前に停止するため、ゲームへのキー送信はない。
+実機でわざと飛び越しやフォーカス喪失を起こす必要はない。
+
+Windows PowerShell で上記の `$cal` を設定し、次の関数を読み込む。
+`.env` の WUV は Windows で実行可能なパスを使用する。
+各試行の前にゲームで指定の枠を選び、起動後はゲームを前景にして F8 を1回押して離す。
+F8 が受理されなければ F9 で終了し、診断を確認する。
+
+```powershell
+function Invoke-SelectStartDiagnostic {
+    param([ValidateSet('Down','All')][string]$Mode = 'Down')
+    $out = Join-Path $env:LOCALAPPDATA ("sdvx-start-" + [guid]::NewGuid())
+    $previous = $env:SDVX_COLLECTION_VARIANTS
+    try {
+        Remove-Item Env:SDVX_COLLECTION_VARIANTS -ErrorAction SilentlyContinue
+        .\tools\Collect-Select.ps1 -Mode $Mode -Count 2 -Calibration $cal -Out $out -DiagnoseStart
+    }
+    finally {
+        $env:SDVX_COLLECTION_VARIANTS = $previous
+        $zip = Join-Path $out 'start-trace.zip'
+        if (Test-Path -LiteralPath $zip) { Write-Host "Diagnostic ZIP $zip" }
+    }
+}
+```
+
+1. 第4枠で `Invoke-SelectStartDiagnostic -Mode Down` を実行する。
+2. 終了後、同じ曲の NOV に手動で戻し、`Invoke-SelectStartDiagnostic -Mode All` を実行する。
+
+保存後の新規映像で再確認を通過すると `diagnostic_before_input` で正常終了する。
+それより前の安全停止では終了コード1でも ZIP を確認する。診断は終了時に
+`[START_TRACE]` と同じ内容を1試行1個の `start-trace.zip` に直接書く。
+コンソールの抽出フィルターは不要。共有する場合はこの ZIP だけにする。
+撮影フォルダ、校正、承認ファイル、コンソール全文は含めない。
+
+- `trial` は起動内の識別子、`generation` は送信元名を含まない世代の通し番号。
+  `sequence` と `acquired` は受信側の連番と取得時刻。連番の飛びだけでゲーム側の欠落数は分からない。
+- `times` は単調時計の秒。各 `_start` と `_end` の差で認識、重複検索、PNG 書き込み、
+  検証、進捗更新、保存全体、待機、次の取得を分ける。`age_ms` は取得から処理開始まで、
+  `interval_ms` は直前の有効観測からの取得間隔。未実行の処理には時刻がない。
+- `vs_f8` と `vs_previous` は終了後の比較。`measured_dx` は左曲名・アーティスト・右曲名の順で、
+  一意に測れない変位は null。実際の追跡は `tracking` と `panes` に分けて記録し、
+  `not evaluated` は未評価、`acquisition gap` は350ms超過。停止後に計算した変位は入力根拠に使わない。
+- 30秒診断の `digits_exact` は正規化配列の完全一致、
+  `collection_digit_failures` は収集用の桁別照合の失敗一覧。選択中の輪郭だけが
+  弱く変わった場合は完全一致でなくても桁別照合を通ることがある。読取値・他の枠・選択位置の確認は別に行う。
+
+診断で保存後の処理時間と追跡継続を確認してから、実入力の試験を1件ずつ行う。
+
 ### 上の行が一時的に欠ける場合と Windows での比較
 
 ↓送信直前まで確認した2行下と直下が、送信完了後の同じ新規フレームで

@@ -14,6 +14,7 @@ param(
     [switch]$Once,
     [switch]$ForceOnce,
     [switch]$Simulate,
+    [switch]$DiagnoseStart,
     [string]$InputFile,
     [switch]$Screen,
     [string]$ReviewDir,
@@ -50,6 +51,7 @@ try {
     if ($Once) { $cli += '--once' }
     if ($ForceOnce) { $cli += '--force-once' }
     if ($Simulate) { $cli += '--simulate' }
+    if ($DiagnoseStart) { $cli += '--diagnose-start' }
     if ($Screen) { $cli += '--screen' }
     if ($PrepareOnly) { $cli += '--prepare-only' }
     Write-Host '[WAIT] Windows uv: preparing fixed dependencies in an isolated environment (.venv unchanged)'

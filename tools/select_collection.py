@@ -21,6 +21,7 @@ from tools.select_collection_capture import (
 )
 from tools.select_collection_route import Halt, Point, Route, Walk, SLOTS, guard
 from tools.select_collection_start import InitialSelection
+from tools.select_collection_timing import StartTiming, mark
 
 
 def log(msg):
@@ -151,8 +152,10 @@ class Recorder:
                 "collection_slot": SLOTS[ob.slot], "still_input": self.method == "image",
                 "capture_region": (list(self.capture_region)
                                    if self.capture_region is not None else None)}
+        mark("duplicate_start")
         old = None if self.force else self.catalog.duplicate(
             ob.sig, parts=ob.parts, info=info, slot=SLOTS[ob.slot], levels=ob.levels)
+        mark("duplicate_end")
         if old is None:
             path = self.catalog.save(ob.parts, ob.sig, info, force=self.force,
                                      slot=SLOTS[ob.slot], levels=ob.levels)
@@ -174,11 +177,13 @@ class Recorder:
         self.song_number = song_number
         self.current_slots[SLOTS[ob.slot]] = {"capture": path.name, "status": status}
         self.last = (ob, path)
+        mark("progress_start")
         self.catalog.record_progress(last_confirmed={"capture": path.name, "slot": SLOTS[ob.slot],
             "levels": list(ob.levels), "status": status}, current_slots=self.current_slots,
             observed_empty_fourth=ob.levels[3] is None, stop_reason="collecting",
             saved_this_run=self.saved, duplicates_this_run=self.duplicates,
             next_manual_position="最後の確定曲を確認し、不足枠を手動で選択")
+        mark("progress_end")
         self.log(f"[{status.upper()}] {path.name} slot={SLOTS[ob.slot]} "
                  f"saved={self.saved} duplicate={self.duplicates}; registry=unassigned")
         return status, path
@@ -324,7 +329,12 @@ class OperationTrace:
         self.active = None
 
 
+class _DiagnosticComplete(Halt):
+    """The first post-save check passed. No operation was requested."""
+
+
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
+             diagnostic_archive=None,
              variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
     # READY means a fresh, corroborated selection can be pinned by F8.
@@ -343,6 +353,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     reason = "manual_stop"
     last_reason = None
     latch = win.pressed(win.F8)  # held at launch cannot arm
+    timing = StartTiming(clock)
     operations = OperationTrace(log)
     last_observed_sample = None
     try:
@@ -354,9 +365,17 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 raise Halt("F9 stop")
             if started or arm_point is not None:
                 win.check()
+            poll_start = None if timing.closed else clock()
             sample = source.poll()
             now = clock()
             unconfirmed = _unconfirmed_sender(source, sample)
+            if not timing.closed:
+                status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
+                          else "cached" if (sample.generation, sample.sequence) == last_token
+                          else "new" if _sender_fresh(sample, now) else "stale")
+                stage = ("post_save" if timing.saved else "settling" if started else
+                         "armed" if arm_point is not None else "candidate")
+                timing.poll(sample, now, poll_start, status, stage)
             if initial is not None and (walk is None or walk.last_confirmed is None):
                 generation = (sample.generation if sample is not None
                               else getattr(source, "poll_generation", None))
@@ -415,7 +434,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # credit, or let it mint a destination tracking identity.
                     sleep(.05)
                     continue
+                timing.mark("recognition_start")
                 ob = observe(detector, sample, region)
+                timing.observed(ob)
                 last_observed_sample = sample
                 if walk:
                     operations.observe(sample)
@@ -497,6 +518,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         except (ValueError, TypeError, KeyError, AttributeError):
                             log("[START_EVIDENCE] comparison unavailable")
                     raise
+                finally:
+                    if active_track is not None:
+                        timing.evaluated(active_track, ob)
                 if walk is None:
                     ready = None
                     if arm_point is None:
@@ -538,9 +562,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         if diagnose is not None:
                             log("[VARIANT_SAVE] " + json.dumps(diagnose(current),
                                                              ensure_ascii=False, allow_nan=False))
-                        return recorder.record(current, stable_frames=walk.stable_frames,
-                            stable_ms=round(1000*(sample.at-walk.stable_since)),
-                            song_number=len(walk.route.starts))
+                        with timing.recording():
+                            result = recorder.record(current, stable_frames=walk.stable_frames,
+                                stable_ms=round(1000*(sample.at-walk.stable_since)),
+                                song_number=len(walk.route.starts))
+                            if not timing.closed:
+                                status = result[0] if isinstance(result, tuple) else result
+                                timing.current["record"] = status if status in ("saved", "duplicate") else "invalid"
+                            return result
 
                     def send(key, entry):
                         # Immediately recheck latest acquisition and actual foreground.
@@ -621,6 +650,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     def tap(key):
                         # Walk consumed pending before invoking this callback.
                         # No key retries, including when pre-send checks fail.
+                        timing.mark("post_save_check")
+                        timing.closed = True
+                        if diagnostic_archive is not None:
+                            raise _DiagnosticComplete("diagnostic_before_input")
                         entry = operations.begin(key, sample)
                         failure = None
                         try:
@@ -644,9 +677,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                      else replace(ob, kind="unknown",
                                                   reason="initial title motion; waiting for verified position"))
                     op_before = operations.number
+                    timing.mark("walk_start")
                     walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
                                timestamp=sample.at, save=save, tap=tap, now=now,
                                tracking=evidence)
+                    timing.mark("walk_end")
                     if operations.active is not None and (walk.pending is not None or walk.done):
                         operations.end(walk, walk.reason if walk.done else None, sample)
                     if walk.last_confirmed is not None:
@@ -663,6 +698,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             active = win.pressed(win.F8)
             if not started and arm_point is None and active and not latch:
                 if ready is None or not _sender_fresh(ready[1], clock()):
+                    timing.reject(rejection)
                     log("[REJECT] F8不受理（予約なし）: " + rejection)
                 else:
                     ob, s = ready
@@ -674,6 +710,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         win.disarm()
                         log("[REJECT] F8不受理（予約なし）: " + str(exc))
                     else:
+                        timing.arm(ob)
                         initial = InitialSelection(ob, s)
                         arm_point = initial.point
                         arm_generation = s.generation
@@ -688,7 +725,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 ready = None
                 log("[WAIT] F8解放済み。固定位置と新規フレームの安定を確認中")
             latch = active
+            timing.mark("wait_start")
             sleep(.05)
+            timing.mark("wait_end")
+    except _DiagnosticComplete as exc:
+        reason = str(exc)
+        return 0
     except KeyboardInterrupt:
         reason = "Ctrl+C"
         if walk:
@@ -707,8 +749,17 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if walk:
                 operations.end(walk, reason, last_observed_sample)
         finally:
-            recorder.finish(reason, songs=walk.songs if walk else 0,
-                            adjacency=walk.adjacency_warnings if walk else 0)
+            try:
+                recorder.finish(reason, songs=walk.songs if walk else 0,
+                                adjacency=walk.adjacency_warnings if walk else 0)
+            finally:
+                try:
+                    timing.finish(log, reason, diagnostic_archive)
+                except Exception:
+                    # Do not replace an existing stop or prevent disarm/finish.
+                    log("[WARN] Start diagnostics incomplete")
+                    if diagnostic_archive is not None and reason == "diagnostic_before_input":
+                        raise
 
 
 def run_images(path, detector, recorder, *, once=False, region=None):
@@ -752,6 +803,8 @@ def main(argv=None):
     parser.add_argument("--mode", type=str.lower, choices=("manual", "down", "all", "reviewnew"),
                         default="manual")
     parser.add_argument("--count", type=int, default=2)
+    parser.add_argument("--diagnose-start", action="store_true",
+                        help="Spout: first save and post-save checks only, no arrow; write timing ZIP")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--session", type=int, default=1)
     parser.add_argument("--out", type=Path)
@@ -778,6 +831,9 @@ def main(argv=None):
         parser.error("画像・画面・単発撮影はmanualのみ")
     if args.variants and (args.mode != "all" or args.simulate):
         parser.error("--variants requires live All mode")
+    if args.diagnose_start and (args.mode not in ("down", "all") or args.simulate
+                                or args.count != 2 or not args.out or args.out.exists()):
+        parser.error("--diagnose-start requires live Down/All, count 2 and a new --out")
     if args.simulate:
         if args.mode not in ("down", "all"):
             parser.error("--simulate requires Down or All")
@@ -845,7 +901,8 @@ def main(argv=None):
                 from tools.select_collection_route import Win
                 return run_auto(source, detector, recorder, Win(), mode=args.mode,
                                 count=args.count, reverse=args.reverse, region=args.region,
-                                variant_policy=variant_policy)
+                                variant_policy=variant_policy,
+                                diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)
             finally:
                 source.close()
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError, KeyboardInterrupt) as exc:
