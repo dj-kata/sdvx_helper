@@ -26,7 +26,7 @@ from tools import select_propose as proposal
 from tools.select_capture import capture_digest
 from tools.select_propose_image import (
     SLOTS, TAB_X, RIGHT_LEVEL_BOX, RIGHT_SLOT_BOX, TITLE_BOXES,
-    analyze_images, load_calibration as _load_calibration,
+    analyze_images, digit_crop, tab_measure, load_calibration as _load_calibration,
 )
 from src.select_addon import parse
 
@@ -83,12 +83,110 @@ def _text_mask(image, size):
     return np.clip((gray[:, :-2] + 2*gray[:, 1:-1] + gray[:, 2:]) // 4 - 70, 0, 140)
 
 
+def _detached_right_badge(image):
+    """Find a small outlined UI field, not a suffix of the music title.
+
+    The row has broad horizontal background shading. A compact, darker
+    enclosure at the outer side is useful independent evidence, provided
+    that its smaller foreground is isolated from the main title by space.
+    Use relative dimensions and inspect the actual enclosure; don't assume
+    a character, color, or a fixed set of columns on the right of every row.
+    """
+    gray = np.asarray(image.convert("L"), dtype=np.int16)
+    height, width = gray.shape
+    background = np.median(gray, axis=1, keepdims=True)
+    contrast = background-gray
+    dark = contrast >= np.maximum(7, background*.15)
+    foreground = (gray >= 75) & (gray-background >= 28)
+    # Search the outer side in units of the row height. A component touching
+    # the search boundary cannot be established as a closed little field.
+    start = max(0, width-3*height)
+    boxes = []
+    for ys, xs in _components(dark[:, start:]):
+        left, right = int(xs.min())+start, int(xs.max())+start+1
+        top, bottom = int(ys.min()), int(ys.max())+1
+        w, h = right-left, bottom-top
+        if (left <= start or right >= width or top <= 0 or bottom >= height
+                or width-right > height/2 or not height*.26 <= h <= height*.72
+                or not height*.20 <= w <= 2.0*height or not .5 <= w/h <= 4):
+            continue
+        panel = dark[top:bottom, left:right]
+        # All four sides must support one enclosure, with only bounded
+        # antialiasing gaps and enough dark interior around the glyph(s).
+        borders = (panel[:2], panel[-2:], panel.T[:2], panel.T[-2:])
+        if (panel.mean() < .52
+                or min(border.mean(axis=1).max() for border in borders) < .62):
+            continue
+        ink_y, ink_x = np.nonzero(foreground[top:bottom, left:right])
+        if (len(ink_x) < 6 or ink_x.min() < 1 or ink_x.max() >= w-1
+                or ink_y.min() < 1 or ink_y.max() >= h-1):
+            continue
+        # There must be ordinary title ink independently to its left and
+        # real whitespace between the two; never drop a touching suffix or
+        # a genuine long title just because it contains an interior space.
+        gap = max(4, round(h*.55))
+        if (foreground[:, left-gap:left].any() or foreground[:, right:].any()
+                or foreground[:top, left:right].any() or foreground[bottom:, left:right].any()):
+            continue
+        main_y, main_x = np.nonzero(foreground[:, :left-gap])
+        small_height = int(np.ptp(ink_y))+1
+        if (len(main_x) < 24 or int(np.ptp(main_y))+1 < max(8, small_height/.82)):
+            continue
+        boxes.append((left, top, right, bottom))
+    return boxes[0] if len(boxes) == 1 else None
+
+
+def _collection_text_masks(parts):
+    """Collection-only masks; retain all original pixels and PR4 features."""
+    masks = []
+    for name, box in TITLE_BOXES:
+        image = parts[name.removesuffix(".png")]
+        if name == "title_right.png":
+            detached = _detached_right_badge(image)
+            if detached is not None:
+                image = image.copy()
+                # Suppress only the established enclosed UI field before
+                # interpolation. The actual right title and all saved pixels
+                # remain untouched outside this temporary mask.
+                image.paste((0, 0, 0), detached)
+        masks.append(_text_mask(image.crop(box),
+                                (380, 14) if name == "title.png" else (404, 15)))
+    return tuple(masks)
+
+
 def _ink(mask):
     return int(mask.sum()) >= 1000 and np.count_nonzero(mask > 20) >= 12
 
 
+def _text_edges(mask):
+    return (int(mask[:, :22].sum()) >= 180, int(mask[:, -22:].sum()) >= 450)
+
+
+def _clipped_edges(mask):
+    # Contact with an actual outer mask column is stronger evidence than
+    # proximity alone, including when the opposite side is in a marquee gap.
+    return tuple(name for name, col in (("left", mask[:, 0]), ("right", mask[:, -1]))
+                 if int(col.sum()) >= 100 and np.count_nonzero(col > 20) >= 2)
+
+
 def _may_scroll(mask):
-    return int(mask[:, -22:].sum()) >= 450 and int(mask[:, :22].sum()) >= 180
+    # Possible clipping/marquee, not a measurement that text has moved.
+    return all(_text_edges(mask)) or bool(_clipped_edges(mask))
+
+
+def _similar_text_position(x, y):
+    energy = int(x.sum() + y.sum())
+    delta = np.abs(x-y)
+    return energy >= 1000 and delta.sum() < .22 * energy and np.count_nonzero(delta > 78) < 22
+
+
+def _matching_text_shift(a, b):
+    if not (all(_text_edges(a)) and all(_text_edges(b))):
+        return False
+    for dx in range(1, min(96, a.shape[1]//4)+1):
+        if _similar_text_position(a[:, dx:], b[:, :-dx]) or _similar_text_position(a[:, :-dx], b[:, dx:]):
+            return True
+    return False
 
 
 def text_matches(a, b):
@@ -96,21 +194,9 @@ def text_matches(a, b):
     if not (_ink(a) and _ink(b)):
         return False
 
-    def similar(x, y):
-        energy = int(x.sum() + y.sum())
-        delta = np.abs(x-y)
-        return energy >= 1000 and delta.sum() < .22 * energy and np.count_nonzero(delta > 78) < 22
-
-    if similar(a, b):
-        return True
     # Limit shift comparison to a marquee with visible strokes near both ends.
     # Comparing arbitrary substrings can identify a distinct title as the same.
-    if not (_may_scroll(a) and _may_scroll(b)):
-        return False
-    for dx in range(1, min(96, a.shape[1]//4)+1):
-        if similar(a[:, dx:], b[:, :-dx]) or similar(a[:, :-dx], b[:, dx:]):
-            return True
-    return False
+    return _similar_text_position(a, b) or _matching_text_shift(a, b)
 
 
 def _different_text(a, b):
@@ -119,6 +205,24 @@ def _different_text(a, b):
     return (not text_matches(a, b)
             and np.abs(a-b).sum() >= .42 * int(a.sum()+b.sum())
             and np.count_nonzero(np.abs(a-b) > 50) >= 22)
+
+
+def _different_text_reason(a, b):
+    reasons = []
+    for when, mask in (("before", a), ("after", b)):
+        if not _ink(mask):
+            reasons.append(when + ": insufficient ink")
+        elif all(_text_edges(mask)):
+            reasons.append(when + ": ink near left and right edges (possible clipping/marquee)")
+        elif clipped := _clipped_edges(mask):
+            reasons.append(when + ": ink at " + " and ".join(clipped) + " edge (possible clipping/marquee)")
+    if reasons:
+        if (not _similar_text_position(a, b) and _matching_text_shift(a, b)):
+            reasons.append("matching horizontal shift")
+        return "; ".join(reasons)
+    if text_matches(a, b):
+        return "text not independently changed"
+    return "text difference below independent-evidence threshold"
 
 
 def _parts_check(parts):
@@ -158,9 +262,7 @@ class Signature:
             small(badge.crop(RIGHT_LEVEL_BOX).convert("L"), (27, 22)),
             small(badge.crop(RIGHT_SLOT_BOX), (37, 9)),
             small(parts["levels"].convert("L"), (122, 28)),
-            tuple(_text_mask(parts[name.removesuffix(".png")].crop(box),
-                             (380, 14) if name == "title.png" else (404, 15))
-                  for name, box in TITLE_BOXES),
+            _collection_text_masks(parts),
             crop_digest(parts), folder,
         )
 
@@ -176,6 +278,21 @@ class Signature:
         # failed match or changed artist/artwork is not evidence of next song.
         return (not self.folder and not other.folder
                 and all(_different_text(self.titles[i], other.titles[i]) for i in (0, 2)))
+
+    def different_song_reason(self, other):
+        if self.folder or other.folder:
+            return "song title not established"
+        return "; ".join(name + ": " + _different_text_reason(self.titles[i], other.titles[i])
+                         for i, name in ((0, "left title"), (2, "right title"))
+                         if not _different_text(self.titles[i], other.titles[i]))
+
+    def text_motion(self, other):
+        """Observed matching shift between independent stable acquisitions."""
+        if self.folder or other.folder or self.exact_key == other.exact_key:
+            return ()
+        return tuple(name for i, name in ((0, "left title"), (2, "right title"))
+                     if not _similar_text_position(self.titles[i], other.titles[i])
+                     and _matching_text_shift(self.titles[i], other.titles[i]))
 
     def same(self, other, settling=False):
         if self.folder != other.folder:
@@ -1188,11 +1305,108 @@ def _safe_collection(root, protected):
     return root
 
 
+# Keep the BEST overlay in the comparison; INNER deliberately does not.
+_RECAPTURE_CENTER = (20, 20, 364, 364)
+_RECAPTURE_CANDIDATES = 8
+
+
+def _recapture_context(info, slot, levels):
+    if not isinstance(info, dict) or info.get("method") not in ("spout", "screen"):
+        return None
+    if (type(info.get("stable_frames")) is not int or info["stable_frames"] < 3
+            or type(info.get("stable_ms")) is not int or info["stable_ms"] < 600
+            or info.get("still_input") is not False
+            or info.get("collection_slot") != slot or slot not in SLOTS
+            or not isinstance(levels, (tuple, list)) or len(levels) != len(SLOTS)
+            or any(type(x) is not int or not 1 <= x <= 20 for x in levels[:3])
+            or (levels[3] is not None and (type(levels[3]) is not int or not 1 <= levels[3] <= 20))
+            or levels[SLOTS.index(slot)] is None):
+        return None
+
+    def coords(v, n):
+        return isinstance(v, (list, tuple)) and len(v) == n and all(type(x) is int for x in v)
+
+    geometry = info.get("geometry")
+    if not isinstance(geometry, (list, tuple)) or len(geometry) != 4:
+        return None
+    size, box, flip, angle = geometry
+    if (not coords(size, 2) or min(size) < 320 or not coords(box, 4)
+            or type(flip) is not bool or type(angle) is not int or angle not in TURN
+            or tuple(box) != centered(size, angle in (90, 270))
+            or min(box[2]-box[0], box[3]-box[1]) < 320):
+        return None
+    # Legacy rows did not say whether an input region was applied. Those
+    # remain eligible for exact matching only, without rewriting their meta.
+    if "capture_region" not in info:
+        return None
+    region = info["capture_region"]
+    if region is not None and (not coords(region, 4) or min(region[:2]) < 0
+                               or tuple(region[2:]) != tuple(size)):
+        return None
+    return (info["method"], tuple(size), tuple(box), flip, angle,
+            None if region is None else tuple(region), slot, tuple(levels))
+
+
+def _recapture_key(parts, context):
+    key = sha256(repr(context).encode("ascii"))
+    key.update(parts["difficulty"].tobytes())
+    key.update(parts["jacket"].crop(_RECAPTURE_CENTER).tobytes())
+    return key.digest()
+
+
+def _saved_recapture_context(meta):
+    source = meta.get("source")
+    if (meta.get("schema") != 1 or meta.get("stable") is not True
+            or meta.get("transition") is not False or meta.get("stability") != "live_stable"
+            or meta.get("reference_size") != list(SIZE)
+            or meta.get("boxes_ltrb") != {k: list(box) for k, box in BOXES.items()}
+            or not isinstance(meta.get("png_digest"), str)
+            or not isinstance(source, dict) or type(source.get("forced")) is not bool):
+        return None
+    return _recapture_context(source, meta.get("observed_slot"), meta.get("observed_levels"))
+
+
+def _recapture_panes_match(a, b):
+    # No shifted/subsequence matches. Demand interior ink of appreciable size
+    # and reject either edge even when only one end appears clipped. A narrow
+    # leading margin tolerates ordinary left-aligned text.
+    def complete(mask):
+        ys, xs = np.where(mask > 20)
+        return (len(xs) >= 45 and np.ptp(xs) >= 12 and np.ptp(ys) >= 5
+                and xs.min() >= 2 and xs.max() < mask.shape[1]-22)
+
+    for x, y in zip(a, b):
+        if not (complete(x) and complete(y)) or np.max(np.abs(x-y)) > 3:
+            return False
+    return True
+
+
+def _recapture_same(parts, other):
+    center = parts["jacket"].crop(_RECAPTURE_CENTER)
+    if (center.tobytes() != other["jacket"].crop(_RECAPTURE_CENTER).tobytes()
+            or parts["difficulty"].tobytes() != other["difficulty"].tobytes()):
+        return False
+    # Flat/blank images are not corroboration.
+    pixels = np.asarray(center.convert("L"))
+    if np.std(pixels) < 12:
+        return False
+    # Compare each rendered digit in place while ignoring colored tab
+    # animation. A different digit cannot be averaged over the whole strip.
+    for slot in SLOTS:
+        for position in ("tens", "ones"):
+            a = digit_crop(parts["levels"], slot, position)
+            b = digit_crop(other["levels"], slot, position)
+            if (np.abs(a-b).mean() > .012
+                    or np.any(((a > .7) & (b < .3)) | ((b > .7) & (a < .3)))):
+                return False
+    return _recapture_panes_match(_collection_text_masks(parts), _collection_text_masks(other))
+
+
 class Catalog:
     """Locked collection; commit one directory at a time. No trusted index file.
 
-    Keep only exact decoded crop fingerprints in RAM; verify a matching
-    committed record again before skipping. Corrupt/missing rows remain on
+    Keep only fingerprints and paths in RAM; verify a matching committed
+    record again before skipping. Corrupt/missing rows remain on
     disk for review and never suppress future captures.
     """
     def __init__(self, root, protected=(), *, status=None):
@@ -1208,6 +1422,7 @@ class Catalog:
         self._fd = None
         self.paths, self.issues = [], []
         self._index = {}
+        self._recapture_index = {}
         self._status = status or (lambda msg: None)
         self.progress = {}
         try:
@@ -1268,12 +1483,30 @@ class Catalog:
         self.issues.append(message)
         self._status("[WARN] " + message)
 
+    def _remember_recapture(self, parts, meta, folder, exact):
+        context = _saved_recapture_context(meta)
+        # A valid-looking metadata slot alone cannot corroborate a
+        # recapture: the saved selected-tab pixels must attest to that slot.
+        if context is not None and tab_measure(parts["levels"])[0] == context[-2]:
+            bucket = self._recapture_index.setdefault(_recapture_key(parts, context), [])
+            if len(bucket) < _RECAPTURE_CANDIDATES:
+                bucket.append((folder, exact, meta["png_digest"]))
+
     def _read_record(self, folder):
         # Never trust coarse_rgb, existing index metadata, or claimed digests.
         # Older captures without meta remain usable PR4 inputs, but missing
         # stability provenance means they cannot justify a duplicate skip.
         if not proposal.safe_path(folder).is_dir():
             raise ValueError("capture not directory")
+        expected = {k+".png" for k in BOXES}
+        def identity():
+            snapshots = []
+            for path in (folder, *(folder/name for name in sorted(expected | {"meta.json"}))):
+                st = path.lstat()
+                snapshots.append((_file_id(st), st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            return tuple(snapshots)
+
+        before = identity()
         raw = proposal.read_bytes(folder/"meta.json", proposal.MAX_JSON_BYTES)
         meta = parse(raw)
         flags = ("transition", "switching", "in_transition", "stable")
@@ -1282,7 +1515,7 @@ class Catalog:
                 or any(k in meta and type(meta[k]) is not bool for k in flags)
                 or any(meta.get(k) for k in flags[:3]) or meta.get("stable") is False):
             raise ValueError("capture metadata invalid or transition")
-        if {path.name for path in folder.glob("*.png")} != {k+".png" for k in BOXES}:
+        if {path.name for path in folder.glob("*.png")} != expected:
             raise ValueError("capture PNG set changed or incomplete")
         payloads = {key: proposal.read_bytes(folder/(key+".png"), proposal.MAX_PNG_BYTES)
                     for key in BOXES}
@@ -1291,8 +1524,9 @@ class Catalog:
             raise ValueError("capture PNG digest no longer matches metadata")
         parts = {key: proposal.decode_png(payloads[key], (r-x, b-y))
                  for key, (x, y, r, b) in BOXES.items()}
-        if proposal.read_bytes(folder/"meta.json", proposal.MAX_JSON_BYTES) != raw:
-            raise ValueError("capture metadata changed during verification")
+        if (proposal.read_bytes(folder/"meta.json", proposal.MAX_JSON_BYTES) != raw
+                or identity() != before):
+            raise ValueError("capture files changed during verification")
         return parts, meta
 
     def _rebuild(self):
@@ -1307,6 +1541,7 @@ class Catalog:
                 parts, meta = self._read_record(folder)
                 key = crop_digest(parts)
                 self._index.setdefault(key, []).append(folder)
+                self._remember_recapture(parts, meta, folder, key)
                 self.paths.append(folder)
                 # The recorded timestamp is a hint, not coverage proof. A
                 # recent committed capture may precede an interrupted progress save.
@@ -1339,12 +1574,31 @@ class Catalog:
             self.progress["last_committed_levels"] = meta.get("observed_levels")
         self._status(f"[CATALOG] verified {len(self.paths)} captures; issues {len(self.issues)}")
 
-    def duplicate(self, sig):
+    def duplicate(self, sig, *, parts=None, info=None, slot=None, levels=None):
         self._check()
+        if sig.folder or (parts is not None and crop_digest(parts) != sig.exact_key):
+            return None
         for folder in self._index.get(sig.exact_key, ()):
             try:
-                parts, _ = self._read_record(folder)
-                if crop_digest(parts) == sig.exact_key:
+                stored, _ = self._read_record(folder)
+                if crop_digest(stored) == sig.exact_key:
+                    self._check()
+                    self._status(f"[DUPLICATE EXACT] {folder.name}")
+                    return folder
+            except (OSError, ValueError, TypeError, KeyError, SyntaxError, EOFError,
+                    struct.error, Image.DecompressionBombError) as exc:
+                self._warn(folder, exc)
+        context = _recapture_context(info, slot, levels)
+        if parts is None or context is None or tab_measure(parts["levels"])[0] != slot:
+            return None
+        for folder, exact, digest in self._recapture_index.get(_recapture_key(parts, context), ()):
+            try:
+                stored, meta = self._read_record(folder)
+                if (_saved_recapture_context(meta) == context and meta["png_digest"] == digest
+                        and crop_digest(stored) == exact and tab_measure(stored["levels"])[0] == slot
+                        and _recapture_same(parts, stored)):
+                    self._check()
+                    self._status(f"[DUPLICATE RECAPTURE] {folder.name}")
                     return folder
             except (OSError, ValueError, TypeError, KeyError, SyntaxError, EOFError,
                     struct.error, Image.DecompressionBombError) as exc:
@@ -1387,7 +1641,7 @@ class Catalog:
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            staged_parts, _ = self._read_record(stage)
+            staged_parts, staged_meta = self._read_record(stage)
             if crop_digest(staged_parts) != sig.exact_key:
                 raise ValueError("staged capture verification failed")
             _sync_directory(stage)
@@ -1400,6 +1654,7 @@ class Catalog:
             if stage.exists():
                 shutil.rmtree(stage)
         self._index.setdefault(sig.exact_key, []).append(target)
+        self._remember_recapture(staged_parts, staged_meta, target, sig.exact_key)
         self.paths.append(target)
         self.progress.update(last_committed_capture=name, last_committed_slot=slot,
                              last_committed_levels=levels)

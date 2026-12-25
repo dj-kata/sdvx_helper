@@ -4,6 +4,7 @@ param(
     [ValidateRange(1,1000)][int]$Count = 2,
     [ValidateRange(1,999)][int]$Session = 1,
     [string]$Calibration,
+    [string]$Variants,
     [string]$Out,
     [string]$Sender = 'Spout_OBS_Filter',
     [ValidateSet('auto','0','90','180','270')][string]$Rotate = 'auto',
@@ -33,6 +34,7 @@ try {
     $cli = @('--mode',$Mode,'--count',"$Count",'--session',"$Session",
              '--sender',$Sender,'--rotate',$Rotate)
     if ($Calibration) { $cli += @('--calibration',$Calibration) }
+    if ($Variants) { $cli += @('--variants',$Variants) }
     if ($Out) { $cli += @('--out',$Out) }
     if ($InputFile) { $cli += @('--input',$InputFile) }
     if ($ReviewDir) { $cli += @('--review-dir',$ReviewDir) }

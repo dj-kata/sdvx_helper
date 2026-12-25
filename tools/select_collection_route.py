@@ -35,11 +35,12 @@ class Point:
     slot: int
     levels: tuple
     adjacent_below: object | None = None
+    variant_anchor: bool = False
 
     @classmethod
-    def from_observation(cls, ob):
+    def from_observation(cls, ob, variant_anchor=False):
         return cls(ob.geometry, ob.sig, ob.slot, tuple(ob.levels),
-                   getattr(ob, "adjacent_below", None))
+                   getattr(ob, "adjacent_below", None), variant_anchor)
 
     @property
     def name(self):
@@ -75,10 +76,19 @@ class Route:
     expected transition has been observed. Count includes the starting song.
     """
 
-    def __init__(self, mode, count=2, reverse=False):
+    def __init__(self, mode, count=2, reverse=False, *, variant_policy=None):
         guard(mode in ("down", "all") and type(count) is int and 1 <= count <= 1000,
               "unsupported mode/count (1–1000)")
         self.mode, self.limit = mode, count
+        self.variant_policy = variant_policy if mode == "all" else None
+        if mode == "all" and self.variant_policy is None:
+            # Opt-in path for offline callers/untouched private fixture tests.
+            # UI passes its once-loaded, protected policy explicitly.
+            private_config = os.environ.get("SDVX_COLLECTION_VARIANTS")
+            if private_config:
+                from tools.select_collection_variants import load_policy
+                self.variant_policy = load_policy(private_config)
+        self.variant_authorized = False
         self.up, self.back = ("LEFT", "RIGHT") if reverse else ("RIGHT", "LEFT")
         self.starts = []
         self.visited = {}
@@ -87,8 +97,7 @@ class Route:
         self.finished_reason = None
         self.adjacency_unverified = False
 
-    @staticmethod
-    def _point(ob):
+    def _point(self, ob):
         guard(ob.kind == "song" and ob.geometry is not None and ob.sig is not None
               and type(ob.slot) is int and 0 <= ob.slot < 4
               and ob.levels is not None and len(ob.levels) == 4,
@@ -98,12 +107,29 @@ class Route:
               and (levels[3] is None or type(levels[3]) is int and 1 <= levels[3] <= 20)
               and levels[ob.slot] is not None,
               "available charts/selected difficulty not established")
-        return Point.from_observation(ob)
+        return Point.from_observation(
+            ob, bool(self.variant_policy and self.variant_policy.establishes(ob)))
+
+    def _authorize_crossing(self, point, action):
+        if self.variant_policy is None or not self.last.variant_anchor or not point.variant_anchor:
+            return False
+        if (self.last.slot, point.slot, action) not in (
+            (2, 3, self.up), (3, 2, self.back),
+        ):
+            return False
+        nov, exh = self.visited.get(0), self.visited.get(2)
+        return (nov is not None and exh is not None and nov.variant_anchor and exh.variant_anchor
+                and nov.geometry == exh.geometry == point.geometry
+                and nov.levels == exh.levels == point.levels)
 
     def step(self, ob):
         guard(self.finished_reason is None, "route already finished")
+        self.variant_authorized = False
         self.adjacency_unverified = False
         action = self.waiting
+        title_motion = getattr(self, "_next_title_motion", set())
+        self._next_title_motion = set()
+        earlier_motion = getattr(self, "_last_title_motion", set())
         if ob.kind == "folder":
             guard(self.last is not None and action == "DOWN",
                   "non-song selection before start or after horizontal move")
@@ -114,6 +140,7 @@ class Route:
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
         if action is not None and self.last.unchanged(ob):
+            self._last_title_motion = earlier_motion | title_motion
             return None  # Wait for change; do not repeat the previous arrow.
         if action in (None, "DOWN"):
             if self.mode == "all":
@@ -121,8 +148,17 @@ class Route:
             if action == "DOWN":
                 # A different jacket is never sufficient evidence. Both title
                 # panes must clearly change; a scroll or ambiguous title halts.
-                guard(self.last.sig.different_song(point.sig),
-                      "song change uncertain (both titles not independently different)")
+                detail = []
+                for when, moving in (("before", earlier_motion), ("after", title_motion)):
+                    if moving:
+                        detail.append(when + ": matching horizontal shift in " + ", ".join(sorted(moving)))
+                different = self.last.sig.different_song(point.sig)
+                diagnostic = getattr(self.last.sig, "different_song_reason", None)
+                if not different and diagnostic is not None:
+                    detail.append(diagnostic(point.sig))
+                guard(different and not detail,
+                      "song change uncertain (both titles not independently different)"
+                      + ("; " + "; ".join(detail) if detail else ""))
                 guard(not any(p.sig.same_song(point.sig) for p in self.starts),
                       "returned to an earlier song")
                 adjacent = self.last.adjacent_below
@@ -135,17 +171,22 @@ class Route:
                     self.adjacency_unverified = True
             self.starts.append(point)
             self.visited = {}
+            self._last_title_motion = title_motion
         else:
             expected = self.last.slot + (1 if action == self.up else -1)
             guard(point.slot == expected,
                   f"unexpected difficulty after {action}: expected {expected}, got {point.slot}")
-            guard(self.last.levels == point.levels and
-                  self.last.sig.same_song(point.sig),
+            guard(self.last.levels == point.levels,
                   "song or level list changed during difficulty movement")
+            if not self.last.sig.same_song(point.sig):
+                self.variant_authorized = self._authorize_crossing(point, action)
+                guard(self.variant_authorized,
+                      "song or level list changed during difficulty movement")
             if action == self.back:
                 previous = self.visited.get(point.slot)
                 guard(previous is not None and previous.unchanged(ob),
                       "return did not match an earlier checked chart")
+            self._last_title_motion = earlier_motion | title_motion
         saving = action != self.back
         if saving:
             self.visited[point.slot] = point
@@ -175,6 +216,7 @@ class _Stability:
         self.first = self.previous = None
         self.start = self.last = None
         self.count = 0
+        self.title_motion = set()
 
     def push(self, ob, at):
         if (self.first is None or not 0 < at - self.last <= .40
@@ -182,6 +224,14 @@ class _Stability:
                 or not self.first.stable_with(ob)):
             self.reset()
             self.first, self.start = ob, at
+        elif ob.kind == "song":
+            # Only matching shifts across distinct fresh acquisitions in the
+            # same stability window are observed motion. A static edge-heavy
+            # title remains mere clipping risk, never proof of movement.
+            for earlier in (self.first, self.previous):
+                motion = getattr(earlier.sig, "text_motion", None)
+                if motion is not None:
+                    self.title_motion.update(motion(ob.sig))
         self.previous, self.last = ob, at
         self.count += 1
         return self.count >= 3 and at - self.start >= self.seconds
@@ -338,6 +388,7 @@ class Walk:
             if current - timestamp > .35:
                 self._stable.reset()
                 return
+            self.route._next_title_motion = self._stable.title_motion.copy()
             result = self.route.step(ob)
             if result is None:
                 return

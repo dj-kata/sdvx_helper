@@ -128,8 +128,9 @@ class ScreenSource:
 
 
 class Recorder:
-    def __init__(self, catalog, mode, method, force=False, log=log):
+    def __init__(self, catalog, mode, method, force=False, log=log, *, capture_region=None):
         self.catalog, self.mode, self.method, self.force = catalog, mode, method, force
+        self.capture_region = tuple(capture_region) if capture_region is not None else None
         self.log = log
         self.saved = self.duplicates = 0
         self.last = None
@@ -138,12 +139,20 @@ class Recorder:
 
     def record(self, ob, *, stable_frames, stable_ms, song_number=None):
         guard(ob.kind == "song" and ob.slot in range(4), "not a verified song")
-        old = None if self.force else self.catalog.duplicate(ob.sig)
+        # Route's song_number is supplied only by the already-authorized
+        # automatic Walk. Manual/still callers never inherit a route identity.
+        if song_number is not None:
+            guard(self.mode in ("all", "down") and type(song_number) is int and song_number > 0,
+                  "invalid confirmed route song number")
+        info = {"method": self.method, "collection_mode": self.mode,
+                "stable_frames": stable_frames, "stable_ms": stable_ms,
+                "geometry": ob.geometry, "observation_reason": ob.reason,
+                "collection_slot": SLOTS[ob.slot], "still_input": self.method == "image",
+                "capture_region": (list(self.capture_region)
+                                   if self.capture_region is not None else None)}
+        old = None if self.force else self.catalog.duplicate(
+            ob.sig, parts=ob.parts, info=info, slot=SLOTS[ob.slot], levels=ob.levels)
         if old is None:
-            info = {"method": self.method, "collection_mode": self.mode,
-                    "stable_frames": stable_frames, "stable_ms": stable_ms,
-                    "geometry": ob.geometry, "observation_reason": ob.reason,
-                    "collection_slot": SLOTS[ob.slot], "still_input": self.method == "image"}
             path = self.catalog.save(ob.parts, ob.sig, info, force=self.force,
                                      slot=SLOTS[ob.slot], levels=ob.levels)
             status = "saved"
@@ -151,7 +160,15 @@ class Recorder:
         else:
             path, status = old, "duplicate"
             self.duplicates += 1
-        if song_number != self.song_number or not self.last or not self.last[0].sig.same_song(ob.sig):
+        # The route has already established same-song on every horizontal
+        # move, including any explicitly approved display variant. Repeating
+        # the ordinary text similarity here would erase earlier slots on an
+        # authorized variant. Keep the checks for geometry/level/source scope;
+        # an absent route identity is the independent manual/still case.
+        if (song_number != self.song_number or not self.last
+                or self.last[0].geometry != ob.geometry
+                or self.last[0].levels != ob.levels
+                or (song_number is None and not self.last[0].sig.same_song(ob.sig))):
             self.current_slots = {}
         self.song_number = song_number
         self.current_slots[SLOTS[ob.slot]] = {"capture": path.name, "status": status}
@@ -234,7 +251,7 @@ def run_manual(source, detector, recorder, *, once=False, region=None, stop=lamb
 
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
-             clock=time.monotonic, sleep=time.sleep, log=log):
+             variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
     ready_stable = Stable(.60)
     last_token = None
@@ -366,7 +383,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 win.check()
                 # Do not use a frame from before F8 release.
                 started = True
-                walk = Walk(Route(mode, count, reverse), clock(), clock=clock, log=log)
+                walk = Walk(Route(mode, count, reverse, variant_policy=variant_policy),
+                            clock(), clock=clock, log=log)
                 ready = None
             latch = active
             sleep(.05)
@@ -431,6 +449,7 @@ def main(argv=None):
     parser.add_argument("--session", type=int, default=1)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--variants", type=Path, help="Allのみ：明示承認した表示差のローカルJSON")
     parser.add_argument("--sender", default="Spout_OBS_Filter")
     parser.add_argument("--rotate", choices=("auto", "0", "90", "180", "270"), default="auto")
     parser.add_argument("--flip-y", action="store_true")
@@ -450,6 +469,8 @@ def main(argv=None):
         parser.error("count 1..1000, session 1..999")
     if args.mode != "manual" and (args.input or args.screen or args.once or args.force_once):
         parser.error("画像・画面・単発撮影はmanualのみ")
+    if args.variants and (args.mode != "all" or args.simulate):
+        parser.error("--variants requires live All mode")
     if args.simulate:
         if args.mode not in ("down", "all"):
             parser.error("--simulate requires Down or All")
@@ -481,12 +502,26 @@ def main(argv=None):
         detector = Detector(cal, args.rotate, args.flip_y)
         refs = tuple(args.calibration.parent / ref["image"] for ref in cal["identity"]["templates"])
         protected = (args.calibration, *refs, *((args.input,) if args.input else ()))
+        variant_policy = False
+        if args.mode == "all":
+            from tools.select_collection_variants import ENV, load_policy
+            config = args.variants or os.environ.get(ENV)
+            if config:
+                variant_policy = load_policy(config)
+                if variant_policy.calibration_identity != cal["identity"]:
+                    raise ValueError("variant policy calibration disagrees with collector")
+                # The authorized references and calibration are read-only.
+                # Never let collection create a lock/write in an overlapping
+                # policy directory, even with env-based opt in.
+                protected = (*protected, variant_policy.root)
+                log("[VARIANTS] 明示承認した横移動用の表示差を照合します")
         log("[WAIT] 既存撮影の索引を検証中")
         with Catalog(root, protected=protected, status=log) as catalog:
             if catalog.progress:
                 log("[RESUME HINT] " + json.dumps(catalog.progress, ensure_ascii=False))
             method = "image" if args.input else "screen" if args.screen else "spout"
-            recorder = Recorder(catalog, args.mode, method, args.force_once)
+            recorder = Recorder(catalog, args.mode, method, args.force_once,
+                                capture_region=args.region)
             if args.input:
                 return run_images(args.input, detector, recorder,
                                   once=args.once or args.force_once, region=args.region)
@@ -502,7 +537,8 @@ def main(argv=None):
                                       region=args.region, stop=stop)
                 from tools.select_collection_route import Win
                 return run_auto(source, detector, recorder, Win(), mode=args.mode,
-                                count=args.count, reverse=args.reverse, region=args.region)
+                                count=args.count, reverse=args.reverse, region=args.region,
+                                variant_policy=variant_policy)
             finally:
                 source.close()
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError, KeyboardInterrupt) as exc:
