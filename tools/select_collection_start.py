@@ -54,24 +54,48 @@ def _position_shift(a, b):
     # trailing fragment of a longer visible title.
     required_span = max(16, .70*span)
     matches = 0
+    suspect = False
     for dx in range(1, min(96, width//4)+1):
         if np.count_nonzero(zero[:, dx:width-dx] > 20) < 6:
             continue
-        for x, y in ((a[:, dx:], b[:, :-dx]), (a[:, :-dx], b[:, dx:])):
-            if np.max(np.abs(x-y)) > 3:
-                continue
+        for x, y, stationary in ((a[:, dx:], b[:, :-dx], zero[:, dx:]),
+                                  (a[:, :-dx], b[:, dx:], zero[:, :-dx])):
+            delta = np.abs(x-y)
+            strict = np.max(delta) <= 3
+            if not strict:
+                # This is a veto, not a more permissive position witness.
+                # Compare residuals on equally sized overlaps: a broad
+                # improvement despite photometric/noise differences means
+                # the original position cannot safely be called stationary.
+                strong = stationary > 20
+                strong_count = np.count_nonzero(strong)
+                if (strong_count < 6
+                        or np.count_nonzero(delta > 20) > .25*strong_count
+                        or int(delta.sum()) > .40*int(stationary.sum())):
+                    continue
             ys, xs = np.where(x > 20)
             if (len(xs) < 45 or np.ptp(xs) < required_span or np.ptp(ys) < 5
                     or int(x.sum()) < .70*energy_a or int(y.sum()) < .70*energy_b):
                 continue
-            matches += 1
-            if matches > 1:
-                return "ambiguous"
+            if strict:
+                matches += 1
+                if matches > 1:
+                    return "ambiguous"
+                continue
+            # Require substantial mutually aligned glyph support, not
+            # a matching short fragment, scattered noise, or blank space.
+            common_y, common_x = np.where((x > 20) & (y > 20))
+            _, changing_x = np.where(strong)
+            if (len(common_x) >= 45 and np.ptp(common_x) >= required_span
+                    and np.ptp(common_y) >= 5
+                    and np.ptp(changing_x) >= max(12, .25*span)
+                    and int(delta.sum()) <= .10*int(x.sum()+y.sum())):
+                suspect = True
     if matches == 1:
         return "unique"
     # A possible marquee with no unique, stringent position witness is not
     # a stationary observation. Do not call it a measured displacement.
-    if cap._matching_text_shift(a, b):
+    if suspect or cap._matching_text_shift(a, b):
         return "ambiguous"
     return None
 
