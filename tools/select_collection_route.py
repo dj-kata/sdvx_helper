@@ -105,7 +105,11 @@ class Route:
         self.adjacency_unverified = False
         action = self.waiting
         if ob.kind == "folder":
-            raise Halt("non-song selection; stop before any further key")
+            guard(self.last is not None and action == "DOWN",
+                  "non-song selection before start or after horizontal move")
+            guard(ob.geometry == self.last.geometry, "input geometry changed")
+            self.waiting, self.finished_reason = None, "folder_boundary"
+            return False, None
         point = self._point(ob)
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
