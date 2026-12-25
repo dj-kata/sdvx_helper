@@ -29,6 +29,14 @@ def badge(pack=False):
     return np.rint(rgb).astype(np.int16)
 
 
+def near_reference_badge(pack=False):
+    """Independent palettes with a bright channel near the legacy byte limit."""
+    rgb = badge(pack)
+    channel = int(np.argmax(np.ptp(rgb, axis=(0, 1))))
+    rgb[:, :, channel] += 155-int(rgb[:, :, channel].max())
+    return rgb, channel
+
+
 class BadgeEdges(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -76,6 +84,73 @@ class BadgeEdges(unittest.TestCase):
         x = np.rint(np.interp(y, (0, 17, 37, 57), (49, 24, 35, 20))).astype(int)
         rgb[y, x] = (73, 91, 116)
         self.assertEqual(self.observe(rgb).kind, "unknown")
+
+    def test_legacy_byte_ceiling_is_not_a_single_pixel_veto(self):
+        for pack in (False, True):
+            original, channel = near_reference_badge(pack)
+            self.assertEqual(original.max(), 155)
+            # Local peaks and broad tiny exposure changes are different
+            # perturbations of an independently generated background.
+            for delta in (1, 2, 4, 8):
+                with self.subTest(pack=pack, local_delta=delta):
+                    rgb = original.copy()
+                    rgb[np.unravel_index(rgb.argmax(), rgb.shape)] += delta
+                    self.assertEqual(self.observe(rgb, pack).kind, "folder")
+            for delta in (1, 2, 4):
+                with self.subTest(pack=pack, offset=delta):
+                    self.assertEqual(self.observe(original+delta, pack).kind, "folder")
+
+            # Near-identical brightness but different spatial evidence:
+            # a supported isolated peak is not an unexplained thin stroke.
+            for stroke in ((slice(34, 40), slice(45, 46)),
+                           (slice(35, 36), slice(45, 55))):
+                rgb = original.copy()
+                rgb[stroke[0], stroke[1], channel] += 9
+                self.assertGreater(rgb.max(), 155)
+                self.assertEqual(self.observe(rgb, pack).kind, "unknown")
+            rgb = original.copy()
+            rgb[np.unravel_index(rgb.argmax(), rgb.shape)] += 18
+            self.assertEqual(self.observe(rgb, pack).kind, "unknown")
+
+    def test_full_light_band_faint_ridge_is_not_a_peak(self):
+        for pack in (False, True):
+            original, channel = near_reference_badge(pack)
+            for y in (15, 27, 34, 40):
+                with self.subTest(pack=pack, row=y):
+                    rgb = original.copy()
+                    stripe = rgb[y:y+2, :, channel]
+                    stripe[stripe > 120] += 9
+                    self.assertGreater(rgb.max(), 155)
+                    self.assertEqual(self.observe(rgb, pack).kind, "unknown")
+
+    def test_bicubic_crop_resampling_with_bright_palette(self):
+        # Crop-only interpolation control; this is not a full live capture.
+        for pack in (False, True):
+            original, _ = near_reference_badge(pack)
+            image = Image.fromarray(original.astype(np.uint8))
+            for scale in (.92, 1.08):
+                with self.subTest(pack=pack, scale=scale):
+                    size = tuple(round(n*scale) for n in image.size)
+                    resampled = image.resize(size, Image.Resampling.BICUBIC).resize(
+                        image.size, Image.Resampling.BILINEAR)
+                    rgb = np.asarray(resampled, dtype=np.int16)
+                    self.assertEqual(self.observe(rgb, pack).kind, "folder")
+
+    def test_full_width_models_support_peaks_but_not_bright_paint(self):
+        y, x = np.indices((58, 76))
+        baseline = np.where((y < 16+.2*x)[:, :, None],
+                            (35, 44, 54), (155, 100, 73)).astype(np.int16)
+        self.assertTrue(cap._badge_full_width_bands(baseline))
+        peak = baseline.copy()
+        peak[43, 20, 0] += 8
+        self.assertEqual(self.observe(peak).kind, "folder")
+        self.assertEqual(self.observe(baseline+2).kind, "folder")
+        stroke = baseline.copy()
+        stroke[38:48, 20:21, 0] += 9
+        self.assertEqual(self.observe(stroke).kind, "unknown")
+        too_bright = baseline.copy()
+        too_bright[y >= 16+.2*x] = (205, 125, 91)
+        self.assertEqual(self.observe(too_bright).kind, "unknown")
 
     def test_thin_band_closed_glyph_and_bright_blocks_rejected(self):
         y, x = np.indices((58, 76))

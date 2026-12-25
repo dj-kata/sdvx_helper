@@ -392,6 +392,13 @@ def _embossed_cell_background(rgb, unexplained):
     low = np.max(residual, axis=2) > BACKGROUND_RESIDUAL / 2
     low[:upper] = False
     lobes = []
+    # Keep positive intensity profiles for checking the central decoration.
+    # A broad, softly rounded lobe is not equivalent to a narrow stripe
+    # merely because both can be mirrored across the vertical axis.
+    peaks = []
+    masses = []
+    shapes = []
+    vertical_symmetry = []
     for ys, xs in _components(low):
         strong = bool(unexplained[ys, xs].any())
         h, w = int(np.ptp(ys))+1, int(np.ptp(xs))+1
@@ -405,6 +412,15 @@ def _embossed_cell_background(rgb, unexplained):
                 return False
             continue
         lobes.append((float(ys.mean()), float(xs.mean()), len(xs), h, w))
+        values = residual[ys, xs]
+        weight = np.maximum(values.max(axis=1), 0)
+        points = np.stack((xs, ys), axis=1)
+        centered = points - np.average(points, axis=0, weights=weight)
+        moments = (centered.T * weight) @ centered / weight.sum()
+        shapes.append(np.linalg.eigvalsh(moments))
+        peaks.append(values.max(axis=0))
+        masses.append(float(weight.sum()))
+        vertical_symmetry.append((ys, xs, float(np.average(ys, weights=weight))))
     if not lobes:
         return False
 
@@ -426,6 +442,55 @@ def _embossed_cell_background(rgb, unexplained):
         middle = [i for i, (_, x, _, h, w) in enumerate(lobes)
                   if abs(x-center) <= max(2., w/2) and max(h,w) <= 2*min(h,w)]
         if len(middle) != 1:
+            continue
+        central = middle[0]
+        # The central rounding must be visible in the intensity-weighted
+        # shape itself. Bounding rectangles can make a merged narrow line
+        # and round decoration look compact even when the light distribution
+        # is strongly elongated. Compare contrast against the surrounding
+        # repeated motif as well; do not absorb an unexplained brightness
+        # increase into the background just because its location is central.
+        minor, major = shapes[central]
+        if minor <= 0 or major > 3 * minor:
+            continue
+        other_peaks = [peak for i, peak in enumerate(peaks) if i != central]
+        # A separate, much stronger central mark is not corroborated by the
+        # intensity of the neighboring repeated ornaments.
+        other_masses = [mass for i, mass in enumerate(masses) if i != central]
+        if not other_peaks:
+            continue
+        excess = float(np.max(peaks[central] - np.median(other_peaks, axis=0)))
+        mass_ratio = masses[central] / max(other_masses)
+        # Integrated positive signal catches a broad added haze that barely
+        # changes the peak or the weighted aspect ratio. Compare with the
+        # strongest unoccluded peer (bottom lobes can be clipped). Modest
+        # spread from resampling is allowed if its peak is still coherent;
+        # combined excess area and contrast is not corroborated.
+        if (excess > BACKGROUND_RESIDUAL/2 or mass_ratio > 1.6
+                or (mass_ratio > 1.4 and excess > BACKGROUND_RESIDUAL/4)):
+            continue
+        ys, xs, center_y = vertical_symmetry[central]
+        # Also establish vertical symmetry over the central lobe and halo.
+        # The left/right pairs are the first symmetry constraint; requiring a
+        # second one only here rejects a weak horizontal stroke at the top
+        # or bottom of an otherwise horizontally symmetric rounded mark.
+        ya, yb = max(upper, int(ys.min())-2), min(height, int(ys.max())+3)
+        xa, xb = max(0, int(xs.min())-2), min(width, int(xs.max())+3)
+        rows = np.arange(ya, yb)
+        symmetric = False
+        for axis in range(round(2*center_y)-2, round(2*center_y)+3):
+            mirror = axis-rows
+            if np.any(mirror < upper) or np.any(mirror >= height):
+                continue
+            a = residual[rows, xa:xb]
+            b = residual[mirror, xa:xb]
+            active = np.maximum(a.max(axis=2), b.max(axis=2)) > BACKGROUND_RESIDUAL/2
+            error = np.abs(a-b).max(axis=2)
+            if (active.any() and error.max() <= BACKGROUND_RESIDUAL/2
+                    and error[active].mean() <= BACKGROUND_RESIDUAL/4):
+                symmetric = True
+                break
+        if not symmetric:
             continue
         left = [i for i, (_, x, *_rest) in enumerate(lobes)
                 if i not in middle and x < center]
@@ -554,6 +619,54 @@ def _plane(rgb, mask):
     return fitted
 
 
+_BADGE_BACKGROUND_REFERENCE = 155
+
+
+def _badge_peak_support(rgb, fitted):
+    """Explain bright-channel peaks by an already verified spatial model.
+
+    The original byte ceiling still describes our established palette, but
+    is not an ink detector. Allow one residual budget of exposure variation
+    in the fitted palette, not a blanket allowance for brighter raw pixels.
+    Above-reference samples must be near the predicted color, and a coherent
+    extra bright line cannot be treated as an isolated quantization peak.
+    """
+    high = rgb > _BADGE_BACKGROUND_REFERENCE
+    if not high.any():
+        return True
+    if np.max(fitted) > _BADGE_BACKGROUND_REFERENCE + BACKGROUND_RESIDUAL:
+        return False
+    excess = np.max(np.where(high, rgb-fitted, 0), axis=2)
+    if excess.max() > BACKGROUND_RESIDUAL:
+        return False
+    # A few isolated interpolation/compression peaks can be consistent with
+    # the shape. A connected ridge of excess, even below the usual residual
+    # ceiling, can be faint lettering. Inspect the entire reconstruction.
+    for ys, xs in _components(excess > BACKGROUND_RESIDUAL/2):
+        if len(xs) >= 4 and max(np.ptp(xs), np.ptp(ys)) >= 3:
+            return False
+    # Corroborate elongated high-color contours with a nearby broad field,
+    # independently of the fitted row profile: a complete faint stripe may
+    # otherwise be absorbed by its row median.
+    reach = int(np.ceil(min(rgb.shape[:2])/6))
+    for channel in range(3):
+        values = rgb[:, :, channel]
+        supports = {}
+        for ys, xs in _components(high[:, :, channel]):
+            if len(xs) < 4 or max(np.ptp(xs), np.ptp(ys)) < 3:
+                continue
+            threshold = np.ceil(np.median(values[ys, xs])-BACKGROUND_RESIDUAL/2)
+            if threshold not in supports:
+                field = values >= threshold
+                near = _badge_broad_core(field)
+                for _ in range(reach):
+                    near = _badge_dilate(near) & field
+                supports[threshold] = near
+            if not np.all(supports[threshold][ys, xs]):
+                return False
+    return True
+
+
 def _badge_full_width_bands(rgb):
     """Check the original case of broad planar bands crossing every column."""
     height, width = rgb.shape[:2]
@@ -589,12 +702,14 @@ def _badge_full_width_bands(rgb):
         return False
     y = np.arange(height)[:, None]
     fitted = []
+    reconstructed = np.empty(rgb.shape, dtype=float)
     for lower, upper in band_bounds:
         mask = (y >= lower) & (y <= upper)
         model = _plane(rgb, mask)
         if model is None:
             return False
         fitted.append(model)
+        reconstructed[mask] = model[mask]
     # Every transition pixel must interpolate the neighboring backgrounds.
     # This also checks bilinear rescaling/antialiasing instead of ignoring a
     # strip where a small text stroke might otherwise hide.
@@ -609,13 +724,14 @@ def _badge_full_width_bands(rgb):
             blend = a + np.clip(t, 0, 1)[:, None]*delta
             if np.max(np.abs(rgb[transition]-blend)) > BACKGROUND_RESIDUAL:
                 return False
+            reconstructed[transition] = blend
             alpha = np.zeros(transition.shape)
             alpha[transition] = t
             for col in range(width):
                 profile = alpha[transition[:, col], col]
                 if np.any(np.diff(profile) < -.12):
                     return False
-    return True
+    return _badge_peak_support(rgb, reconstructed)
 
 
 def _badge_dilate(mask):
@@ -684,14 +800,19 @@ def _badge_seams(dark):
     return len(visited) == len(graph)  # a closed contour can be a glyph
 
 
-def _badge_broad_components(mask):
-    # Every independently colored region must have a genuinely broad core.
-    # A narrow stripe reaching the edge is not a second background color.
+def _badge_broad_core(mask):
     inner = mask.copy()
     for _ in range(3):
         inner = ~_badge_dilate(~inner)
         inner[[0, -1], :] = False
         inner[:, [0, -1]] = False
+    return inner
+
+
+def _badge_broad_components(mask):
+    # Every independently colored region must have a genuinely broad core.
+    # A narrow stripe reaching the edge is not a second background color.
+    inner = _badge_broad_core(mask)
     if not inner.any():
         return False
     reachable = inner
@@ -724,6 +845,16 @@ def _badge_shaded_band(rgb, mask):
             or np.max(np.minimum(np.maximum.accumulate(values, axis=0)-values,
                                  values-np.minimum.accumulate(values, axis=0))) > BACKGROUND_RESIDUAL):
         return None
+    # Do not allow a short, raised profile in the newly supported high
+    # palette to explain away a whole faint stripe. The normal wider shade
+    # envelope remains unchanged for established palette colors.
+    high_rows = np.any((rgb > _BADGE_BACKGROUND_REFERENCE) & mask[:, :, None], axis=1)
+    if high_rows.any():
+        radius = min(rgb.shape[:2])//9
+        before = np.stack([values[max(0, i-radius):i+1].min(axis=0) for i in range(len(values))])
+        after = np.stack([values[i:i+radius+1].min(axis=0) for i in range(len(values))])
+        if np.any((np.minimum(values-before, values-after) > BACKGROUND_RESIDUAL/2) & high_rows):
+            return None
     return values[:, None, :] + ramp
 
 
@@ -805,18 +936,22 @@ def _badge_piecewise_seams(rgb):
                 # The underlying segmentation alone can miss a stroke that
                 # resembles a blend. Verify independent isocolor contours.
                 and all(_badge_seams(np.where(transition, alpha < t, dark)) for t in (.5, .75))):
-            return True
+            reconstructed = np.where(dark[:, :, None], a, b)
+            reconstructed[transition] = (a + alpha[:, :, None]*(b-a))[transition]
+            if _badge_peak_support(rgb, reconstructed):
+                return True
     return False
 
 
 def _coherent_badge_background(rgb):
     """Check the entire inner panel, including strokes on seam pixels."""
-    # Keep the original dark-area and local residual bounds. Geometry only
-    # explains contrast from broad bands, not arbitrary bright or dim marks.
-    if int(rgb.max()) > 155 or np.mean(rgb.max(axis=2) <= 80) < .05:
+    # Keep the original dark-area and white-ink guards. Only an explicit
+    # broad-band reconstruction can justify a peak outside the plain-panel
+    # palette. Its local residual and stroke evidence are still required.
+    if np.mean(rgb.max(axis=2) <= 80) < .05 or not _no_white_ink(rgb):
         return False
-    return (_plain_background(rgb) or _badge_full_width_bands(rgb)
-            or _badge_piecewise_seams(rgb))
+    return ((int(rgb.max()) <= _BADGE_BACKGROUND_REFERENCE and _plain_background(rgb))
+            or _badge_full_width_bands(rgb) or _badge_piecewise_seams(rgb))
 
 
 def _blank_badge(image):

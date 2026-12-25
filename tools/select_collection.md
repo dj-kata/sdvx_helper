@@ -52,7 +52,10 @@ Count未到達で最後の曲のNOVまで戻り↓を1回だけ送る。その�
 左欄空白、右選択行の文字を新しい3フレーム以上かつ0.6秒以上照合してから境界停止。
 空欄候補にはPR4の数字判定で明確なblankが必要。その上で暗いパネルの滑らかな濃淡、
 角の縁、左右対称で反復する小さな装飾、タブ端の幾何学的な段差、右欄の幅のある背景境界を
-確認する。新たな局所的字形・部分欠け、形状の根拠がないパネルは空欄にしない。
+確認する。中央の丸い装飾は左右だけでなく上下の丸み・濃淡と周囲の装飾との強度を
+照合する。右バッジは単独の色ピークだけで空欄を決めず、幅のある面と境界の
+背景再構成がピークを説明できる場合のみ許容する。新たな局所的字形・部分欠け、
+形状の根拠がないパネルは空欄にしない。
 特定の撮影画像・色・ハッシュを空欄テンプレートとして内蔵せず、校正やPR4閾値は変更しない。
 マスタ上の第4枠の有無は画面上の枠数を置き換えない。フォルダは保存・曲数に含めず、
 到達後にキー送信しない。起動時からフォルダなら開始できない。Count到達時は境界確認の
@@ -137,7 +140,7 @@ PR5の[確認画面と台帳](select_review.md)の手順で非承認・要再撮
 python -B -m unittest tests.test_select_collection_capture tests.test_select_collection_route tests.test_select_collection_integration
 python -B -m unittest tests.test_select_portal_gui tests.test_select_portal_gui_edges
 python -B -m unittest tests.test_select_collection_storage_edges tests.test_select_collection_r19_r20 tests.test_select_collection_r21
-python -B -m unittest tests.test_select_collection_embossed tests.test_select_collection_badge_edges
+python -B -m unittest tests.test_select_collection_embossed tests.test_select_collection_badge_edges tests.test_select_collection_r23
 ```
 
 合成画面のフォルダ境界・実キーなし・保存と再開・固定集合の変更・隔離PR1連携を
