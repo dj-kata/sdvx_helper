@@ -1,0 +1,127 @@
+# 選曲ジャケット収集と確認を支援する（PR 6）
+
+Windows版SDVXの選曲画面専用。実機校正を指定し、起動時点から処理と待機理由を
+コンソールに表示する。アプリ本体、Portal、実登録、アップデーター、認識モードには触れない。
+撮影は未割当・未承認の素材を作るだけ。8×8/16×16の一致は省略条件にしない。
+
+## Windows PowerShell
+
+リポジトリ直下で実行。既存の .env の WUV（Windows版uv）を使用し、一時隔離環境で
+固定依存を準備する。既存 .venv は変更しない。校正JSONと参照PNGはPR4で使用した
+ローカルセットを指定する（自動ダウンロード、Portalへの接続なし）。
+
+```powershell
+$cal = 'C:\path\to\calibration.json'
+# 旧試験版の collection-XX を使う場合も -Out で明示できる
+$root = Join-Path $env:LOCALAPPDATA 'sdvx-select-collection\collection-01'
+# 人工2曲のみの模擬実行。実キー送信・Spout・実画像なし
+.\tools\Collect-Select.ps1 -Mode All -Count 3 -Simulate
+# 手動：OBS Spout sender（既定 Spout_OBS_Filter）を設定、曲を選んで約1秒以上保持
+.\tools\Collect-Select.ps1 -Mode Manual -Calibration $cal -Out $root -Once
+# 追加見本を1件（既存と完全一致しても保持）
+.\tools\Collect-Select.ps1 -Mode Manual -Calibration $cal -Out $root -ForceOnce
+# 任意の局所領域/回転が必要な場合は -Region X,Y,W,H -Rotate 90 -FlipY
+```
+
+Manualは既定で連続待機、F9またはCtrl+Cで停止。指定画像からの明示的単発確認は
+`-InputFile 'C:\path\to\screenshot.png' -Once`、手動デスクトップ代替は
+`-Screen -Region X,Y,W,H`。保存画像入力はライブ3フレームの安定証明ではなく、
+未検証の静止素材としてメタに記録する。フォルダ・暗転・認識不能は保存しない。
+画像入力、手動、ReviewNew、模擬はキーボード送信器を生成しない。
+
+### 自動送り (Down / All)
+
+**実ゲーム操作は明示的に自動モードを指定し、READY後に sv6c.exe を前面で
+F8を押して離して初めて開始する。** 起動中・再接続だけでは送りを開始しない。
+他のソフトに触れると停止。F9を押すかCtrl+Cで停止。キー設定が下記と一致するか確認し、
+十分に様子を見ながら少数曲から試す。長時間無人実行や完全網羅を前提としない。
+
+```powershell
+.\tools\Collect-Select.ps1 -Mode Down -Count 2 -Calibration $cal -Out $root
+# NOVで開始、難易度上げ=右、下げ=左（逆配置の場合 -Reverse）
+.\tools\Collect-Select.ps1 -Mode All -Count 2 -Calibration $cal -Out $root
+# 別セッションなら -Session 2（-Out 未指定時）
+.\tools\Collect-Select.ps1 -Mode ReviewNew -Calibration $cal -Out $root
+```
+
+Countは開始曲込み。Down=1は↓0回。AllではNOV・ADV・EXH・確実に存在する第4枠を
+実際に見て保存し、戻りでは再保存しない。最終指定曲は最上位枠で停止。4枠→3枠曲の
+Count=2の操作例は→→→、←←←、↓、→→。全曲ビュー・楽曲パックとも次の曲がフォルダなら
+Count未到達で最後の曲のNOVまで戻り↓を1回だけ送る。その後、同じ選曲UIの外枠、
+4枠とタブの明確な空欄、右欄レベル・難易度の空欄、左欄空白、右選択行の文字を
+新しい3フレーム以上かつ0.6秒以上照合してから境界停止。フォルダは保存・曲数に含めず、
+到達後にキー送信しない。起動時からフォルダなら開始できない。Count到達時は境界確認の
+↓も送らない。暗い直下行だけで境界扱いしない。一時欠落は保留、不明表示・ロック等で
+証拠が得られなければタイムアウトまたは異常停止。
+
+送信は↓・←・→のみ、押下/解放を対にする。前景HWND/PID/実行ファイルを確認。
+保存成功または実ファイル再照合による完全一致重複後、さらに新しい画面で同一選択を確認する。
+Spout最新サンプルの世代・連番・単調時刻を識別し、同じキャッシュの再読を数えない。
+送信前の最新画面の再確認・鮮度・フォーカスに失敗した場合は追加入力せず停止。
+OSのSendInputはグローバルであり、別アプリのフォーカス奪取との完全な原子性はない。
+既存Spout受信器のフォールバック取得は送信側が新規描画したことまでは証明しない。
+無変化・入力途絶・解像度変更・再接続で勝手に再開しない。画面の同一性が不明なら停止し、
+読み取り不能の第4枠も「なし」とは扱わない。
+
+合成画面での枠や文字の確証条件は実機の全UIパターンを保証しない。直下行の確実な
+識別特徴を取得できない場合、隣接性未照合と記録するので1曲飛ばしの完全検出はできない。
+ロック・未所持が通常画面と同じ証拠を示す場合の専用識別、微妙な暗転やスクロール、
+異なるスキン・機種なども実機で要確認。全曲完了と宣言せず、台帳で未取得を確認する。
+
+### Windowsで境界を確認する（各ビュー別）
+
+1. 全曲ビューの末尾2曲前（残り3曲）を選択、NOVに合わせる。まずManualで1枚確認。
+2. Down 2曲、All 2曲を別の隔離収集先で確認し、ReviewNewで開く。
+3. 同じ収集先で再開し、確実に同じ5画像だけが重複扱いされることを確認。安定後All 10曲。
+4. 末尾2曲前からAll Count=3：指定曲数到達で停止、次の↓なし。
+5. 同じ開始位置からAll Count=4：3曲すべての実在枠が確定し、最後の↓でフォルダに着いたら
+   「フォルダ境界を検出」で停止、フォルダ撮影0、到達後追加入力0。リストが先頭に直接
+   循環するなら周回停止と記録し、境界停止と混同しない。
+6. 楽曲パックでも1〜5を別々に実施。ロックや見えづらい行、フォーカス喪失、F9、
+   Spout切断の停止理由を確認する。専用校正の追加や閾値調整は別検討。
+   異常があれば停止後の最後の確定枠を手動で確認する。
+
+## 保存・再開・台帳
+
+収集先ごとにOSロックを使い、5枚の互換PNG（384×384、384×68、408×42、84×72、
+488×112）を同じフレームから取り、meta.jsonと一時ディレクトリに書いて確認後に確定する。
+BESTの画素も保持。壊れたフォルダ・不正な索引は次の画像を省略させない。
+完全一致は元の全5枚のRGBと実在ファイルの再照合のみ（BESTやスクロールで違えば別素材に保存）。
+古い8×8・絵・片方の曲名だけの一致では捨てない。撮影数と曲数を別集計する。
+`collection-progress.json` は私用再開ヒント、最後の確定曲・枠、取得枠・明確空欄、
+停止理由等を記録。収集を再開する前に最後の楽曲と不足枠を目視確認し、
+必要なら同じ曲を再選択。F8は再度必要。以前のキー送信を再演しない。
+中断した一時ファイルは成功扱いしない。過去原本・作業先は自動削除しない。
+
+ReviewNew は元の撮影ルートを読み取り専用にし、画像・metaの内容と集合、
+校正・マスタ・設定・addonを照合。新しい隔離フォルダにPR4/5固定コピーを作る。
+同一なら既存のレビューを再検証し再開、同名差替え/追加・削除/設定変更を検出したら
+別ラウンドを作り古い判断を移さない。元撮影の変更は既に開いている固定コピーを
+変更しない。固定コピー自体の変更はPR5の再検証で拒否される。収集ツール停止後に
+ReviewNewを開始すること。既存PR1/4/5出力やリポジトリ内へ重ねない。
+
+```powershell
+.\tools\Collect-Select.ps1 -Mode ReviewNew -Calibration $cal -Out $root
+# 既存のPR4に既存addonと条件を使う場合は同じ値を指定
+# .\tools\Collect-Select.ps1 -Mode ReviewNew -Calibration $cal -Out $root -Addon $addon -Condition jp
+# GUIなしで固定集合と下書き作成のみ
+.\tools\Collect-Select.ps1 -Mode ReviewNew -Calibration $cal -Out $root -PrepareOnly
+```
+
+PR5の[確認画面と台帳](select_review.md)の手順で非承認・要再撮影・未撮影・
+実在しない第4枠・検証済み登録を区別する。Portal原文と譜面キーは従来のまま、
+表示だけ完全な文字参照を一度展開する（例：`&#8364;omet popcorn` → `€omet popcorn`）。
+原文・表示文双方を検索できる。同表示別キーは別項目、原文/キーは専用表示。
+実登録は別操作、承認されていない画像を登録しない。画像・校正・metaや個人のログを
+公開Gitに載せない。
+
+## オフライン試験
+
+```powershell
+# 固定依存のPython環境。Windows側 .venv を置換しないこと
+python -B -m unittest tests.test_select_collection_capture tests.test_select_collection_route tests.test_select_collection_integration
+python -B -m unittest tests.test_select_portal_gui tests.test_select_portal_gui_edges
+```
+
+合成画面のフォルダ境界・実キーなし・保存と再開・固定集合の変更・隔離PR1連携を
+検証する。これらは実際のWindowsゲーム・Spout・GUI動作や独立評価の代わりではない。
