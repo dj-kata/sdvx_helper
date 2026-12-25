@@ -176,3 +176,41 @@ class IntermittentRows(unittest.TestCase):
         self.route.before_arrow("DOWN", self.a, generation=4, sequence=20, at=2.)
         self.feed(replace(self.jump, adjacent_above=None), 21)
         self.assertIsNone(self.route._arrow_witness.skip)
+
+
+class DownDiagnostics(unittest.TestCase):
+    def transitions(self, status):
+        logs = []
+        trace = app.OperationTrace(logs.append)
+        route = Route("down", 3)
+        walk = SimpleNamespace(route=route)
+        before = SimpleNamespace(sequence=10, at=1.)
+        after = SimpleNamespace(sequence=11, at=1.1)
+        for frame, press in ((before, "accepted"), (after, status)):
+            entry = trace.begin("DOWN", frame)
+            entry.update(adapter_called=True, pre_send_frame=trace.frame(frame))
+            adapter = SimpleNamespace(last_tap_receipt={"press": {"status": press}})
+            reason = None if frame is before else "tap interrupted"
+            trace.receipt(entry, adapter, reason)
+            # The second operation only sees a cached pre-send frame.
+            trace.observe(after)
+            if frame is before:
+                route.adjacency_outcome = "verified_one_row"
+                route.adjacency_detail = {"expected": "match", "above": "match"}
+            trace.end(walk, reason, after)
+        return [event for line in logs if (event := json.loads(line[5:]))["event"] == "transition"]
+
+    def test_interrupted_down_cannot_inherit_previous_result(self):
+        first, second = self.transitions("accepted")
+        self.assertEqual((first["id"], first["row_outcome"]), (1, "verified_one_row"))
+        self.assertTrue(first["row_detail"])
+        self.assertEqual((second["id"], second["stop_reason"]), (2, "tap interrupted"))
+        self.assertIsNone(second["first_new_frame"])
+        self.assertEqual((second["row_outcome"], second["row_detail"]), ("unverified", {}))
+
+    def test_unconfirmed_press_never_reports_previous_rows(self):
+        for status, expected in (("rejected", "not_sent"), ("not_attempted", "not_sent"),
+                                 ("unknown", "unverified")):
+            with self.subTest(status=status):
+                _, second = self.transitions(status)
+                self.assertEqual((second["row_outcome"], second["row_detail"]), (expected, {}))

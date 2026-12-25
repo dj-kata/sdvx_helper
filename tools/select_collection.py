@@ -302,11 +302,14 @@ class OperationTrace:
         press = receipt.get("press") or {}
         sent = op["adapter_called"] and press.get("status") not in ("not_attempted", "rejected")
         outcome = ("not_sent" if not sent else "not_applicable" if op["key"] != "DOWN"
-                   else "unverified" if press.get("status") == "unknown"
-                   else getattr(route, "adjacency_outcome", "unverified"))
+                   else "unverified")
         details = {}
         if sent and op["key"] == "DOWN" and press.get("status") != "unknown":
-            details = getattr(route, "adjacency_detail", {})
+            # A tap can raise before Walk resets the previous DOWN's result.
+            # Only consult route diagnostics after this operation saw a new frame.
+            if op["first_new_frame"] is not None:
+                outcome = getattr(route, "adjacency_outcome", "unverified")
+                details = getattr(route, "adjacency_detail", {})
             # F9, disconnect or track loss may end this operation before
             # Route.step assesses the destination. Preserve the first pair
             # without waiting for stability or changing the stop reason.
