@@ -13,6 +13,7 @@ from contextlib import contextmanager
 
 from tools.select_propose import SIZES, MAX_PNG_BYTES, MAX_JSON_BYTES, safe_path, read_bytes, decode_png
 from tools.select_capture import capture_digest
+from tools.select_portal_text import portal_display, master_artist, portal_search_text
 
 SLOTS = ("nov", "adv", "exh", "APPEND")
 FILTERS = (
@@ -97,34 +98,140 @@ def visible_checked(rows, checked):
 
 
 def chart_label(charts, key, master=None):
+    """Readable label only. The selected chart key stays in the item model."""
     chart = charts.get(key)
     if chart is None:
         return "未割当"
-    author = ""
-    if master is not None:
-        title_row = master["titles"].get(chart["song"], ())
-        if len(title_row) > 1 and title_row[1]:
-            author = f" / {title_row[1]}"
-    return f"{chart['title']}{author} / {slot_label(chart['slot'])} Lv.{chart['level']} / {chart['song']} / {key}"
+    artist = master_artist(master, chart["song"])
+    author = f" / {portal_display(artist)}" if artist else ""
+    return f"{portal_display(chart['title'])}{author} / {slot_label(chart['slot'])} Lv.{chart['level']}"
+
+
+def chart_identity(charts, key, master=None):
+    """A separate explicitly labelled copyable identity, never re-decoded."""
+    chart = charts.get(key)
+    if chart is None:
+        return "譜面キー: 未割当"
+    title, song = chart["title"], chart["song"]
+    artist = master_artist(master, song)
+    if title == song:
+        rows = [f"Portal原文（曲名・曲キー）: {title}"]
+    else:
+        rows = [f"Portal原文（曲名）: {title}", f"曲キー: {song}"]
+    if artist:
+        rows.append(f"Portal原文（アーティスト）: {artist}")
+    rows.append(f"譜面キー: {key}")
+    return "\n".join(rows)
+
+
+def chart_search_text(charts, key, master=None):
+    chart = charts[key]
+    return portal_search_text(chart["title"], chart["song"], master_artist(master, chart["song"]),
+                              slot_label(chart["slot"]), f"Lv.{chart['level']}", key)
 
 
 def chart_search(charts, query, slot=None, master=None):
     words = str(query).casefold().split()
-    return sorted((key for key, chart in charts.items()
-                   if (not slot or chart["slot"] == slot)
-                   and all(word in chart_label(charts, key, master).casefold() for word in words)),
-                  key=lambda key: (charts[key]["title"], charts[key]["song"],
-                                   SLOTS.index(charts[key]["slot"]), key))
+    result = []
+    for key, chart in charts.items():
+        if slot and chart["slot"] != slot:
+            continue
+        if words:
+            text = chart_search_text(charts, key, master)
+            if not all(word in text for word in words):
+                continue
+        result.append(key)
+    return sorted(result, key=lambda key: (charts[key]["title"], charts[key]["song"],
+                                           SLOTS.index(charts[key]["slot"]), key))
 
 
 def group_label(rows, session):
     keys = [session.effective_key(row["source"]) for row in rows]
-    labels = sorted({session.inputs.charts[k]["title"] + " [" + session.inputs.charts[k]["song"] + "]"
-                     for k in keys if k in session.inputs.charts})
+    master = getattr(session.inputs, "master", None)
+    # Distinct raw songs remain distinct groups even when the decoded names
+    # collide. An explicit song key distinguishes the different raw identities.
+    labels = set()
+    for key in keys:
+        chart = session.inputs.charts.get(key)
+        if chart is None:
+            continue
+        title = portal_display(chart["title"])
+        artist = master_artist(master, chart["song"])
+        label = title + (f" / {portal_display(artist)}" if artist else "")
+        if chart["song"] != title:
+            label += f" [曲キー: {chart['song']}]"
+        labels.add(label)
     warning_rows = sum(bool(session.warnings(row["source"])) for row in rows)
     badges = sum(row.get("right_check", {}).get("visual_review_required") is True for row in rows)
-    return ((" / ".join(labels) or "曲未確定") + f" — 撮影{len(rows)}件、警告{warning_rows}件"
+    return ((" / ".join(sorted(labels)) or "曲未確定") + f" — 撮影{len(rows)}件、警告{warning_rows}件"
             + (f"、右欄要目視{badges}件" if badges else ""))
+
+
+def ledger_search_text(key, row, master=None):
+    # Preserve the prior ledger JSON field/reason/key search, but only decode
+    # the title/artist fields individually. Do not unescape a JSON string.
+    return (str(key) + " " + json.dumps(row, ensure_ascii=False)).casefold() + " " + portal_search_text(
+        row.get("title", ""), row.get("song", ""), master_artist(master, row.get("song")))
+
+
+DETAIL_FIELDS = ("status", "proposal_key", "proposal_song", "proposal_title", "slot", "levels",
+                 "right_check", "candidates", "candidate_gap", "candidate_tie", "reasons",
+                 "evidence", "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
+
+
+def detail_data(row, decision, warnings):
+    """The original values accessible separately as '元データ'."""
+    return {"元提案": row, "現在の判断": decision, "警告": warnings}
+
+
+def review_detail_text(row, decision, warnings, charts, master=None):
+    """Human-readable proposal/candidates without mutating source or decisions."""
+    title = row.get("proposal_title")
+    proposal = row.get("proposal_key")
+    out = ["元提案: " + (chart_label(charts, proposal, master) if proposal in charts
+                         else portal_display(title) if isinstance(title, str) else "未割当")]
+    if proposal in charts:
+        out.append("譜面キー: " + proposal)
+    out.append("候補:")
+    for candidate in row.get("candidates") or ():
+        key = candidate.get("key")
+        shown = chart_label(charts, key, master) if key in charts else portal_display(
+            str(candidate.get("title") or candidate.get("song") or "不明"))
+        out.append(f"  {shown} / 距離: {candidate.get('distance', '不明')}")
+        if key is not None:
+            out.append(f"  譜面キー: {key}")
+        if key in charts and charts[key]["song"] != portal_display(charts[key]["title"]):
+            out.append(f"  曲キー: {charts[key]['song']}")
+    remaining = {k: row.get(k) for k in DETAIL_FIELDS
+                 if k not in ("proposal_key", "proposal_song", "proposal_title", "candidates", "exception_matches")}
+    out.append(json.dumps(remaining, ensure_ascii=False, indent=2))
+    # Exception song ids are not display titles; use the master title and
+    # artist where available, while keeping the original keys in 元データ.
+    for match in row.get("exception_matches") or ():
+        out.append("例外: " + json.dumps({k: v for k, v in match.items() if k != "songs"},
+                                    ensure_ascii=False))
+        for song in match.get("songs", ()):
+            title_row = (master or {}).get("titles", {}).get(song, ())
+            caption = portal_display(title_row[0] if title_row else song)
+            artist = master_artist(master, song)
+            out.append("  " + caption + (" / " + portal_display(artist) if artist else ""))
+            out.append("  曲キー: " + song)
+    out.append("現在の判断: " + json.dumps(decision, ensure_ascii=False, indent=2))
+    out.append("警告: " + " / ".join(warnings))
+    return "\n".join(out)
+
+
+def batch_preview_text(preview, charts, master=None):
+    # Human view only; preview and decisions retain all raw values.
+    lines = [f"対象 {len(preview['eligible'])}件、除外 {len(preview['excluded'])}件"]
+    for change in preview["changes"]:
+        key = change["key"]
+        lines.append(change["source"] + ": " + chart_label(charts, key, master))
+        lines.append(chart_identity(charts, key, master))
+        lines.append(f"変更: {json.dumps(change.get('previous'), ensure_ascii=False)} → {change['status']}")
+    for source, reasons in preview["excluded"].items():
+        lines.append(source + " 除外: " + " / ".join(reasons))
+    return "\n".join(lines)
 
 
 def _capture_folder(inputs, row):
@@ -185,8 +292,11 @@ def run_ui(session):
         QTextEdit, QVBoxLayout, QWidget,
     )
 
-    def describe(key):
-        return chart_label(session.inputs.charts, key, session.inputs.master)
+    def describe(key, *, identity=False):
+        caption = chart_label(session.inputs.charts, key, session.inputs.master)
+        if identity:
+            caption += "\n" + chart_identity(session.inputs.charts, key, session.inputs.master)
+        return caption
 
     def label(value="", wrap=True):
         item = QLabel(str(value))
@@ -225,7 +335,7 @@ def run_ui(session):
             for row, key in comparison_rows:
                 data = approval_images(session.inputs, row)
                 col = QVBoxLayout()
-                col.addWidget(label(describe(key)))
+                col.addWidget(label(describe(key, identity=True)))
                 col.addWidget(label(row["source"]))
                 for name, content in data.items():
                     image = QPixmap()
@@ -336,7 +446,7 @@ def run_ui(session):
             self.keys = chart_search(session.inputs.charts, self.query.text(), self.slot.currentData(), session.inputs.master)
             self.table.clear()
             # No image or widget per item; an explicit search over the master.
-            self.table.addItems([describe(k) for k in self.keys])
+            self.table.addItems([describe(k, identity=True) for k in self.keys])
             self.info.setText(f"検索結果 {len(self.keys)}譜面。正しい曲・枠を選択してください。")
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
 
@@ -344,14 +454,15 @@ def run_ui(session):
             self.key = self.keys[row] if 0 <= row < len(self.keys) else None
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.key is not None)
             if self.key:
-                self.info.setText(describe(self.key))
+                self.info.setText(describe(self.key, identity=True))
+                self.info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         def accept_selected(self):
             if self.key is not None:
                 self.accept()
 
     class LedgerModel(QAbstractTableModel):
-        fields = ("title", "song", "slot", "level", "capture_count", "proposal_count",
+        fields = ("title", "artist", "song", "slot", "level", "capture_count", "proposal_count",
                   "human_checked_count", "approved_count", "exported_count", "status", "reason")
 
         def __init__(self, ledger, entries, parent=None):
@@ -367,7 +478,7 @@ def run_ui(session):
 
         def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
             if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-                return ("曲名", "曲キー", "枠", "Lv", "撮影", "仮提案", "目視判断", "通常承認", "書出", "登録・対応", "理由")[section]
+                return ("曲名", "アーティスト", "曲キー（原文）", "枠", "Lv", "撮影", "仮提案", "目視判断", "通常承認", "書出", "登録・対応", "理由")[section]
             return None
 
         def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -375,9 +486,13 @@ def run_ui(session):
                 return None
             k, row = self.entries[index.row()]
             if role == Qt.ItemDataRole.ToolTipRole:
-                return safe_tooltip(k + "\n" + json.dumps(row, ensure_ascii=False, indent=2))
+                return safe_tooltip(describe(k, identity=True) + "\n元データ（原文）:\n" + json.dumps(row, ensure_ascii=False, indent=2))
             field = self.fields[index.column()]
             value = row.get(field, session.inputs.charts.get(k, {}).get(field, ""))
+            if field == "title":
+                return portal_display(str(value))
+            if field == "artist":
+                return portal_display(master_artist(session.inputs.master, row["song"]))
             if field == "slot":
                 return slot_label(value)
             if field == "status":
@@ -409,7 +524,7 @@ def run_ui(session):
             for caption, value in FILTERS:
                 self.filter.addItem(caption, value)
             self.search = QLineEdit()
-            self.search.setPlaceholderText("曲名・曲キー・譜面キー・撮影元の検索")
+            self.search.setPlaceholderText("曲名・アーティスト・曲キー・譜面キー・撮影元の検索")
             controls.addWidget(self.priority)
             controls.addWidget(self.filter)
             controls.addWidget(self.search, 1)
@@ -464,6 +579,9 @@ def run_ui(session):
             self.details = document({})
             self.details.setMinimumHeight(180)
             detail_layout.addWidget(self.details)
+            identity_button = QPushButton("Portal原文・譜面キー・元データ…")
+            identity_button.clicked.connect(self.show_original_data)
+            detail_layout.addWidget(identity_button)
             self.evidence = QComboBox()
             self.evidence.addItem("直接根拠なし", None)
             detail_layout.addWidget(self.evidence)
@@ -666,18 +784,25 @@ def run_ui(session):
                 images.addWidget(b)
             images.addStretch()
             self.detail_scroll.setWidget(panel)
-            fields = ("status", "proposal_key", "proposal_song", "proposal_title", "slot", "levels",
-                      "right_check", "candidates", "candidate_gap", "candidate_tie", "reasons",
-                      "evidence", "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
-            self.details.setPlainText(json.dumps(
-                {"元提案": {key: row.get(key) for key in fields},
-                 "現在の判断": session.decisions.get(source, {}),
-                 "警告": session.warnings(source)}, ensure_ascii=False, indent=2))
+            self.details.setPlainText(review_detail_text(
+                row, session.decisions.get(source, {}), session.warnings(source),
+                session.inputs.charts, session.inputs.master))
             for evidence in row.get("evidence", ()):
                 if evidence["source"] in self.row_by_source:
-                    self.evidence.addItem(evidence["source"], evidence["source"])
+                    name = evidence["source"]
+                    self.evidence.addItem(name + " / " + describe(session.effective_key(name)), name)
             if self.evidence.count() == 0:
                 self.evidence.addItem("直接根拠なし", None)
+
+        def show_original_data(self):
+            if self.row is None:
+                return
+            source = self.row["source"]
+            identity = chart_identity(session.inputs.charts, session.effective_key(source), session.inputs.master)
+            body = identity + "\n\n元データ（原文）:\n" + json.dumps(
+                detail_data(self.row, session.decisions.get(source, {}), session.warnings(source)),
+                ensure_ascii=False, indent=2)
+            confirmation(self, "Portal原文・譜面キー・元データ", body)
 
         def original(self, row, name=None):
             dialog = QDialog(self)
@@ -688,7 +813,7 @@ def run_ui(session):
             scroll.setWidgetResizable(True)
             panel = QWidget()
             images = QVBoxLayout(panel)
-            images.addWidget(label(row["source"]))
+            images.addWidget(label(row["source"] + "\n" + describe(session.effective_key(row["source"]), identity=True)))
             for n in ([name] if name else SIZES):
                 try:
                     image = pixmap(row, n)
@@ -754,8 +879,8 @@ def run_ui(session):
             source = self.row["source"]
             key = self.choose()
             if key and confirmation(self, "訂正して保留にする",
-                                    "訂正元: " + describe(session.effective_key(source)) +
-                                    "\n訂正先: " + describe(key) +
+                                    "訂正元: " + describe(session.effective_key(source), identity=True) +
+                                    "\n訂正先: " + describe(key, identity=True) +
                                     "\nこの行だけを訂正します。他の枠への自動伝播・自動承認はありません。"):
                 self.apply_decision(source, key, "pending", manual=True, reason="個別に曲・枠を訂正")
 
@@ -766,8 +891,8 @@ def run_ui(session):
             key = self.choose()
             if not key:
                 return
-            body = ("撮影: " + source + "\n元提案: " + describe(self.row.get("proposal_key")) +
-                    "\n承認先: " + describe(key) +
+            body = ("撮影: " + source + "\n元提案: " + describe(self.row.get("proposal_key"), identity=True) +
+                    "\n承認先: " + describe(key, identity=True) +
                     "\n警告: " + " / ".join(session.warnings(source)) +
                     "\nこの撮影だけ通常承認します。競合や既知例外など解決できない警告が残る場合は中止します。")
             try:
@@ -804,13 +929,12 @@ def run_ui(session):
                 preview = session.batch_preview(selected)
                 eligible = preview["eligible"]
                 if not eligible:
-                    confirmation(self, "一括承認対象なし", json.dumps(preview, ensure_ascii=False, indent=2))
+                    confirmation(self, "一括承認対象なし", batch_preview_text(preview, session.inputs.charts, session.inputs.master))
                     return
                 if not set(eligible) <= set(selected):
                     raise ValueError("非表示または未選択の対象が含まれています")
                 if confirmation(self, "一括承認の確認",
-                                f"対象 {len(eligible)}件、除外 {len(preview['excluded'])}件\n"
-                                + json.dumps(preview, ensure_ascii=False, indent=2),
+                                batch_preview_text(preview, session.inputs.charts, session.inputs.master),
                                 checkbox="表示した対象画像・曲・譜面を比較し、すべて安定した通常画像だと確認した",
                                 comparison_rows=[(self.row_by_source[source], session.effective_key(source))
                                                  for source in eligible]):
@@ -911,7 +1035,7 @@ def run_ui(session):
             dialog.resize(1120, 780)
             layout = QVBoxLayout(dialog)
             search = QLineEdit()
-            search.setPlaceholderText("曲名・キー・理由・レベル・状態で絞り込み")
+            search.setPlaceholderText("曲名・アーティスト・キー・理由・レベル・状態で絞り込み")
             layout.addWidget(search)
             controls = QHBoxLayout()
             slot_filter = QComboBox()
@@ -956,7 +1080,7 @@ def run_ui(session):
             entries = list(raw.items()) if isinstance(raw, dict) else [(r["key"], r) for r in raw]
             # Search text is derived once per ledger snapshot, not from a
             # full JSON reserialization for every keystroke.
-            haystacks = {k: (k + " " + json.dumps(r, ensure_ascii=False)).casefold() for k, r in entries}
+            haystacks = {k: ledger_search_text(k, r, session.inputs.master) for k, r in entries}
             def refresh_table():
                 words = search.text().casefold().split()
                 selected = [(k, r) for k, r in entries
@@ -973,8 +1097,9 @@ def run_ui(session):
                     old.deleteLater()
                 table.setColumnWidth(0, 230)
                 table.setColumnWidth(1, 180)
-                table.setColumnWidth(10, 330)
-                for column in range(2, 9):
+                table.setColumnWidth(2, 180)
+                table.setColumnWidth(11, 330)
+                for column in range(3, 10):
                     table.setColumnWidth(column, 75)
             timer = QTimer(dialog)
             timer.setInterval(150)
@@ -989,6 +1114,22 @@ def run_ui(session):
             unassigned.clicked.connect(lambda: confirmation(dialog, "未割当の撮影（ローカルのみ）",
                 json.dumps(data.get("unassigned", []), ensure_ascii=False, indent=2)))
             layout.addWidget(unassigned)
+
+            def show_chart_identities():
+                if timer.isActive():
+                    error(dialog, ValueError("絞り込みの更新を待って対象を再選択してください"))
+                    return
+                model = table.model()
+                selected = [model.entries[i.row()][0] for i in table.selectionModel().selectedRows()]
+                if not selected:
+                    error(dialog, ValueError("現在表示中の譜面を選択してください"))
+                    return
+                confirmation(dialog, "選択譜面のPortal原文・譜面キー",
+                             "\n\n".join(describe(k, identity=True) for k in selected))
+            identities = QPushButton("選択譜面のPortal原文・譜面キー…")
+            identities.clicked.connect(show_chart_identities)
+            layout.addWidget(identities)
+
             def assign_selected():
                 if timer.isActive():
                     error(dialog, ValueError("絞り込みの更新を待って対象を再選択してください"))
@@ -1001,7 +1142,7 @@ def run_ui(session):
                                         for key in selected)):
                     error(dialog, ValueError("現在表示中の不足・PR1 missing.json該当行だけを選択してください"))
                     return
-                body = "\n".join(describe(k) for k in selected)
+                body = "\n\n".join(describe(k, identity=True) for k in selected)
                 if not confirmation(dialog, "協力者用の不足一覧を書き出す", f"{len(selected)}譜面\n" + body +
                                     "\n公開マスタ情報とキーのみ。画像、個人情報、撮影履歴・私用メモは含みません。"):
                     return
