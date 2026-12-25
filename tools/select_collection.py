@@ -275,10 +275,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             sample = source.poll()
             now = clock()
             unconfirmed = _unconfirmed_sender(source, sample)
-            if initial is not None:
+            if initial is not None and (walk is None or walk.last_confirmed is None):
                 generation = (sample.generation if sample is not None
                               else getattr(source, "poll_generation", None))
                 initial.poll(sample, generation, now, unconfirmed=unconfirmed)
+            # After a durable first save, Walk owns the original freshness /
+            # cached-token stall deadline. Only the pinned image evidence is
+            # retained for the first key's fresh checks, not a second timer.
             if walk:
                 # Fallback-only updates must never keep the actual-publication
                 # deadline alive; explain this stop separately from a broken
@@ -354,10 +357,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         latest = ob
                         if current.sequence != sample.sequence:
                             latest = observe(detector, current, region)
+                            if initial is not None:
+                                guard(initial.observe(latest, clock(), log=log),
+                                      "initial reference moved after save; no arrow")
                             walk.route.last.require_unchanged(latest, walk.route.variant_policy,
                                   "selection changed immediately before arrow")
                             if key == "DOWN":
-                                guard(walk.route.last.down_evidence_unchanged(latest),
+                                walk.route.require_down_evidence(latest,
                                       "adjacent row changed immediately before arrow")
                             if walk.route.last.variant_anchor:
                                 Point.from_observation(ob, True).require_unchanged(
@@ -372,10 +378,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                               "sender frame unconfirmed/changed during final verification")
                         if final.sequence != current.sequence:
                             last_ob = observe(detector, final, region)
+                            if initial is not None:
+                                guard(initial.observe(last_ob, clock(), log=log),
+                                      "initial reference moved at final verification; no arrow")
                             walk.route.last.require_unchanged(last_ob, walk.route.variant_policy,
                                   "selection changed at final verification")
                             if key == "DOWN":
-                                guard(walk.route.last.down_evidence_unchanged(last_ob),
+                                walk.route.require_down_evidence(last_ob,
                                       "adjacent row changed at final verification")
                             if walk.route.last.variant_anchor:
                                 Point.from_observation(latest, True).require_unchanged(
@@ -383,8 +392,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                     "approved variant evidence changed during final verification")
                         guard(_sender_fresh(final, clock()), "final capture no longer fresh")
                         walk.check(clock())
+                        if initial is not None:
+                            initial.check_deadline(clock())
                         win.tap(key)
 
+                    guard(original_position or walk.pending is None,
+                          "initial reference moved after save; no arrow")
                     # A corroborated motion frame is not stationary evidence.
                     # Report it as unavailable to the initial stability gate
                     # so Walk counts freshness but resets its capture window.
@@ -393,9 +406,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
                                timestamp=sample.at, save=save, tap=tap, now=now)
                     if walk.last_confirmed is not None:
-                        # Initial arm point is retained only for identity of the
-                        # source; after the first capture use route evidence.
+                        # Keep the pinned F8 evidence through the first key,
+                        # including both fresh pre-send checks. A movement
+                        # after a valid durable save stops without an input.
                         arm_point = None
+                    if walk.last_key is not None or walk.done:
                         initial = None
                     if walk.done:
                         reason = walk.reason

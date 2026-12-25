@@ -80,18 +80,25 @@ def _weak_rgb(a, b):
                          np.asarray(b, dtype=np.int16))) <= _WEAK_RGB
 
 
-def _glyph_support(image):
-    gray = np.asarray(image.convert("L"), dtype=np.int16)
+def _glyph_support(gray, background):
     # Reference-position foreground from full resolution, not a resized
     # hash or a substring. Use local row contrast as well as brightness
     # so low-amplitude background shading cannot count as letters.
-    return (gray >= 75) & (gray - np.median(gray, axis=1, keepdims=True) >= 28)
+    return (gray >= 75) & (gray - background >= 28)
 
 
 def _positioned_glyphs(a, b):
     if not _weak_rgb(a, b):
         return False
-    x, y = _glyph_support(a), _glyph_support(b)
+    current = np.asarray(a.convert("L"), dtype=np.int16)
+    reference = np.asarray(b.convert("L"), dtype=np.int16)
+    # Pin the contrast threshold to the approved row. Measuring the two
+    # backgrounds independently can make a changed background pixel move
+    # the median and flip *unchanged* borderline ink elsewhere in the row.
+    # A shared threshold keeps equal RGB pixels equal while still requiring
+    # actual ink-position equality and the original per-channel RGB bound.
+    background = np.median(reference, axis=1, keepdims=True)
+    x, y = _glyph_support(current, background), _glyph_support(reference, background)
     rows, cols = np.nonzero(x)
     return (len(cols) >= 45 and np.ptp(cols) >= 12 and np.ptp(rows) >= 5
             and np.array_equal(x, y))

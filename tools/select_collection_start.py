@@ -27,32 +27,53 @@ def _complete(a):
             and xs.min() >= 2 and xs.max() < a.shape[1]-22)
 
 
-def _unique_clipped_shift(a, b):
-    """Strong positional evidence, never an identity by itself.
+def _position_shift(a, b):
+    """Classify strong displacement evidence independently of coarse match.
 
-    Compare the full overlap, not a best substring. At least one pane must
-    actually touch a crop edge, and the overlap must preserve most of the
-    visible strokes across a broad span. Ambiguous repeated patterns fail.
+    A near match at zero offset must not hide a much better nonzero alignment.
+    Inspect the *entire* overlapping pane, not a substring or edge-column
+    contact. Require broad supported ink, most of the energy, and substantial
+    differences at zero offset inside the overlap. Multiple comparable
+    translations are ambiguous, not evidence of a particular motion.
     """
     if a.shape != b.shape or not cap._ink(a) or not cap._ink(b):
-        return False
-    if not (cap._clipped_edges(a) or cap._clipped_edges(b)):
-        return False
+        return None
+    zero = np.abs(a-b)
+    if np.count_nonzero(zero > 20) < 6:
+        # Tiny stationary photometric differences do not establish movement.
+        return None
     width = a.shape[1]
-    matches = 0
     energy_a, energy_b = int(a.sum()), int(b.sum())
+    _, ax = np.nonzero(a > 20)
+    _, bx = np.nonzero(b > 20)
+    if len(ax) < 45 or len(bx) < 45:
+        return None
+    span = min(int(np.ptp(ax)), int(np.ptp(bx)))
+    # The part carrying ink must be broad relative to the observed title.
+    # The full canvas overlap remains at least 75%; don't accept a tiny
+    # trailing fragment of a longer visible title.
+    required_span = max(16, .70*span)
+    matches = 0
     for dx in range(1, min(96, width//4)+1):
+        if np.count_nonzero(zero[:, dx:width-dx] > 20) < 6:
+            continue
         for x, y in ((a[:, dx:], b[:, :-dx]), (a[:, :-dx], b[:, dx:])):
             if np.max(np.abs(x-y)) > 3:
                 continue
-            _, xs = np.where(x > 20)
-            if (len(xs) < 45 or np.ptp(xs) < width*.35
+            ys, xs = np.where(x > 20)
+            if (len(xs) < 45 or np.ptp(xs) < required_span or np.ptp(ys) < 5
                     or int(x.sum()) < .70*energy_a or int(y.sum()) < .70*energy_b):
                 continue
             matches += 1
             if matches > 1:
-                return False
-    return matches == 1
+                return "ambiguous"
+    if matches == 1:
+        return "unique"
+    # A possible marquee with no unique, stringent position witness is not
+    # a stationary observation. Do not call it a measured displacement.
+    if cap._matching_text_shift(a, b):
+        return "ambiguous"
+    return None
 
 
 def _raw_stationary_support(reference, current):
@@ -83,13 +104,18 @@ def _raw_stationary_support(reference, current):
         return ["raw image evidence unavailable"]
 
 
-def _difference_details(a, b):
+def _difference_details(a, b, shifts=()):
     """Separate failed old signature comparisons into named evidence."""
     result = []
     if a.exact_key == b.exact_key:
         return result
-    for name, x, y in zip(_NAMES, a.titles, b.titles):
-        if not cap._similar_text_position(x, y):
+    for i, (name, x, y) in enumerate(zip(_NAMES, a.titles, b.titles)):
+        evidence = shifts[i] if shifts else None
+        if evidence == "unique":
+            result.append(name + " motion")
+        elif evidence == "ambiguous":
+            result.append(name + " shift ambiguous")
+        elif not cap._similar_text_position(x, y):
             result.append(name + (" motion" if cap._matching_text_shift(x, y) else " mismatch"))
     if cap.mae(a.jacket, b.jacket) > 6:
         result.append("jacket image mismatch")
@@ -148,20 +174,18 @@ class InitialSelection:
             return True
 
         ordinary = self.point.unchanged(ob)
-        details = _difference_details(a.sig, b.sig)
-        # Normal stationary starts retain the existing visual criterion.
-        # However, even on the ordinary path a measured shift is a reason
-        # not to save. A strict shifted match detects moves exposing one
-        # blank edge that the general two-edge marquee comparator rejects.
-        motion = any("motion" in text for text in details)
         raw_a = cap._collection_text_masks(a.parts, clipped_status=False) if a.parts else None
         raw_b = cap._collection_text_masks(b.parts, clipped_status=False) if b.parts else None
         same = tuple(_same_position(x, y) for x, y in zip(raw_a, raw_b)) if raw_a and raw_b else ()
-        shifted = ()
-        if same:
-            shifted = tuple(i for i in (0, 2) if not same[i] and
-                            _unique_clipped_shift(raw_a[i], raw_b[i]))
-        if self.deadline is None and ordinary and not (motion or shifted):
+        shifts = tuple(_position_shift(x, y) for x, y in zip(raw_a, raw_b)) if same else ()
+        details = _difference_details(a.sig, b.sig, shifts)
+        # A strict nonzero alignment (even by one pixel, with blank edge
+        # columns) outranks approximate zero-offset equality. Ambiguous
+        # repeat/overlap evidence cannot allow the ordinary path to save.
+        motion = any("motion" in text or "shift ambiguous" in text for text in details)
+        shifted = tuple(i for i, status in enumerate(shifts) if status == "unique")
+        ambiguous = "ambiguous" in shifts
+        if self.deadline is None and ordinary and not (motion or shifted or ambiguous):
             return True
 
         support_failures = _raw_stationary_support(a, b)
@@ -174,8 +198,8 @@ class InitialSelection:
         # and Walk will still require its normal new-frame stability window.
         if (self.deadline is not None and supported and stationary_titles and all(same)):
             return True
-        if (supported and len(shifted) == 1 and stationary_titles
-                and shifted[0] not in stationary_titles):
+        if (supported and not ambiguous and len(shifted) == 1 and shifted[0] in (0, 2)
+                and stationary_titles and shifted[0] not in stationary_titles):
             if self.deadline is None:
                 self.deadline = now + START_MOTION_WAIT
                 self.wait_detail = _NAMES[shifted[0]]

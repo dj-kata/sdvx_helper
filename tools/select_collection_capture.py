@@ -382,6 +382,10 @@ class RowEvidence:
                 and mae(self.thumbnail, current.thumbnail) <= 10
                 and _thumbnail_correlation(self.thumbnail, current.thumbnail) >= .94)
 
+    def optional_source(self, sig):
+        """A complete source title need not rely on the adjacent-row witness."""
+        return not any(_may_scroll(sig.titles[i]) for i in (0, 2))
+
     def source_matches(self, previous, current, adjacent):
         """Confirm the observed row pair and same title position before DOWN."""
         return (previous.row is not None and previous.row.same_position(current.row)
@@ -1336,13 +1340,13 @@ def _classify(image, calibration, geometry):
     sig = Signature.make(parts)
     if not all(_ink(mask) for mask in sig.titles):
         return Observation("unknown", "title/artist evidence not strong enough", geometry)
-    # The neighboring row is only supplementary evidence for DOWN from a
-    # clipped title. Leave ordinary two-pane positive transitions untouched.
-    # This adds no raw data to stored captures or registration inputs.
+    # The neighboring row is supplementary evidence for a DOWN transition
+    # involving a clipped title. Even a complete source may lead to a
+    # clipped destination, so retain the candidate before moving. Ordinary
+    # two-pane transitions need not rely on this optional witness. No new
+    # raw data goes into stored captures or registration inputs.
     sig.row = _list_row_evidence(image, 0, sig.titles[2])
-    adjacent = (_list_row_evidence(image, 174)
-                if sig.row is not None and any(_may_scroll(sig.titles[i]) for i in (0, 2))
-                else None)
+    adjacent = _list_row_evidence(image, 174) if sig.row is not None else None
     reason = "song" + ("; right badge unverified" if measured["right_check"]["status"] != "match" else "")
     return Observation("song", reason, geometry, parts, sig, idx, levels, adjacent)
 

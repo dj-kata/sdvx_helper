@@ -75,6 +75,10 @@ class Point:
                     raise Halt(context + "; observed title motion: " + ", ".join(sorted(moving)))
         raise Halt(context)
 
+    def optional_down_evidence(self):
+        optional = getattr(self.adjacent_below, "optional_source", None)
+        return bool(optional and optional(self.sig))
+
     def down_evidence_unchanged(self, ob):
         """If a neighboring-row witness was retained, it must still hold."""
         check = getattr(self.adjacent_below, "source_matches", None)
@@ -176,6 +180,22 @@ class Route:
         return (assess(ob).reason if assess is not None
                 else "current reference not established")
 
+    def invalidate_down_evidence(self):
+        # Once a candidate loses continuity it must not be revived by a
+        # later matching frame. The ordinary two-title rule is unaffected.
+        self.last = replace(self.last, adjacent_below=None)
+        self._last_titles_stationary = False
+
+    def require_down_evidence(self, ob, reason):
+        if self.last.down_evidence_unchanged(ob):
+            return
+        if not self.last.optional_down_evidence():
+            raise Halt(reason)
+        # The destination is not known yet. A lost optional witness must
+        # not be used for the clipped-title fallback, but does not block
+        # the one otherwise-authorized ordinary DOWN from a short title.
+        self.invalidate_down_evidence()
+
     def step(self, ob):
         guard(self.finished_reason is None, "route already finished")
         self.variant_authorized = False
@@ -203,8 +223,7 @@ class Route:
         if action is not None and self.last.unchanged(ob, self.variant_policy):
             self._last_title_motion = earlier_motion | title_motion
             if action == "DOWN" and not self.last.down_evidence_unchanged(ob):
-                self.last = replace(self.last, adjacent_below=None)
-                self._last_titles_stationary = False
+                self.invalidate_down_evidence()
             return None  # Wait for change; do not repeat the previous arrow.
         if action in (None, "DOWN"):
             if self.mode == "all":
@@ -217,6 +236,7 @@ class Route:
                     if moving:
                         detail.append(when + ": matching horizontal shift in " + ", ".join(sorted(moving)))
                 different = self.last.sig.different_song(point.sig)
+                ordinary_different = different
                 adjacent = self.last.adjacent_below
                 if not different:
                     # Clipping alone is not measured motion, but absence of
@@ -250,9 +270,13 @@ class Route:
                       + ("; " + "; ".join(detail) if detail else ""))
                 guard(not any(p.sig.same_song(point.sig) for p in self.starts),
                       "returned to an earlier song")
-                if adjacent is not None:
-                    # Only a reliable signature provided by the detector can
-                    # make this check. Missing evidence is explicitly reported.
+                if adjacent is not None and not (
+                        ordinary_different and self.last.optional_down_evidence()):
+                    # The clipped-title proof requires its corroborating row.
+                    # Short-title ordinary transitions remain independently
+                    # authorized; do not make every optional new row a gate.
+                    # Existing explicit (nonoptional) adjacent evidence
+                    # retains its previous contradiction check.
                     guard(adjacent.same_song(point.sig),
                           "next song does not match the previous adjacent row")
                 else:
@@ -487,7 +511,7 @@ class Walk:
                 self.route.last.require_unchanged(ob, self.route.variant_policy,
                       "selection or approved variant evidence changed after save/before arrow")
                 if self.pending == "DOWN":
-                    guard(self.route.last.down_evidence_unchanged(ob),
+                    self.route.require_down_evidence(ob,
                           "adjacent row or title position changed after save/before arrow")
                 # Timestamp, not merely a distinct token, must be later than
                 # the completion of the save/check that caused this key.
@@ -509,6 +533,11 @@ class Walk:
             # After a horizontal key, do not retain an anchor that is still
             # visible but has lost its evidence while awaiting the next slot.
             last = self.route.last
+            if (last is not None and self.route.waiting == "DOWN"
+                    and getattr(last.adjacent_below, "source_matches", None)
+                    and last.unchanged(ob, self.route.variant_policy)
+                    and not last.down_evidence_unchanged(ob)):
+                self.route.invalidate_down_evidence()
             if (last is not None and last.variant_anchor and ob.kind == "song"
                     and ob.slot == last.slot
                     and self.route.waiting in (self.route.up, self.route.back)):
