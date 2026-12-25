@@ -394,6 +394,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         raise Halt("stale capture during arm")
             elif (sample.generation, sample.sequence) != last_token:
                 last_token = (sample.generation, sample.sequence)
+                if (walk is not None and walk.route._arrow_witness is not None
+                        and not walk.route.arrival_fresh(generation=sample.generation,
+                                                         sequence=sample.sequence,at=sample.at,
+                                                         after=walk._after)):
+                    # A cached final probe or publication during the key hold
+                    # is not a post-key acquisition. Do not spend stability
+                    # credit, or let it mint a destination tracking identity.
+                    sleep(.05)
+                    continue
                 ob = observe(detector, sample, region)
                 last_observed_sample = sample
                 if walk:
@@ -402,11 +411,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     log("[OBS] " + ob.reason)
                     last_reason = ob.reason
                 # Each accepted key consumes its old tracking identity. A
-                # subsequent long-title slot/row gets a new candidate from
+                # subsequent ordinary slot/row gets a new candidate from
                 # genuine observations; Route still validates the transition
                 # from the previous saved selection independently.
                 if (walk is not None and initial is None and selection_track is None
-                        and walk.route.waiting is not None and not walk.route.variant_policy
+                        and walk.route.waiting is not None
+                        and walk.route.arrival_fresh(generation=sample.generation,
+                                                     sequence=sample.sequence,at=sample.at,
+                                                     after=walk._after)
                         and ob.kind == "song" and ob.parts is not None and walk.route.last is not None):
                     old = walk.route.last
                     waiting = walk.route.waiting
@@ -414,14 +426,40 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         row = getattr(old.sig,"row",None)
                         cmp = getattr(row,"compare_row",None)
                         old_row = cmp is not None and cmp(getattr(ob.sig,"row",None)) == "match"
-                        candidate = not old.unchanged(ob,None) and not old_row
+                        # Historic raw similarity may identify a still-visible
+                        # old row for waiting only; it cannot authorize new input.
+                        old_visible = (old.unchanged(ob,walk.route.variant_policy)
+                                       or old.tracking_identity is not None and
+                                       replace(old,tracking_identity=None).unchanged(
+                                           ob,walk.route.variant_policy))
+                        candidate = not old_visible and not old_row
                     else:
                         candidate = ob.slot == old.slot + (1 if waiting==walk.route.up else -1)
+                    if candidate and walk.route.variant_policy and waiting != "DOWN":
+                        # Local approval is not a global tracking disable.
+                        # Only the established EXH/fourth-slot exception
+                        # crossing retains its own pinned-reference gate;
+                        # ordinary movements need new continuous evidence
+                        # even when a different chart has local approval.
+                        candidate = not walk.route._crossing_anchors(
+                            Point.from_observation(ob), waiting)
                     if candidate:
-                        from tools.select_collection_capture import _may_scroll
-                        if any(_may_scroll(mask) for mask in ob.sig.titles):
-                            selection_track = InitialSelection(ob,sample)
+                        # Pin every ordinary destination, not only titles
+                        # touching an edge. Near-margin one-pixel motion can
+                        # satisfy the coarse match with both edges blank.
+                        # InitialSelection itself starts the expensive
+                        # marquee tracker only for clipping-risk masks.
+                        selection_track = InitialSelection(ob,sample)
                 active_track = initial or selection_track
+                if walk is not None:
+                    # The first frame used by a new destination tracker binds
+                    # to that tracker only, not a previously consumed ID.
+                    arrival_identity = selection_track.identity if selection_track is not None else None
+                    walk.route.observe_arrival(ob,generation=sample.generation,
+                                               sequence=sample.sequence,at=sample.at,
+                                               after=walk._after,identity=arrival_identity,
+                                               origin=selection_track is not None
+                                                      and selection_track.reference is ob)
                 try:
                     if active_track is None:
                         original_position = True
@@ -522,6 +560,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                               and final.sequence >= current.sequence
                               and final.image.size == current.image.size,
                               "sender frame unconfirmed/changed during final verification")
+                        last_ob = latest
                         if final.sequence != current.sequence:
                             last_ob = observe(detector, final, region)
                             if active_track is not None:
@@ -539,10 +578,24 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 Point.from_observation(latest, True).require_unchanged(
                                     last_ob, walk.route.variant_policy,
                                     "approved variant evidence changed during final verification")
+                        # Preserve old stationary/approved paths for an
+                        # equal-time distinct probe, but a sender timestamp
+                        # regression or a changed cached-token time is invalid.
+                        # Equal time cannot justify a positive R46 bridge.
+                        guard((current.at == sample.at if current.sequence==sample.sequence
+                               else current.at >= sample.at),
+                              "latest sender acquisition identity/time changed before arrow")
+                        guard((final.at == current.at if final.sequence==current.sequence
+                               else final.at >= current.at),
+                              "sender acquisition identity/time changed during final verification")
+                        temporal = ((current.sequence==sample.sequence or current.at>sample.at)
+                                    and (final.sequence==current.sequence or final.at>current.at))
                         guard(_sender_fresh(final, clock()), "final capture no longer fresh")
                         walk.check(clock())
                         if active_track is not None:
                             active_track.check_deadline(clock())
+                        walk.route.before_arrow(key,last_ob,generation=final.generation,
+                                                sequence=final.sequence,at=final.at,temporal=temporal)
                         entry["pre_send_frame"] = operations.frame(final)
                         entry["adapter_called"] = True
                         if hasattr(win, "last_tap_receipt"):

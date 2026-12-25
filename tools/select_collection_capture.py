@@ -431,9 +431,9 @@ class RowEvidence:
                 and self.same_position(adjacent)
                 and previous.stationary_title_positions(current))
 
-    def clipped_transition_reason(self, previous, current, *, tracked=False):
+    def clipped_transition_reason(self, previous, current, *, tracked=False, linked_row=False):
         """Return the reason to withhold the clipped-title-specific proof."""
-        if not self.same_song(current, tracked=tracked):
+        if not linked_row and not self.same_song(current, tracked=tracked):
             return "next song does not match the previous adjacent row"
         if (previous.row is None
                 or mae(previous.row.thumbnail, self.thumbnail) < 18
@@ -524,6 +524,19 @@ class Signature:
         return (not self.folder and not other.folder
                 and (self.exact_key == other.exact_key or
                      all(text_matches(self.titles[i], other.titles[i]) for i in (1, 0, 2))))
+
+    def transition_song_matches(self, other):
+        """Corroborate adjacent-in-time observations across one arrow.
+
+        This is not a general song identifier. The caller pins the fresh
+        pre-key publication and binds the first destination frame to a new
+        continuously verified track. Keep existing overlap/uniqueness
+        limits: no long-range search or threshold expansion.
+        """
+        from tools.select_collection_marquee import translation
+        return (not self.folder and not other.folder
+                and all(_tracked_text_alignment(a, b) or translation(a,b) is not None
+                        for a,b in zip(self.titles,other.titles,strict=True)))
 
     def tracked_song_matches(self, other):
         """Independent, strict horizontal alignment for a tracked slot move.

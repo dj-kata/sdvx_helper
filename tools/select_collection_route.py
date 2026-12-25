@@ -141,6 +141,27 @@ def _text_motion(a, b):
     return set(motion(b)) if motion is not None else set()
 
 
+@dataclass
+class _ArrowWitness:
+    """One operation's final validated pre-key and first eligible post-key evidence.
+
+    No capture files, synthesized title masks, or reused tracker identity.
+    The initial post-key observation is corroborated later by its own ready
+    three-pane track, not by the previous selection's track ID.
+    """
+    key: str
+    source: Point
+    generation: object
+    sequence: int
+    at: float
+    first: Point | None = None
+    identity: object | None = None
+    arrived: bool = False
+    valid: bool = True
+    horizontal: bool = False
+    horizontal_rows: tuple = ()
+    rows: dict | None = None
+
 @dataclass(frozen=True)
 class Confirmed:
     """Last *durably* saved or confirmed duplicate chart (never a folder)."""
@@ -188,6 +209,10 @@ class Route:
         self.adjacency_outcome = "not_applicable"
         self.adjacency_detail = {}
         self._used_tracking_identities = []
+        self._arrow_witness = None
+        self._lineage_complete = False
+        self._arrival_conflict = False
+        self._arrival_skip = False
 
     def _point(self, ob):
         guard(ob.kind == "song" and ob.geometry is not None and ob.sig is not None
@@ -267,6 +292,164 @@ class Route:
         compare = getattr(a, "compare_row", None)
         return compare(b, tracked=tracked) if compare is not None else "unverified"
 
+    def before_arrow(self, key, ob, *, generation, sequence, at, temporal=True):
+        """Store the final validated observation from the real key adapter.
+
+        The driver calls this after *all* pre-send checks and immediately
+        before its sole tap. Never mint a newly observed optional row at the
+        end: it must have survived the source stability/pending-key checks.
+        """
+        old = self.last
+        guard(old is not None and self.waiting == key and ob.kind == "song"
+              and old.geometry == ob.geometry and old.slot == ob.slot
+              and old.levels == tuple(ob.levels), "key witness selection changed")
+        def retained(name):
+            previous, current = getattr(old,name,None), getattr(ob,name,None)
+            check = getattr(previous,"same_position",None)
+            return current if check and check(current) else None
+        selected = getattr(old.sig,"row",None)
+        art = getattr(selected,"same_art",None)
+        source = replace(Point.from_observation(ob, old.variant_anchor),
+                         adjacent_above=retained("adjacent_above"),
+                         adjacent_below=retained("adjacent_below"),
+                         adjacent_two_below=retained("adjacent_two_below"),
+                         row_stable=bool(old.row_stable and art and art(getattr(ob.sig,"row",None))),
+                         tracking_identity=old.tracking_identity)
+        self._arrow_witness = _ArrowWitness(key,source,generation,sequence,at,
+                                            valid=bool(temporal))
+
+    def arrival_fresh(self, *, generation, sequence, at, after):
+        """Verify a post-completion token without consuming a cached probe."""
+        w = self._arrow_witness
+        if w is None:
+            return False
+        guard(generation == w.generation and type(sequence) is int and isfinite(at),
+              "arrival source/generation changed")
+        if sequence == w.sequence:
+            guard(at == w.at,"cached pre-key acquisition identity changed")
+            return False
+        guard(sequence > w.sequence and at > w.at,"arrival acquisition identity/time regressed")
+        # A sender can publish during key-down/hold/release. Those samples
+        # are not post-completion evidence, even if still fresh when read.
+        return at > after
+
+    def observe_arrival(self, ob, *, generation, sequence, at, after, identity=None, origin=False):
+        """Pin only the first eligible post-key observation, not a late match."""
+        w = self._arrow_witness
+        if w is None or not self.arrival_fresh(generation=generation,sequence=sequence,
+                                               at=at,after=after):
+            return
+        if w.arrived:
+            if w.first is None or not w.valid:
+                return
+            first = w.first
+            w.valid &= bool(identity is not None and identity == w.identity
+                            and ob.kind=="song" and ob.sig is not None
+                            and ob.geometry==first.geometry and ob.slot==first.slot
+                            and tuple(ob.levels)==first.levels
+                            and _nontext_support(first.sig,ob.sig))
+            if not w.valid:
+                return
+            if w.key=="DOWN":
+                # Every latest publication through the independent tracker
+                # must retain the initial selected-row art and upper row.
+                actual_row = getattr(first.sig,"row",None)
+                art = getattr(actual_row,"same_art",None)
+                above = getattr(first.adjacent_above,"same_position",None)
+                w.valid &= bool(art and art(getattr(ob.sig,"row",None))
+                                and above and above(getattr(ob,"adjacent_above",None)))
+            else:
+                for name in ("adjacent_above","adjacent_below"):
+                    a,b = getattr(first,name,None),getattr(ob,name,None)
+                    check = getattr(a,"same_position",None)
+                    if (self._compare_row(a,b) == "contradiction"
+                            or name in w.horizontal_rows and not (check and check(b))):
+                        w.valid = False
+            return
+        if ob.kind != "song" or ob.sig is None:
+            return
+        if at-w.at > .40:
+            w.arrived = True
+            return
+        source = w.source
+        first = Point.from_observation(ob)
+        if w.key == "DOWN":
+            # Do not consume the first destination witness on a genuine
+            # unchanged source publication while the arrow is taking effect.
+            old_row = getattr(source.sig,"row",None)
+            current = getattr(first.sig,"row",None)
+            old_cmp = self._compare_row(old_row,current,tracked=True)
+            if (first.slot == source.slot and first.levels == source.levels
+                    and first.geometry == source.geometry and old_cmp == "match"
+                    and getattr(source.sig,"transition_song_matches",lambda _:False)(first.sig)):
+                return
+        else:
+            expected = source.slot + (1 if w.key == self.up else -1)
+            if first.slot == source.slot:
+                return
+            if first.slot != expected or source.levels != first.levels:
+                w.arrived = True
+                return
+        w.arrived = True
+        if first.geometry != source.geometry:
+            return
+        if w.key == "DOWN":
+            # These early row observations are independently measured and
+            # may veto a skip even without a later authorized new track.
+            current = getattr(first.sig,"row",None)
+            selected = getattr(source.sig,"row",None) if source.row_stable else None
+            w.rows = {
+                "expected": self._compare_row(source.adjacent_below,current,tracked=True),
+                "above": self._compare_row(selected,first.adjacent_above,tracked=True),
+                "two_below": self._compare_row(source.adjacent_two_below,current,tracked=True),
+                "skip_above": self._compare_row(source.adjacent_below,first.adjacent_above),
+            }
+        if (not origin or identity is None or identity in self._used_tracking_identities
+                or identity == source.tracking_identity or source.variant_anchor):
+            return
+        w.first, w.identity = first,identity
+        if w.key != "DOWN":
+            compare = getattr(source.sig,"transition_song_matches",None)
+            # Independent panes, correct semantic slot/level list, and no
+            # known surrounding-row contradiction. Difficulty-specific art
+            # is allowed to change on a horizontal move, as before.
+            row_checks = {name:self._compare_row(getattr(source,name),getattr(first,name))
+                          for name in ("adjacent_above","adjacent_below")}
+            # A new bridge is stronger than ordinary same_song: demand at
+            # least one independently retained surrounding row. If no row
+            # can be measured, the original direct comparison is still
+            # available, but cannot certify a historical lineage.
+            w.horizontal_rows = tuple(name for name,v in row_checks.items() if v=="match")
+            w.horizontal = bool(compare and compare(first.sig) and w.horizontal_rows
+                                and "contradiction" not in row_checks.values())
+
+    def _arrival_link(self, point):
+        w = self._arrow_witness
+        if (w is None or not w.valid or not w.arrived or w.first is None or w.identity is None
+                or point.tracking_identity != w.identity
+                or point.variant_anchor or w.source.variant_anchor
+                or point.geometry != w.first.geometry or point.slot != w.first.slot
+                or point.levels != w.first.levels
+                or not _nontext_support(w.first.sig,point.sig)):
+            return None
+        # The same new track was independently ready at Route.step. A
+        # selected row witness and its upper neighbor must also survive from
+        # their first frame through the current actual crop for DOWN.
+        if w.key != "DOWN":
+            if not w.horizontal_rows or not all(
+                    getattr(w.first,name).same_position(getattr(point,name))
+                    for name in w.horizontal_rows):
+                return None
+        if w.key == "DOWN":
+            first_row = getattr(w.first.sig,"row",None)
+            current = getattr(point.sig,"row",None)
+            art = getattr(first_row,"same_art",None)
+            above = getattr(w.first.adjacent_above,"same_position",None)
+            if not (point.row_stable and art and art(current)
+                    and above and above(point.adjacent_above)):
+                return None
+        return w
+
     def _assess_down_transition(self, point, *, tracked=False):
         """Compare independently stable rows; the result cannot authorize a key.
 
@@ -282,10 +465,39 @@ class Route:
         above = self._compare_row(source, point.adjacent_above, tracked=tracked)
         two_below = self._compare_row(old.adjacent_two_below, current, tracked=tracked)
         skip_above = self._compare_row(old.adjacent_below, point.adjacent_above)
+        # Fill only unverified comparisons with an independent early match;
+        # never erase a current contradiction or a competing skip witness.
+        link = self._arrival_link(point)
+        early_rows = getattr(self._arrow_witness,"rows",None) or {}
+        self._arrival_skip = (early_rows.get("two_below")==early_rows.get("skip_above")=="match")
+        late_rows = {"expected":expected,"above":above,"two_below":two_below,"skip_above":skip_above}
+        self._arrival_conflict = (
+            early_rows.get("expected") == "contradiction" or early_rows.get("above") == "contradiction"
+            or any({early_rows.get(name),late}=={"match","contradiction"}
+                   for name,late in late_rows.items()))
+        # A coherent early skip pair is an independent negative witness,
+        # never downgraded by later uncertain/contradicting comparisons.
+        if link is not None and link.key == "DOWN" and link.rows:
+            def corroborate(late, name):
+                early = link.rows[name]
+                if early == "contradiction" or late == "contradiction":
+                    return "contradiction"
+                return "match" if early=="match" or late=="match" else "unverified"
+            expected = corroborate(expected,"expected")
+            above = corroborate(above,"above")
+            two_below = corroborate(two_below,"two_below")
+            skip_above = corroborate(skip_above,"skip_above")
         self.adjacency_detail = {"expected": expected, "above": above,
                                  "two_below": two_below, "skip_above": skip_above}
-        if expected == "contradiction" and two_below == skip_above == "match":
-            self.adjacency_outcome = "verified_skip"
+        if two_below == skip_above == "match":
+            # Two independently observed row matches are positive skip
+            # evidence even if the expected row cannot be contradicted.
+            # Competing one-row matches make the destination ambiguous,
+            # not a verified one-row move.
+            if expected == "contradiction" and above != "match":
+                self.adjacency_outcome = "verified_skip"
+            else:
+                self.adjacency_outcome = "suspected_skip"
         elif expected == "contradiction" or above == "contradiction":
             self.adjacency_outcome = "contradiction"
         elif expected == above == "match":
@@ -331,6 +543,7 @@ class Route:
             point = replace(point, adjacent_below=None, adjacent_two_below=None)
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
+        link = self._arrival_link(point)
         # Reuse of an old track after an arrow is never a new selection.
         # The old pixels may remain during animation, but metadata must not
         # change under the same track ID.
@@ -373,12 +586,24 @@ class Route:
                 ordinary_different = different
                 adjacent = self.last.adjacent_below
                 self._assess_down_transition(point,tracked=tracked)
+                if self._arrival_skip:
+                    if self.adjacency_outcome != "verified_skip":
+                        self.adjacency_outcome = "suspected_skip"
+                    raise Halt("song change uncertain; early adjacent rows show a possible two-row skip")
+                if self._arrival_conflict:
+                    self.adjacency_outcome = "contradiction"
+                    raise Halt("song change uncertain; first and final row evidence conflict")
+                linked_row = bool(link and link.key=="DOWN" and link.rows
+                                  and link.rows["expected"] == link.rows["above"] == "match"
+                                  and self.adjacency_detail["expected"] == self.adjacency_detail["above"] == "match")
                 # Known row contradictions override the ordinary two-title
                 # path. Missing or inconclusive evidence is not a conflict.
-                guard(self.adjacency_outcome not in ("verified_skip", "contradiction"),
+                guard(self.adjacency_outcome not in ("verified_skip", "suspected_skip", "contradiction"),
                       "song change uncertain; next song does not match the previous adjacent row"
-                      + ("; verified two-row skip" if self.adjacency_outcome == "verified_skip"
-                         else "; observed row contradiction"))
+                      + ({"verified_skip": "; verified two-row skip",
+                          "suspected_skip": "; suspected two-row skip or competing rows",
+                          "contradiction": "; observed row contradiction"}.get(
+                              self.adjacency_outcome, "")))
                 if not different:
                     # Clipping alone is not measured motion, but absence of
                     # motion alone is not proof of song change. The narrow
@@ -393,7 +618,7 @@ class Route:
                     check = getattr(adjacent, "clipped_transition_reason", None)
                     pinned = stationary and getattr(self, "_last_titles_stationary", False)
                     if not detail and (pinned or tracked) and check is not None:
-                        reason = check(self.last.sig, point.sig, tracked=tracked)
+                        reason = check(self.last.sig, point.sig, tracked=tracked, linked_row=linked_row)
                         different = reason is None
                         if reason:
                             detail.append(reason)
@@ -421,7 +646,7 @@ class Route:
                 elif not ordinary_different:
                     # Clipped-title proof requires a matching row, not merely
                     # the absence of a contradiction.
-                    guard(adjacent is not None and adjacent.same_song(point.sig, tracked=tracked)
+                    guard(adjacent is not None and (linked_row or adjacent.same_song(point.sig, tracked=tracked))
                           and point.row_stable,
                           "next song does not match the previous adjacent row")
                     self.adjacency_unverified = self.adjacency_outcome != "verified_one_row"
@@ -429,6 +654,7 @@ class Route:
                     self.adjacency_unverified = self.adjacency_outcome != "verified_one_row"
             self.starts.append(point)
             self.visited = {}
+            self._lineage_complete = not point.variant_anchor
             self._last_title_motion = title_motion
         else:
             expected = self.last.slot + (1 if action == self.up else -1)
@@ -445,6 +671,9 @@ class Route:
             if not same_song and tracked:
                 compare = getattr(self.last.sig, "tracked_song_matches", None)
                 same_song = bool(compare and compare(point.sig))
+            bridged = bool(link and link.key==action and link.horizontal)
+            same_song = same_song or bridged
+            self._lineage_complete &= bridged and not (self.last.variant_anchor or point.variant_anchor)
             crossing = self._crossing_anchors(point, action)
             if not same_song or crossing:
                 # A configured, already verified crossing cannot silently
@@ -463,6 +692,16 @@ class Route:
                             and compare and compare(point.sig)
                             and previous.geometry == point.geometry
                             and previous.slot == point.slot and previous.levels == point.levels)
+                if not returned and self._lineage_complete:
+                    # Every edge since the first saved slot has independently
+                    # matched all three text panes across the actual key.
+                    # Retain the historic chart's image, all level/slot
+                    # evidence and geometry checks; only its stale phase
+                    # comparison is supplied by the verified chain.
+                    returned = (not previous.variant_anchor and not point.variant_anchor
+                                and previous.geometry==point.geometry
+                                and previous.slot==point.slot and previous.levels==point.levels
+                                and _nontext_support(previous.sig,point.sig))
                 if not returned:
                     # The prior slot's track is historic only; recheck the
                     # actual chart, never reuse its tracking identity.
@@ -482,6 +721,7 @@ class Route:
         else:
             key = "DOWN"
         self.waiting, self.last = key, point
+        self._arrow_witness = None
         if point.tracking_identity is not None:
             self._used_tracking_identities.append(point.tracking_identity)
         self._last_titles_stationary = stationary
