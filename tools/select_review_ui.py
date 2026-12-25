@@ -1,0 +1,1043 @@
+"""Local PySide6 reviewer. No network, application runtime or registration calls.
+
+Only the current group and selected capture load images. The session owns all
+approval and write validation; widgets never construct PR1 decisions directly.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from hashlib import sha256
+from html import escape
+from contextlib import contextmanager
+
+from tools.select_propose import SIZES, MAX_PNG_BYTES, MAX_JSON_BYTES, safe_path, read_bytes, decode_png
+from tools.select_capture import capture_digest
+
+SLOTS = ("nov", "adv", "exh", "APPEND")
+FILTERS = (
+    ("すべて", ""), ("未処理", "unprocessed"), ("右欄未照合・要目視確認", "right_unverified"),
+    ("保留", "review"), ("無効", "invalid"), ("矛盾", "conflict"),
+    ("近似・競合", "near"), ("既知例外", "exception"), ("未登録", "unregistered"),
+    ("直接", "direct"), ("推定", "inferred"), ("訂正済み", "corrected"),
+)
+
+
+def safe_tooltip(value):
+    return '<qt>' + escape(str(value)).replace('\n', '<br>') + '</qt>'
+
+
+def slot_label(slot):
+    return "第4枠" if slot == "APPEND" else slot.upper() if slot in SLOTS else "枠未確定"
+
+
+def capture_order(rows, session=None):
+    def order(row):
+        slot = effective_slot(session, row) if session is not None else row.get("slot")
+        return (SLOTS.index(slot) if slot in SLOTS else len(SLOTS), row["source"])
+    return sorted(rows, key=order)
+
+
+def effective_slot(session, row):
+    """Current chart assignment takes precedence over the observed crop."""
+    chart = session.inputs.charts.get(session.effective_key(row["source"]))
+    return chart["slot"] if chart is not None else row.get("slot")
+
+
+def slot_comparison(session, full_rows, visible_rows):
+    """Four-slot display model independent of Qt.
+
+    Keep full group membership, actual catalogue slots, and filtered
+    visibility separate. Unknown groups do not establish chart existence.
+    Only the visible subset can be used by the thumbnail navigation.
+    """
+    full_rows = list(full_rows)
+    visible_sources = {row["source"] for row in visible_rows}
+    assigned = [session.inputs.charts.get(session.effective_key(row["source"]))
+                for row in full_rows]
+    songs = {chart["song"] for chart in assigned if chart is not None}
+    known_song = next(iter(songs)) if len(songs) == 1 and all(assigned) else None
+    real_slots = {chart["slot"] for chart in session.inputs.charts.values()
+                  if known_song is not None and chart["song"] == known_song}
+    result = {}
+    for slot in SLOTS:
+        members = [row for row in full_rows if effective_slot(session, row) == slot]
+        visible = [row for row in members if row["source"] in visible_sources]
+        if known_song is None:
+            state = "unknown"
+            label = "枠未確定"
+        elif slot not in real_slots:
+            state = "not_available"
+            label = "譜面なし"
+        elif not members:
+            state = "not_captured"
+            label = "未撮影"
+        elif not visible:
+            state = "filtered"
+            label = "撮影済み・絞り込み対象外"
+        else:
+            state = "visible"
+            label = "撮影済み"
+        result[slot] = {"state": state, "label": label, "total": len(members),
+                        "visible": visible}
+    return result
+
+
+def detail_decision_label(decision, warnings):
+    names = {"approved": "承認済み", "pending": "保留", "rejected": "却下",
+             "example": "追加見本", "reshoot": "再撮影"}
+    state = "要再確認" if decision.get("recheck") else names.get(decision.get("status"), "未承認")
+    warning = "警告: " + " / ".join(warnings) if warnings else "警告なし"
+    return f"{warning}（{state}）"
+
+
+def visible_checked(rows, checked):
+    """Only explicitly checked rows of the current, filtered group."""
+    return [r["source"] for r in rows if r["source"] in checked]
+
+
+def chart_label(charts, key, master=None):
+    chart = charts.get(key)
+    if chart is None:
+        return "未割当"
+    author = ""
+    if master is not None:
+        title_row = master["titles"].get(chart["song"], ())
+        if len(title_row) > 1 and title_row[1]:
+            author = f" / {title_row[1]}"
+    return f"{chart['title']}{author} / {slot_label(chart['slot'])} Lv.{chart['level']} / {chart['song']} / {key}"
+
+
+def chart_search(charts, query, slot=None, master=None):
+    words = str(query).casefold().split()
+    return sorted((key for key, chart in charts.items()
+                   if (not slot or chart["slot"] == slot)
+                   and all(word in chart_label(charts, key, master).casefold() for word in words)),
+                  key=lambda key: (charts[key]["title"], charts[key]["song"],
+                                   SLOTS.index(charts[key]["slot"]), key))
+
+
+def group_label(rows, session):
+    keys = [session.effective_key(row["source"]) for row in rows]
+    labels = sorted({session.inputs.charts[k]["title"] + " [" + session.inputs.charts[k]["song"] + "]"
+                     for k in keys if k in session.inputs.charts})
+    warning_rows = sum(bool(session.warnings(row["source"])) for row in rows)
+    badges = sum(row.get("right_check", {}).get("visual_review_required") is True for row in rows)
+    return ((" / ".join(labels) or "曲未確定") + f" — 撮影{len(rows)}件、警告{warning_rows}件"
+            + (f"、右欄要目視{badges}件" if badges else ""))
+
+
+def _capture_folder(inputs, row):
+    relative = Path(row['source'])
+    if relative.is_absolute() or relative.drive or '..' in relative.parts or '\\' in row['source']:
+        raise ValueError('不正な撮影パス')
+    folder = safe_path(inputs.root / relative)
+    if inputs.root not in folder.parents or not folder.is_dir():
+        raise ValueError('撮影範囲外')
+    return folder
+
+
+def image_bytes(inputs, row, name):
+    """Return only a validated, allowed crop, not a report-controlled URI."""
+    if name not in SIZES or name not in row.get("available_images", ()):
+        raise ValueError("画像なし")
+    # Source names are validated by the session. Recheck the path at display
+    # time as well: never follow a symlink/junction to another location.
+    path = _capture_folder(inputs, row) / name
+    payload = read_bytes(path, MAX_PNG_BYTES)
+    decode_png(payload, SIZES[name])
+    return payload
+
+
+def approval_images(inputs, row):
+    """Verify the actual bytes shown in the positive confirmation dialog.
+
+    Do not enable approval if a capture has changed since proposal verification.
+    The core still revalidates ALL inputs immediately before export.
+    """
+    folder = _capture_folder(inputs, row)
+    images = {}
+    def named_bytes():
+        for path in sorted(folder.glob("*.png")):
+            data = read_bytes(path, MAX_PNG_BYTES)
+            if path.name in SIZES:
+                decode_png(data, SIZES[path.name])
+                images[path.name] = data
+            yield path.name, data
+    if capture_digest(named_bytes()) != row.get("digest") or set(images) != set(SIZES):
+        raise ValueError("撮影原本の変更または画像欠落。仮提案を再生成してください")
+    meta = folder / "meta.json"
+    meta_hash = sha256(read_bytes(meta, MAX_JSON_BYTES)).hexdigest() if meta.exists() or meta.is_symlink() else None
+    if meta_hash != row.get("meta_sha256"):
+        raise ValueError("撮影metaの変更。仮提案を再生成してください")
+    return images
+
+
+def run_ui(session):
+    """Windows UI entry point. Import Qt only when explicitly launched."""
+    from PySide6.QtCore import Qt, QTimer, QAbstractTableModel, QModelIndex
+    from PySide6.QtGui import QPixmap, QShortcut, QKeySequence
+    from PySide6.QtWidgets import (
+        QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
+        QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
+        QLineEdit, QListWidget, QMessageBox, QPushButton,
+        QScrollArea, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
+        QTextEdit, QVBoxLayout, QWidget,
+    )
+
+    def describe(key):
+        return chart_label(session.inputs.charts, key, session.inputs.master)
+
+    def label(value="", wrap=True):
+        item = QLabel(str(value))
+        # Never let song titles, paths or reason text be interpreted as HTML.
+        item.setTextFormat(Qt.TextFormat.PlainText)
+        item.setWordWrap(wrap)
+        return item
+
+    def document(obj):
+        box = QTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText(json.dumps(obj, ensure_ascii=False, indent=2))
+        return box
+
+    def error(parent, exc):
+        dialog = QMessageBox(parent)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("処理を中止しました")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(str(exc))
+        dialog.exec()
+
+    def confirmation(parent, title, body, *, checkbox=None, comparison_rows=()):
+        """Require a fresh positive confirmation, never a preselected default."""
+        dialog = QDialog(parent)
+        dialog.setWindowTitle(title)
+        dialog.resize(1260 if comparison_rows else 720, 840 if comparison_rows else 520)
+        layout = QVBoxLayout(dialog)
+        if comparison_rows:
+            # At most four distinct chart representatives in a batch, plus
+            # one-capture manual confirmation. Show exact verified bytes here.
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            panel = QWidget()
+            columns = QHBoxLayout(panel)
+            for row, key in comparison_rows:
+                data = approval_images(session.inputs, row)
+                col = QVBoxLayout()
+                col.addWidget(label(describe(key)))
+                col.addWidget(label(row["source"]))
+                for name, content in data.items():
+                    image = QPixmap()
+                    if not image.loadFromData(content, "PNG"):
+                        raise ValueError("承認対象画像の表示に失敗しました")
+                    view = QLabel()
+                    width = 240 if name == "jacket.png" else 290
+                    view.setPixmap(image.scaledToWidth(min(width, image.width()),
+                                                       Qt.TransformationMode.SmoothTransformation))
+                    view.setToolTip(name)
+                    col.addWidget(label(name, False))
+                    col.addWidget(view)
+                col.addStretch()
+                columns.addLayout(col, 1)
+            scroll.setWidget(panel)
+            layout.addWidget(scroll, 3)
+        box = QTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText(body)
+        layout.addWidget(box, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        if checkbox:
+            checked = QCheckBox(checkbox)
+            layout.addWidget(checked)
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+            checked.toggled.connect(buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled)
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    @contextmanager
+    def busy(widget, text):
+        # Full PR4 recalculation can take minutes for thousands of captures.
+        # Make the blocked local operation explicit without processing nested
+        # UI events or allowing another approval while verification is running.
+        old = widget.text()
+        widget.setText(text)
+        widget.repaint()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            yield
+        finally:
+            QApplication.restoreOverrideCursor()
+            widget.setText(old)
+            widget.repaint()
+
+    def pixmap(row, name):
+        result = QPixmap()
+        result.loadFromData(image_bytes(session.inputs, row, name), "PNG")
+        if result.isNull():
+            raise ValueError("画像を表示できません")
+        return result
+
+    class ChartPicker(QDialog):
+        def __init__(self, parent, key=None):
+            super().__init__(parent)
+            self.setWindowTitle("実在する曲・譜面を選択")
+            self.resize(940, 580)
+            self.key = None
+            self.keys = []
+            layout = QVBoxLayout(self)
+            self.query = QLineEdit()
+            self.query.setPlaceholderText("曲名 / アーティスト / 曲キー / 譜面キー（空白でAND検索）")
+            self.slot = QComboBox()
+            self.slot.addItem("全枠", None)
+            for value in SLOTS:
+                self.slot.addItem(slot_label(value), value)
+            layout.addWidget(self.query)
+            layout.addWidget(self.slot)
+            self.table = QListWidget()
+            self.table.setWordWrap(True)
+            self.table.setUniformItemSizes(False)
+            layout.addWidget(self.table)
+            self.info = label("正しい譜面を選択してください。未撮影の別枠は承認しません。")
+            layout.addWidget(self.info)
+            self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                           QDialogButtonBox.StandardButton.Cancel)
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+            self.buttons.accepted.connect(self.accept_selected)
+            self.buttons.rejected.connect(self.reject)
+            layout.addWidget(self.buttons)
+            self.timer = QTimer(self)
+            self.timer.setInterval(150)
+            self.timer.setSingleShot(True)
+            self.timer.timeout.connect(self.refresh)
+            self.query.textChanged.connect(self.query_changed)
+            self.slot.currentIndexChanged.connect(lambda _: self.refresh())
+            self.table.currentRowChanged.connect(self.select)
+            self.table.itemDoubleClicked.connect(lambda _: self.accept_selected())
+            if key is not None:
+                self.query.setText(key)
+            self.refresh()
+
+        def query_changed(self, _):
+            # A debounced search must not retain a prior confirmed selection.
+            self.key = None
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+            self.table.setEnabled(False)
+            self.timer.start()
+
+        def refresh(self):
+            self.timer.stop()
+            self.key = None
+            self.table.setEnabled(True)
+            self.keys = chart_search(session.inputs.charts, self.query.text(), self.slot.currentData(), session.inputs.master)
+            self.table.clear()
+            # No image or widget per item; an explicit search over the master.
+            self.table.addItems([describe(k) for k in self.keys])
+            self.info.setText(f"検索結果 {len(self.keys)}譜面。正しい曲・枠を選択してください。")
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+
+        def select(self, row):
+            self.key = self.keys[row] if 0 <= row < len(self.keys) else None
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.key is not None)
+            if self.key:
+                self.info.setText(describe(self.key))
+
+        def accept_selected(self):
+            if self.key is not None:
+                self.accept()
+
+    class LedgerModel(QAbstractTableModel):
+        fields = ("title", "song", "slot", "level", "capture_count", "proposal_count",
+                  "human_checked_count", "approved_count", "exported_count", "status", "reason")
+
+        def __init__(self, ledger, entries, parent=None):
+            super().__init__(parent)
+            self.ledger = ledger
+            self.entries = entries
+
+        def rowCount(self, parent=QModelIndex()):
+            return 0 if parent.isValid() else len(self.entries)
+
+        def columnCount(self, parent=QModelIndex()):
+            return 0 if parent.isValid() else len(self.fields)
+
+        def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+            if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+                return ("曲名", "曲キー", "枠", "Lv", "撮影", "仮提案", "目視判断", "通常承認", "書出", "登録・対応", "理由")[section]
+            return None
+
+        def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+            if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+                return None
+            k, row = self.entries[index.row()]
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return safe_tooltip(k + "\n" + json.dumps(row, ensure_ascii=False, indent=2))
+            field = self.fields[index.column()]
+            value = row.get(field, session.inputs.charts.get(k, {}).get(field, ""))
+            if field == "slot":
+                return slot_label(value)
+            if field == "status":
+                return str(row.get("coverage", value))
+            if field == "reason":
+                return " / ".join(row.get("missing_reasons", [])) or str(value)
+            return str(value)
+
+    class Reviewer(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("選曲ジャケット確認・訂正 — ローカル作業のみ")
+            self.resize(1450, 960)
+            self.checked = set()
+            self.group_rows = []
+            self.groups = {}
+            self.row_by_source = {row["source"]: row for row in session.inputs.rows}
+            self.row = None
+            self.changed = False
+            self.refreshing = False
+            self.group = None
+            root_layout = QVBoxLayout(self)
+            self.summary = label()
+            root_layout.addWidget(self.summary)
+            controls = QHBoxLayout()
+            self.priority = QCheckBox("要確認のみ（保留・無効・右欄要目視）")
+            self.priority.setChecked(True)
+            self.filter = QComboBox()
+            for caption, value in FILTERS:
+                self.filter.addItem(caption, value)
+            self.search = QLineEdit()
+            self.search.setPlaceholderText("曲名・曲キー・譜面キー・撮影元の検索")
+            controls.addWidget(self.priority)
+            controls.addWidget(self.filter)
+            controls.addWidget(self.search, 1)
+            next_button = QPushButton("次の未処理 (Ctrl+N)")
+            next_button.clicked.connect(self.next_unprocessed)
+            controls.addWidget(next_button)
+            root_layout.addLayout(controls)
+
+            splitter = QSplitter()
+            self.group_list = QListWidget()
+            self.group_list.setWordWrap(True)
+            splitter.addWidget(self.group_list)
+            middle = QWidget()
+            group_layout = QVBoxLayout(middle)
+            self.group_title = label()
+            group_layout.addWidget(self.group_title)
+            # Four representative slots visible side by side. Only the current
+            # group is decoded, and never more than four thumbnails here.
+            self.slot_widgets = {}
+            slot_strip = QHBoxLayout()
+            for slot in SLOTS:
+                panel = QVBoxLayout()
+                caption = label(slot_label(slot))
+                thumb = QPushButton("未撮影")
+                thumb.setMinimumHeight(120)
+                thumb.clicked.connect(lambda _=False, s=slot: self.focus_slot(s))
+                panel.addWidget(caption)
+                panel.addWidget(thumb)
+                slot_strip.addLayout(panel, 1)
+                self.slot_widgets[slot] = (caption, thumb)
+            group_layout.addLayout(slot_strip)
+            self.captures = QTableWidget(0, 4)
+            self.captures.setHorizontalHeaderLabels(("承認対象", "撮影・枠", "現在の曲・状態", "警告"))
+            self.captures.horizontalHeader().setStretchLastSection(True)
+            self.captures.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            self.captures.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.captures.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            group_layout.addWidget(self.captures)
+            group_layout.addWidget(label("一括承認の対象は、現在表示中のグループで手動チェックした撮影だけです。"
+                                         "同じ枠の複数撮影は代表を選び、残りは追加見本として扱います。"))
+            batch = QPushButton("チェックした通常画像を一括承認…")
+            batch.clicked.connect(self.batch)
+            group_layout.addWidget(batch)
+            splitter.addWidget(middle)
+            detail_panel = QWidget()
+            detail_layout = QVBoxLayout(detail_panel)
+            self.detail_title = label("撮影を選択")
+            detail_layout.addWidget(self.detail_title)
+            self.detail_scroll = QScrollArea()
+            self.detail_scroll.setWidgetResizable(True)
+            detail_layout.addWidget(self.detail_scroll, 1)
+            self.details = document({})
+            self.details.setMinimumHeight(180)
+            detail_layout.addWidget(self.details)
+            self.evidence = QComboBox()
+            self.evidence.addItem("直接根拠なし", None)
+            detail_layout.addWidget(self.evidence)
+            open_evidence = QPushButton("推定元の直接撮影を原寸で確認…")
+            open_evidence.clicked.connect(self.show_evidence)
+            detail_layout.addWidget(open_evidence)
+            actions = QGridLayout()
+            buttons = [
+                ("曲・枠を訂正…", self.correct), ("個別の通常承認…", self.approve_one),
+                ("保留", lambda: self.mark("pending")), ("却下…", lambda: self.mark("rejected")),
+                ("再撮影…", lambda: self.mark("reshoot")), ("追加見本…", lambda: self.mark("example")),
+            ]
+            for index, (title, callback) in enumerate(buttons):
+                b = QPushButton(title)
+                b.clicked.connect(callback)
+                actions.addWidget(b, index // 2, index % 2)
+            detail_layout.addLayout(actions)
+            splitter.addWidget(detail_panel)
+            splitter.setSizes([270, 580, 600])
+            root_layout.addWidget(splitter, 1)
+
+            footer = QHBoxLayout()
+            for title, callback in (("下書き保存 (Ctrl+S)", self.save),
+                                    ("承認結果を書き出す…", self.export),
+                                    ("難易度別台帳…", self.show_ledger)):
+                b = QPushButton(title)
+                b.clicked.connect(callback)
+                footer.addWidget(b)
+            self.status = label("未承認から開始します。登録は別操作です。")
+            footer.addWidget(self.status, 1)
+            root_layout.addLayout(footer)
+
+            self.query_timer = QTimer(self)
+            self.query_timer.setInterval(150)
+            self.query_timer.setSingleShot(True)
+            self.query_timer.timeout.connect(self.refresh)
+            self.search.textChanged.connect(self.query_changed)
+            self.priority.toggled.connect(lambda _: self.refresh())
+            self.filter.currentIndexChanged.connect(lambda _: self.refresh())
+            self.group_list.currentRowChanged.connect(self.select_group)
+            self.captures.currentCellChanged.connect(lambda row, *_: self.select_capture(row))
+            self.captures.itemChanged.connect(self.check_item)
+            self.shortcuts = []
+            for key, callback in (("Ctrl+S", self.save), ("Ctrl+N", self.next_unprocessed),
+                                  ("Ctrl+Right", lambda: self.move_capture(1)),
+                                  ("Ctrl+Left", lambda: self.move_capture(-1))):
+                shortcut = QShortcut(QKeySequence(key), self)
+                shortcut.activated.connect(callback)
+                self.shortcuts.append(shortcut)
+            self.refresh()
+
+        def query_changed(self, _):
+            # Invalidate the explicit selection immediately, not only when
+            # the delayed filter refresh reaches the model.
+            self.checked.clear()
+            self.query_timer.start()
+
+        def refresh(self):
+            self.query_timer.stop()
+            previous_group, previous_source = self.group, self.row["source"] if self.row else None
+            self.refreshing = True
+            self.checked.clear()
+            try:
+                # Build unfiltered current groups after every reassignment;
+                # the filtered rows alone cannot tell if a slot was captured.
+                self.full_groups = session.groups()
+                self.groups = session.groups(priority=self.priority.isChecked(),
+                                             query=self.search.text(), filter_name=self.filter.currentData())
+                self.group_ids = list(self.groups)
+                self.group_list.clear()
+                self.group_list.addItems([group_label(self.groups[group], session) for group in self.group_ids])
+                if self.group_ids:
+                    # Keep same group when possible; for reassignment find its
+                    # newly effective group without assuming report grouping.
+                    target = next((i for i, g in enumerate(self.group_ids)
+                                   if any(r["source"] == previous_source for r in self.groups[g])),
+                                  self.group_ids.index(previous_group) if previous_group in self.group_ids else 0)
+                    self.group_list.setCurrentRow(target)
+                else:
+                    self.group = None
+            finally:
+                self.refreshing = False
+            self.select_group(self.group_list.currentRow(), previous_source)
+            rows = session.inputs.rows
+            review = [r for r in rows if r["status"] in ("review", "invalid")]
+            badges = [r for r in rows if r.get("right_check", {}).get("visual_review_required") is True]
+            priority = {r["source"] for r in review + badges}
+            priority_groups = {r.get("group_id") or r["source"] for r in rows if r["source"] in priority}
+            self.summary.setText(f"全撮影 {len(rows)} / 保留・無効 {len(review)} / 右欄要目視 {len(badges)} / "
+                                 f"重複なし要確認 {len(priority)}件・元提案{len(priority_groups)}グループ / "
+                                 f"現在表示 {sum(map(len, self.groups.values()))}件・{len(self.groups)}グループ / "
+                                 f"マスタ {len(session.inputs.master['titles'])}曲・{len(session.inputs.charts)}譜面")
+
+        def select_group(self, index, preferred=None):
+            if self.refreshing:
+                return
+            self.checked.clear()  # group switches never carry check marks
+            self.group = self.group_ids[index] if 0 <= index < len(self.group_ids) else None
+            self.group_rows = capture_order(self.groups.get(self.group, ()), session)
+            full_rows = self.full_groups.get(self.group, ())
+            self.group_title.setText(group_label(full_rows, session) +
+                                     f" / 表示{len(self.group_rows)}件")
+            self.slot_comparison = slot_comparison(session, full_rows, self.group_rows)
+            self.refreshing = True
+            try:
+                self.captures.setRowCount(len(self.group_rows))
+                for i, row in enumerate(self.group_rows):
+                    source = row["source"]
+                    check = QTableWidgetItem()
+                    check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                    check.setCheckState(Qt.CheckState.Unchecked)
+                    self.captures.setItem(i, 0, check)
+                    decision = session.decisions.get(source, {})
+                    fields = [f"{slot_label(effective_slot(session, row))} / {source}",
+                              describe(session.effective_key(source)) + "\n" +
+                              str(decision.get("status", "未処理")),
+                              " / ".join(session.warnings(source))]
+                    for column, value in enumerate(fields, 1):
+                        item = QTableWidgetItem(value)
+                        item.setToolTip(safe_tooltip(value))
+                        self.captures.setItem(i, column, item)
+                self.captures.setColumnWidth(0, 70)
+                self.captures.setColumnWidth(1, 150)
+                self.captures.setColumnWidth(2, 240)
+                # Four representative thumbnails, no all-capture image load.
+                from PySide6.QtGui import QIcon
+                from PySide6.QtCore import QSize
+                for slot, (caption, thumb) in self.slot_widgets.items():
+                    summary = self.slot_comparison[slot]
+                    rows = summary["visible"]
+                    caption.setText(f"{slot_label(slot)} (表示{len(rows)} / 撮影{summary['total']}件)")
+                    thumb.setIcon(QIcon())
+                    thumb.setToolTip(safe_tooltip(summary["label"]))
+                    thumb.setText(summary["label"] if not rows else
+                                  ("枠未確定・画像なし" if summary["state"] == "unknown" else "画像なし"))
+                    if rows:
+                        try:
+                            image = pixmap(rows[0], "jacket.png")
+                            thumb.setIcon(QIcon(image))
+                            thumb.setIconSize(QSize(110, 110))
+                            thumb.setText("枠未確定" if summary["state"] == "unknown" else "")
+                            thumb.setToolTip(safe_tooltip(rows[0]["source"] + "\n比較用先頭撮影（未選択・未承認）"))
+                        except (OSError, ValueError):
+                            pass
+                    thumb.setEnabled(bool(rows))
+                target = next((i for i, r in enumerate(self.group_rows) if r["source"] == preferred), 0)
+                if self.group_rows:
+                    self.captures.setCurrentCell(target, 1)
+            finally:
+                self.refreshing = False
+            self.select_capture(self.captures.currentRow())
+
+        def focus_slot(self, slot):
+            visible = {r["source"] for r in self.slot_comparison[slot]["visible"]}
+            for i, row in enumerate(self.group_rows):
+                if row["source"] in visible:
+                    self.captures.setCurrentCell(i, 1)
+                    return
+
+        def check_item(self, item):
+            if self.refreshing or self.query_timer.isActive() or item.column() != 0 or item.row() >= len(self.group_rows):
+                return
+            source = self.group_rows[item.row()]["source"]
+            if item.checkState() == Qt.CheckState.Checked:
+                self.checked.add(source)
+            else:
+                self.checked.discard(source)
+
+        def select_capture(self, index):
+            if self.refreshing:
+                return
+            self.row = self.group_rows[index] if 0 <= index < len(self.group_rows) else None
+            panel = QWidget()
+            images = QVBoxLayout(panel)
+            row = self.row
+            self.evidence.clear()
+            if row is None:
+                self.detail_title.setText("撮影を選択")
+                self.details.clear()
+                self.detail_scroll.setWidget(panel)
+                return
+            source = row["source"]
+            self.detail_title.setText(source + "\n" + describe(session.effective_key(source)) +
+                                      "\n" + detail_decision_label(session.decisions.get(source, {}),
+                                                                          session.warnings(source)))
+            for name, caption in (("jacket.png", "ジャケット"), ("title.png", "左曲名・アーティスト"),
+                                  ("title_right.png", "右曲名"), ("levels.png", "難易度一覧"),
+                                  ("difficulty.png", "右難易度・レベル")):
+                b = QPushButton(caption + "（クリックで原寸）")
+                try:
+                    from PySide6.QtGui import QIcon
+                    from PySide6.QtCore import QSize
+                    image = pixmap(row, name)
+                    b.setIcon(QIcon(image))
+                    b.setIconSize(QSize(min(image.width(), 384), min(image.height(), 260)))
+                    b.clicked.connect(lambda _=False, r=row, n=name: self.original(r, n))
+                except (OSError, ValueError):
+                    b.setText(caption + "（画像なし・読込不可）")
+                    b.setEnabled(False)
+                images.addWidget(b)
+            images.addStretch()
+            self.detail_scroll.setWidget(panel)
+            fields = ("status", "proposal_key", "proposal_song", "proposal_title", "slot", "levels",
+                      "right_check", "candidates", "candidate_gap", "candidate_tie", "reasons",
+                      "evidence", "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
+            self.details.setPlainText(json.dumps(
+                {"元提案": {key: row.get(key) for key in fields},
+                 "現在の判断": session.decisions.get(source, {}),
+                 "警告": session.warnings(source)}, ensure_ascii=False, indent=2))
+            for evidence in row.get("evidence", ()):
+                if evidence["source"] in self.row_by_source:
+                    self.evidence.addItem(evidence["source"], evidence["source"])
+            if self.evidence.count() == 0:
+                self.evidence.addItem("直接根拠なし", None)
+
+        def original(self, row, name=None):
+            dialog = QDialog(self)
+            dialog.setWindowTitle("撮影原寸表示")
+            dialog.resize(760, 760)
+            layout = QVBoxLayout(dialog)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            panel = QWidget()
+            images = QVBoxLayout(panel)
+            images.addWidget(label(row["source"]))
+            for n in ([name] if name else SIZES):
+                try:
+                    image = pixmap(row, n)
+                    widget = label(n, False)
+                    images.addWidget(widget)
+                    view = QLabel()
+                    view.setPixmap(image)
+                    images.addWidget(view)
+                except (OSError, ValueError) as exc:
+                    images.addWidget(label(f"{n}: {exc}"))
+            images.addStretch()
+            scroll.setWidget(panel)
+            layout.addWidget(scroll)
+            close = QPushButton("閉じる")
+            close.clicked.connect(dialog.accept)
+            layout.addWidget(close)
+            dialog.exec()
+
+        def show_evidence(self):
+            source = self.evidence.currentData()
+            if source in self.row_by_source:
+                self.original(self.row_by_source[source])
+
+        def move_capture(self, delta):
+            next_row = self.captures.currentRow() + delta
+            if 0 <= next_row < len(self.group_rows):
+                self.captures.setCurrentCell(next_row, 1)
+
+        def next_unprocessed(self):
+            current = self.row["source"] if self.row else None
+            ordered = [(g, i, r["source"]) for g in self.group_ids
+                       for i, r in enumerate(capture_order(self.groups[g], session))]
+            start = next((i + 1 for i, (_, _, s) in enumerate(ordered) if s == current), 0)
+            for group, index, source in ordered[start:] + ordered[:start]:
+                if source not in session.decisions or session.decisions[source].get("status") == "pending":
+                    self.group_list.setCurrentRow(self.group_ids.index(group))
+                    self.captures.setCurrentCell(index, 1)
+                    return
+            self.status.setText("表示範囲に次の未処理撮影はありません。")
+
+        def choose(self):
+            if self.query_timer.isActive():
+                self.status.setText('検索の更新を待って対象撮影を選択してください。')
+                return None
+            if self.row is None:
+                return None
+            picker = ChartPicker(self, session.effective_key(self.row["source"]))
+            return picker.key if picker.exec() == QDialog.DialogCode.Accepted else None
+
+        def apply_decision(self, source, key, status, **kwargs):
+            try:
+                session.decide(source, key, status, **kwargs)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error(self, exc)
+                return
+            self.changed = True
+            self.status.setText("未保存の判断があります。")
+            self.refresh()
+
+        def correct(self):
+            if self.row is None:
+                return
+            source = self.row["source"]
+            key = self.choose()
+            if key and confirmation(self, "訂正して保留にする",
+                                    "訂正元: " + describe(session.effective_key(source)) +
+                                    "\n訂正先: " + describe(key) +
+                                    "\nこの行だけを訂正します。他の枠への自動伝播・自動承認はありません。"):
+                self.apply_decision(source, key, "pending", manual=True, reason="個別に曲・枠を訂正")
+
+        def approve_one(self):
+            if self.row is None:
+                return
+            source = self.row["source"]
+            key = self.choose()
+            if not key:
+                return
+            body = ("撮影: " + source + "\n元提案: " + describe(self.row.get("proposal_key")) +
+                    "\n承認先: " + describe(key) +
+                    "\n警告: " + " / ".join(session.warnings(source)) +
+                    "\nこの撮影だけ通常承認します。競合や既知例外など解決できない警告が残る場合は中止します。")
+            try:
+                accepted = confirmation(self, "個別の通常承認", body,
+                    checkbox="画像・左右曲名・アーティスト・曲・実在枠・レベルを目視確認し、安定した通常画像だと判断した",
+                    comparison_rows=[(self.row, key)])
+            except (OSError, ValueError) as exc:
+                error(self, exc)
+                return
+            if accepted:
+                self.apply_decision(source, key, "approved", stable_normal=True, manual=True,
+                                    reason="個別に画像・曲・譜面・警告を目視確認")
+
+        def mark(self, status):
+            if self.query_timer.isActive():
+                self.status.setText('検索の更新を待って対象撮影を選択してください。')
+                return
+            if self.row is None:
+                return
+            source = self.row["source"]
+            key = session.effective_key(source)
+            if status == "pending" or confirmation(self, "判断を変更", f"{source}\n{status}\n通常承認にはしません。"):
+                self.apply_decision(source, key, status, manual=True, reason=status)
+
+        def batch(self):
+            if self.query_timer.isActive():
+                self.status.setText('検索の更新を待って対象を再チェックしてください。')
+                return
+            selected = visible_checked(self.group_rows, self.checked)
+            if not selected:
+                self.status.setText("対象撮影を明示的にチェックしてください。")
+                return
+            try:
+                preview = session.batch_preview(selected)
+                eligible = preview["eligible"]
+                if not eligible:
+                    confirmation(self, "一括承認対象なし", json.dumps(preview, ensure_ascii=False, indent=2))
+                    return
+                if not set(eligible) <= set(selected):
+                    raise ValueError("非表示または未選択の対象が含まれています")
+                if confirmation(self, "一括承認の確認",
+                                f"対象 {len(eligible)}件、除外 {len(preview['excluded'])}件\n"
+                                + json.dumps(preview, ensure_ascii=False, indent=2),
+                                checkbox="表示した対象画像・曲・譜面を比較し、すべて安定した通常画像だと確認した",
+                                comparison_rows=[(self.row_by_source[source], session.effective_key(source))
+                                                 for source in eligible]):
+                    # Pass only eligible rows from the user's checked set,
+                    # and re-evaluate inside the core before mutation.
+                    if not set(eligible) <= set(selected):
+                        raise ValueError("非表示または未選択の対象が含まれています")
+                    session.approve_batch(eligible)
+                    self.changed = True
+                    self.status.setText("承認しました（下書き未保存）。")
+                    self.refresh()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error(self, exc)
+
+        def save(self):
+            try:
+                session.save()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error(self, exc)
+                return False
+            self.changed = False
+            self.status.setText("下書き保存済み。登録ファイルは変更していません。")
+            return True
+
+        def pick_new_output(self):
+            parent = QFileDialog.getExistingDirectory(self, "新しい出力先の親ディレクトリを選択")
+            if not parent:
+                return
+            from PySide6.QtWidgets import QInputDialog
+            name, accepted = QInputDialog.getText(self, "新しい出力先", "存在しないディレクトリ名")
+            if not accepted or not name:
+                return
+            if Path(name).name != name or name in (".", "..") or "/" in name or "\\" in name or ":" in name:
+                error(self, ValueError("ディレクトリ名だけを入力してください"))
+                return
+            return Path(parent) / name
+
+        def export(self):
+            if self.changed:
+                self.status.setText("先に下書きを保存してください。")
+                return
+            out = self.pick_new_output()
+            if out is None:
+                return
+            if not confirmation(self, "PR1向け書き出し",
+                                str(out) + "\n書き出し時に原本を再検証します。登録は行いません。"
+                                "\n過去の承認を撤回するには旧作業先を保管し、新規作業先で再構築してください。"):
+                return
+            try:
+                with busy(self.status, "原本・根拠を全件再検証して出力しています…"):
+                    session.export(out)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error(self, exc)
+                return
+            self.status.setText("書き出しました。PR1の明示的な別操作が必要です。")
+
+        def show_ledger(self):
+            # The operator decides which evidence to read; merely opening
+            # the ledger never locates or modifies a registration workspace.
+            mode = QDialog(self)
+            mode.setWindowTitle("台帳の照合範囲")
+            options = QVBoxLayout(mode)
+            choice = QComboBox()
+            choice.addItem("現在の確認状態のみ（既存登録は未集計の場合あり）", "current")
+            choice.addItem("明示的な書き出しも照合", "export")
+            choice.addItem("書き出しとPR1登録結果を照合（不足分担可）", "registration")
+            options.addWidget(label("書き出し・PR1登録とは別の読み取り専用検査です。"))
+            options.addWidget(choice)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                       QDialogButtonBox.StandardButton.Cancel)
+            options.addWidget(buttons)
+            buttons.accepted.connect(mode.accept)
+            buttons.rejected.connect(mode.reject)
+            if mode.exec() != QDialog.DialogCode.Accepted:
+                return
+            exported = export_path = registration = None
+            try:
+                if choice.currentData() in ("export", "registration"):
+                    manifest, _ = QFileDialog.getOpenFileName(self, "PR5の確定出力 export.json を選択",
+                                                            "", "JSON (*.json)")
+                    if not manifest:
+                        return
+                    export_path = Path(manifest)
+                if choice.currentData() == "registration":
+                    directory = QFileDialog.getExistingDirectory(self, "隔離したPR1登録作業先を選択")
+                    if not directory:
+                        return
+                    registration = Path(directory)
+                with busy(self.status, "原本・書き出し・登録結果を読み取り検証しています…"):
+                    if export_path is not None:
+                        exported = session.read_export(export_path)
+                    data = session.ledger(exported=exported, registration=registration)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error(self, exc)
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle("難易度別撮影台帳（撮影と登録は別集計）")
+            dialog.resize(1120, 780)
+            layout = QVBoxLayout(dialog)
+            search = QLineEdit()
+            search.setPlaceholderText("曲名・キー・理由・レベル・状態で絞り込み")
+            layout.addWidget(search)
+            controls = QHBoxLayout()
+            slot_filter = QComboBox()
+            slot_filter.addItem("全枠", None)
+            for value in SLOTS:
+                slot_filter.addItem(slot_label(value), value)
+            lvl_filter = QComboBox()
+            lvl_filter.addItem("全レベル", None)
+            for lvl in range(1, 21):
+                lvl_filter.addItem(str(lvl), lvl)
+            reason_filter = QComboBox()
+            reason_filter.addItem("全理由", None)
+            for caption, value in (
+                ("未撮影","not_captured"), ("旧8×8なし","legacy_missing"),
+                ("別ジャケット","different_jacket"), ("確認待ち","review_pending"),
+                ("競合","conflict"), ("再撮影","reshoot"), ("登録待ち","registration_pending"),
+                ("無効画像","invalid_capture"), ("却下","rejected"),
+                ("例外未検証","exception_unverified"), ("追加見本のみ","example_only"),
+            ):
+                reason_filter.addItem(caption, value)
+            unhandled = QCheckBox("未対応のみ")
+            unhandled.setChecked(True)
+            for control in (slot_filter, lvl_filter, reason_filter, unhandled):
+                controls.addWidget(control)
+            layout.addLayout(controls)
+            # Do not fill the summary with thousands of key strings, or
+            # confuse a private unassigned capture list with chart coverage.
+            summary_data = {k: v for k, v in data.items()
+                            if k not in ("charts", "listing", "unassigned", "missing", "entries",
+                                         "registration_missing_keys")}
+            summary_data["unassigned_count"] = len(data.get("unassigned", []))
+            keys = data.get("registration_missing_keys")
+            summary_data["verified_PR1_missing_count"] = len(keys) if keys is not None else None
+            summary = document(summary_data)
+            summary.setMaximumHeight(180)
+            layout.addWidget(summary)
+            table = QTableView()
+            table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            layout.addWidget(table, 1)
+            raw = data.get("charts", data.get("listing", data.get("entries", {})))
+            entries = list(raw.items()) if isinstance(raw, dict) else [(r["key"], r) for r in raw]
+            # Search text is derived once per ledger snapshot, not from a
+            # full JSON reserialization for every keystroke.
+            haystacks = {k: (k + " " + json.dumps(r, ensure_ascii=False)).casefold() for k, r in entries}
+            def refresh_table():
+                words = search.text().casefold().split()
+                selected = [(k, r) for k, r in entries
+                            if (not unhandled.isChecked() or r.get("coverage") == "unhandled")
+                            and (slot_filter.currentData() is None or r["slot"] == slot_filter.currentData())
+                            and (lvl_filter.currentData() is None or r["level"] == lvl_filter.currentData())
+                            and (reason_filter.currentData() is None
+                                 or reason_filter.currentData() in r.get("missing_reasons", ()))
+                            and all(w in haystacks[k] for w in words)]
+                model = LedgerModel(data, selected, table)
+                old = table.model()
+                table.setModel(model)
+                if old:
+                    old.deleteLater()
+                table.setColumnWidth(0, 230)
+                table.setColumnWidth(1, 180)
+                table.setColumnWidth(10, 330)
+                for column in range(2, 9):
+                    table.setColumnWidth(column, 75)
+            timer = QTimer(dialog)
+            timer.setInterval(150)
+            timer.setSingleShot(True)
+            timer.timeout.connect(refresh_table)
+            search.textChanged.connect(lambda _: timer.start())
+            for combo in (slot_filter, lvl_filter, reason_filter):
+                combo.currentIndexChanged.connect(lambda _: refresh_table())
+            unhandled.toggled.connect(lambda _: refresh_table())
+            refresh_table()
+            unassigned = QPushButton("未割当の撮影一覧…")
+            unassigned.clicked.connect(lambda: confirmation(dialog, "未割当の撮影（ローカルのみ）",
+                json.dumps(data.get("unassigned", []), ensure_ascii=False, indent=2)))
+            layout.addWidget(unassigned)
+            def assign_selected():
+                if timer.isActive():
+                    error(dialog, ValueError("絞り込みの更新を待って対象を再選択してください"))
+                    return
+                model = table.model()
+                selected = [model.entries[i.row()][0] for i in table.selectionModel().selectedRows()]
+                missing = set(data.get("registration_missing_keys") or ())
+                if (not selected or any(key not in missing
+                                        or data["charts"][key].get("coverage") != "unhandled"
+                                        for key in selected)):
+                    error(dialog, ValueError("現在表示中の不足・PR1 missing.json該当行だけを選択してください"))
+                    return
+                body = "\n".join(describe(k) for k in selected)
+                if not confirmation(dialog, "協力者用の不足一覧を書き出す", f"{len(selected)}譜面\n" + body +
+                                    "\n公開マスタ情報とキーのみ。画像、個人情報、撮影履歴・私用メモは含みません。"):
+                    return
+                out = self.pick_new_output()
+                if out is None:
+                    return
+                try:
+                    with busy(assign, "原本とPR1不足一覧を再検証しています…"):
+                        session.write_assignment(out, export_path=export_path, registration=registration,
+                                                 selected=selected)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    error(dialog, exc)
+                    return
+                confirmation(dialog, "不足一覧の書き出し完了", str(out) +
+                             "\nPR1 --assign に使うキー一覧と協力者用データ。登録や外部送信は行っていません。")
+            assign = QPushButton("選択した不足譜面を協力者用に書き出す…")
+            assign.setEnabled(data.get("registration_state") == "verified_registration"
+                              and bool(data.get("registration_missing_keys")))
+            assign.clicked.connect(assign_selected)
+            layout.addWidget(assign)
+            layout.addWidget(label("Ctrl/Shiftで必要な行だけを明示選択。協力依頼は検証済みPR1 missing.jsonに限定します。"
+                                   "台帳の未対応は直ちに未収集や依頼可能を意味しません。"
+                                   "未集計の登録状態は未登録と断定しないでください。"))
+            close = QPushButton("閉じる")
+            close.clicked.connect(dialog.accept)
+            layout.addWidget(close)
+            dialog.exec()
+
+        def closeEvent(self, event):
+            if not self.changed or confirmation(self, "未保存の判断",
+                                                "未保存の変更があります。保存せず閉じますか？"):
+                event.accept()
+            else:
+                event.ignore()
+
+    app = QApplication.instance() or QApplication([])
+    window = Reviewer()
+    window.show()
+    return app.exec()

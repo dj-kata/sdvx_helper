@@ -35,6 +35,10 @@ Invoke-SelectPython -m tools.select_register $root $work
 Invoke-Item "$work/review.html"
 ```
 
+撮影元は相対パスでも絶対パスでも指定できる。走査時は絶対パス表記にそろえるが、
+source は撮影元からの相対パスのまま。PR5で修正前の除外結果を照合できない場合は、
+[再生成手順](select_review.md)を参照し、旧作業先を保管する。
+
 1. chart_* ごとの PNG を確認する。左右の曲名、アーティスト、難易度を目視し、切替中や不明な画像は保留する。meta.json の transition、switching、in_transition が真、または stable が偽なら除外する。静止画だけで切替中を自動判定できない。収集時の重複判定で抜けた曲は対象を合わせて --force-once で再撮影する。
 2. charts.json の song はマスタ辞書キー、title は正式名。第4枠は APPEND で詳細表示は null。レベルは参考情報。旧認識に依存せず、正しい譜面のキーを手で選ぶ。review.json の captures から source と画像一式の digest を転記し、作業先に decisions.json を UTF-8 で作る。
 
