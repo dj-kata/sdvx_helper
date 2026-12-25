@@ -136,16 +136,91 @@ def _detached_right_badge(image):
     return boxes[0] if len(boxes) == 1 else None
 
 
-def _collection_text_masks(parts):
+def _clipped_green_status(image):
+    """Find a partially cropped, detached green UI field on the outer edge.
+
+    Unlike a closed badge, the right boundary is not visible. Require
+    independent evidence of a compact multi-glyph band, a locally dark
+    backing with a left boundary and upper/lower margins, and a genuinely
+    blank separation from taller title ink. Color or edge ink alone cannot
+    establish a status field. Return only a temporary masking rectangle.
+    """
+    rgb = np.asarray(image.convert("RGB"), dtype=np.int16)
+    gray = np.asarray(image.convert("L"), dtype=np.int16)
+    height, width = gray.shape
+    red, green, blue = rgb.transpose(2, 0, 1)
+    chromatic = (green > 60) & (green-red > 15) & (green-blue > 15)
+    ys, xs = np.nonzero(chromatic)
+    if not len(xs):
+        return None
+    left, right, top, bottom = int(xs.min()), int(xs.max())+1, int(ys.min()), int(ys.max())+1
+    w, h = right-left, bottom-top
+    # A terminal glyph without an actual clipped field is not this case.
+    if (right != width or not height*.22 <= h <= height*.45
+            or not height <= w <= 2.7*height or w/h < 3
+            or left < 3*height):
+        return None
+    ink = chromatic[top:bottom, left:right]
+    columns = ink.mean(axis=0)
+    if (not .20 <= ink.mean() <= .82
+            or ink.any(axis=0).mean() < .70
+            or not ink.any(axis=1).all() or ink[:, -1].sum() < 2
+            # A single stripe, slab, or flat icon is not a glyph band.
+            or np.median(np.count_nonzero(ink[:, 1:] != ink[:, :-1], axis=1)) < 4
+            or np.count_nonzero(columns < .4) < w/8
+            or np.count_nonzero(columns > .6) < w/8):
+        return None
+
+    # Compare against the local strip immediately left of the backing. The
+    # whole row can be shaded, so absolute darkness does not identify a box.
+    gap = max(8, round(h*.9))
+    margin = max(3, round(height*.12))
+    background = np.median(gray[:, left-height:left-gap], axis=1, keepdims=True)
+    dark = background-gray >= np.maximum(5, background*.15)
+    bright = (gray >= 75) & (gray-background >= 28)
+    pane_top, pane_bottom = TITLE_BOXES[2][1][1], TITLE_BOXES[2][1][3]
+    if (bright[pane_top:pane_bottom, left-gap:left].any()
+            or (bright & ~chromatic)[pane_top:pane_bottom, left:right].any()):
+        return None
+    main_y, main_x = np.nonzero(bright[pane_top:pane_bottom, :left-gap])
+    if len(main_x) < 24 or int(np.ptp(main_y))+1 < max(8, h/.82):
+        return None
+
+    # Real field shading extends through the inter-glyph background, has a
+    # detectable step at its left side, and is not merely the title's normal
+    # shadow. Demand broad backing outside the glyph height on both sides
+    # where visible; cropping at a physical top/bottom edge may hide one.
+    backing = dark[top:bottom, left:right]
+    if (backing[~ink].mean() < .60
+            or dark[top:bottom, left:left+margin//2].mean() < .35
+            or dark[top:bottom, left-gap:left-margin].mean() > .15):
+        return None
+    upper = dark[max(0, top-margin):top, left:right]
+    lower = dark[bottom:min(height, bottom+margin), left:right]
+    if ((top > 0 and upper.mean(axis=1).max() < .85)
+            or (bottom < height and lower.mean(axis=1).max() < .85)):
+        return None
+    # A permanent dark column is not sufficient proof of a separate field.
+    # Where there is enough visible room, the backing must end vertically.
+    if ((top > margin and upper.mean(axis=1).min() > .25)
+            or (height-bottom > margin and lower.mean(axis=1).min() > .25)):
+        return None
+
+    return (left, max(0, top-margin), right, min(height, bottom+margin))
+
+
+def _collection_text_masks(parts, *, clipped_status=True):
     """Collection-only masks; retain all original pixels and PR4 features."""
     masks = []
     for name, box in TITLE_BOXES:
         image = parts[name.removesuffix(".png")]
         if name == "title_right.png":
             detached = _detached_right_badge(image)
+            if detached is None and clipped_status:
+                detached = _clipped_green_status(image)
             if detached is not None:
                 image = image.copy()
-                # Suppress only the established enclosed UI field before
+                # Suppress only the independently established UI field before
                 # interpolation. The actual right title and all saved pixels
                 # remain untouched outside this temporary mask.
                 image.paste((0, 0, 0), detached)
@@ -1399,7 +1474,10 @@ def _recapture_same(parts, other):
             if (np.abs(a-b).mean() > .012
                     or np.any(((a > .7) & (b < .3)) | ((b > .7) & (a < .3)))):
                 return False
-    return _recapture_panes_match(_collection_text_masks(parts), _collection_text_masks(other))
+    # Keep the pre-existing duplicate gate: partial edge-status evidence is
+    # sufficient only for collection titles, never for suppressing a capture.
+    return _recapture_panes_match(_collection_text_masks(parts, clipped_status=False),
+                                  _collection_text_masks(other, clipped_status=False))
 
 
 class Catalog:

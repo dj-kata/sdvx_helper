@@ -46,10 +46,22 @@ class Point:
     def name(self):
         return SLOTS[self.slot]
 
-    def unchanged(self, ob):
-        return (ob.kind == "song" and self.geometry == ob.geometry
+    def unchanged(self, ob, variant_policy=None):
+        same = (ob.kind == "song" and self.geometry == ob.geometry
                 and self.slot == ob.slot and self.levels == tuple(ob.levels)
                 and self.sig.same(ob.sig, settling=True))
+        if not same or not self.variant_anchor:
+            return same
+        # Settling similarity alone allows marquee motion and small changes
+        # of the artwork. An approved anchor must remain independently
+        # recognizable at every gate where it is used to permit input.
+        return (bool(variant_policy and variant_policy.establishes(ob))
+                and not _text_motion(self.sig, ob.sig))
+
+
+def _text_motion(a, b):
+    motion = getattr(a, "text_motion", None)
+    return set(motion(b)) if motion is not None else set()
 
 
 @dataclass(frozen=True)
@@ -139,7 +151,7 @@ class Route:
         point = self._point(ob)
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
-        if action is not None and self.last.unchanged(ob):
+        if action is not None and self.last.unchanged(ob, self.variant_policy):
             self._last_title_motion = earlier_motion | title_motion
             return None  # Wait for change; do not repeat the previous arrow.
         if action in (None, "DOWN"):
@@ -179,12 +191,13 @@ class Route:
             guard(self.last.levels == point.levels,
                   "song or level list changed during difficulty movement")
             if not self.last.sig.same_song(point.sig):
-                self.variant_authorized = self._authorize_crossing(point, action)
+                self.variant_authorized = (not title_motion and
+                                           self._authorize_crossing(point, action))
                 guard(self.variant_authorized,
                       "song or level list changed during difficulty movement")
             if action == self.back:
                 previous = self.visited.get(point.slot)
-                guard(previous is not None and previous.unchanged(ob),
+                guard(previous is not None and previous.unchanged(ob, self.variant_policy),
                       "return did not match an earlier checked chart")
             self._last_title_motion = earlier_motion | title_motion
         saving = action != self.back
@@ -208,8 +221,9 @@ class Route:
 class _Stability:
     """Consecutive observations; compare against both first and previous."""
 
-    def __init__(self, settle):
+    def __init__(self, settle, variant_policy=None):
         self.seconds = settle
+        self.variant_policy = variant_policy
         self.reset()
 
     def reset(self):
@@ -217,21 +231,27 @@ class _Stability:
         self.start = self.last = None
         self.count = 0
         self.title_motion = set()
+        self.anchor = False
 
     def push(self, ob, at):
-        if (self.first is None or not 0 < at - self.last <= .40
-                or not self.previous.stable_with(ob)
-                or not self.first.stable_with(ob)):
+        anchor = bool(self.variant_policy and self.variant_policy.establishes(ob))
+        # Every fresh frame in an approved window must independently match.
+        # A similar but unapproved sample cannot contribute to an approved
+        # window; nor can two approved samples at different text positions.
+        compatible = (self.first is not None and 0 < at - self.last <= .40
+                      and self.previous.stable_with(ob) and self.first.stable_with(ob))
+        moving = set()
+        if compatible and ob.kind == "song":
+            for earlier in (self.first, self.previous):
+                moving.update(_text_motion(earlier.sig, ob.sig))
+        if not compatible or anchor != self.anchor or (anchor and moving):
             self.reset()
-            self.first, self.start = ob, at
+            self.first, self.start, self.anchor = ob, at, anchor
         elif ob.kind == "song":
             # Only matching shifts across distinct fresh acquisitions in the
             # same stability window are observed motion. A static edge-heavy
             # title remains mere clipping risk, never proof of movement.
-            for earlier in (self.first, self.previous):
-                motion = getattr(earlier.sig, "text_motion", None)
-                if motion is not None:
-                    self.title_motion.update(motion(ob.sig))
+            self.title_motion.update(moving)
         self.previous, self.last = ob, at
         self.count += 1
         return self.count >= 3 and at - self.start >= self.seconds
@@ -257,7 +277,7 @@ class Walk:
         self._after = now
         self._identity = None
         self._geometry = None
-        self._stable = _Stability(settle)
+        self._stable = _Stability(settle, route.variant_policy)
         self._last_unknown = ""
         self.done = False
         self.reason = None
@@ -364,7 +384,8 @@ class Walk:
                 return
             self._last_unknown = ""
             if self.pending is not None:
-                guard(self.route.last.unchanged(ob), "selection changed after save/before arrow")
+                guard(self.route.last.unchanged(ob, self.route.variant_policy),
+                      "selection or approved variant evidence changed after save/before arrow")
                 # Timestamp, not merely a distinct token, must be later than
                 # the completion of the save/check that caused this key.
                 if timestamp <= self._after:
@@ -382,6 +403,14 @@ class Walk:
                 self._after = self.clock()
                 self.deadline = self._after + 5.0
                 return
+            # After a horizontal key, do not retain an anchor that is still
+            # visible but has lost its evidence while awaiting the next slot.
+            last = self.route.last
+            if (last is not None and last.variant_anchor and ob.kind == "song"
+                    and ob.slot == last.slot
+                    and self.route.waiting in (self.route.up, self.route.back)):
+                guard(last.unchanged(ob, self.route.variant_policy),
+                      "approved variant evidence lost while awaiting movement")
             if timestamp <= self._after or not self._stable.push(ob, timestamp):
                 return
             current = self.clock()

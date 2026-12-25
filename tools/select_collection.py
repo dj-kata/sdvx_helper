@@ -345,10 +345,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         guard(_sender_fresh(current, clock()) and current.generation == sample.generation
                               and current.sequence >= sample.sequence,
                               "latest sender frame unconfirmed/changed/disconnected before arrow")
+                        latest = ob
                         if current.sequence != sample.sequence:
                             latest = observe(detector, current, region)
-                            guard(walk.route.last.unchanged(latest),
+                            guard(walk.route.last.unchanged(latest, walk.route.variant_policy),
                                   "selection changed immediately before arrow")
+                            if walk.route.last.variant_anchor:
+                                guard(Point.from_observation(ob, True).unchanged(
+                                    latest, walk.route.variant_policy),
+                                    "approved variant evidence changed immediately before arrow")
                         guard(_sender_fresh(current, clock()), "final selection verification too slow")
                         # Also reject a newly disconnected/generation-changed stream.
                         final = source.poll()
@@ -357,9 +362,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                               and final.image.size == current.image.size,
                               "sender frame unconfirmed/changed during final verification")
                         if final.sequence != current.sequence:
-                            guard(walk.route.last.unchanged(observe(detector, final, region)),
+                            last_ob = observe(detector, final, region)
+                            guard(walk.route.last.unchanged(last_ob, walk.route.variant_policy),
                                   "selection changed at final verification")
+                            if walk.route.last.variant_anchor:
+                                guard(Point.from_observation(latest, True).unchanged(
+                                    last_ob, walk.route.variant_policy),
+                                    "approved variant evidence changed during final verification")
                         guard(_sender_fresh(final, clock()), "final capture no longer fresh")
+                        walk.check(clock())
                         win.tap(key)
 
                     walk.frame(ob, generation=sample.generation, sequence=sample.sequence,

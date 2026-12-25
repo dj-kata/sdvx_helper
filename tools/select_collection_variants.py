@@ -11,12 +11,13 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from src.select_addon import parse, valid_hash
 from tools import select_propose as proposal
 from tools.select_collection_capture import (
-    Detector, _recapture_same, crop_digest, load_calibration,
+    BOXES, Detector, _RECAPTURE_CENTER, _recapture_same, crop_digest, load_calibration,
 )
 from tools.select_propose_image import legacy_hash
 from tools.select_propose_match import (
@@ -40,6 +41,24 @@ class _Reference:
     parts: dict | None = None
 
 
+def _approved_outer_only(parts, reference):
+    """Prove the approved image changed only outside the jacket's center.
+
+    Unlike the general recapture comparison, an approved reference may show
+    clipped text: all four other original crops, including the exact text
+    positions and all level-tab pixels, must then be byte-for-byte identical.
+    This is local authorization only, never a duplicate-capture rule.
+    """
+    if any(parts[name].tobytes() != reference[name].tobytes()
+           for name in BOXES if name != "jacket"):
+        return False
+    center = parts["jacket"].crop(_RECAPTURE_CENTER)
+    if center.tobytes() != reference["jacket"].crop(_RECAPTURE_CENTER).tobytes():
+        return False
+    # Keep the recapture guard against blank or flat center evidence.
+    return bool(np.std(np.asarray(center.convert("L"))) >= 12)
+
+
 @dataclass(frozen=True)
 class VariantPolicy:
     """Prepared authorization for one song, pinned to reviewed source frames."""
@@ -57,17 +76,22 @@ class VariantPolicy:
             return False
         # Recompute current full-resolution data rather than accepting a
         # stale/copied signature. An exact still can be approved even for
-        # clipped text; only complete anchored text permits nonexact matching.
+        # clipped text; if the jacket alone changes outside its center,
+        # identical original text crops can still establish that position.
         try:
             digest = crop_digest(ob.parts)
             if digest != getattr(ob.sig, "exact_key", None):
                 return False
             if digest == ref.digest:
                 return True
-            # Identical badge and central RGB (including BEST), unchanged
-            # level digits and all full position-matched title panes. No
-            # translation, marquee or substring comparison in this fallback.
-            return ref.parts is not None and _recapture_same(ob.parts, ref.parts)
+            if ref.parts is None or crop_digest(ref.parts) != ref.digest:
+                return False
+            if _approved_outer_only(ob.parts, ref.parts):
+                return True
+            # Existing full-text fallback: identical badge and central RGB
+            # (including BEST), unchanged level digits and complete,
+            # position-matched title panes. No translation or substring match.
+            return _recapture_same(ob.parts, ref.parts)
         except (OSError, TypeError, ValueError, AttributeError):
             return False
 
