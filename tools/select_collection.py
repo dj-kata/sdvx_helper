@@ -362,10 +362,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     # Each pending arrow retains its own pinned selection until the tap.
     checkpoints = []
 
-    def checkpoint():
+    def checkpoint(*, lookahead=False):
+        # At most two boundary samples, or one extra poll after the first
+        # has been consumed. Never evict an unexamined publication.
+        guard(len(checkpoints) < 2, "save checkpoint backlog")
         start = clock()
         frame = source.poll()
-        checkpoints.append((frame, start, clock()))
+        checkpoints.append((frame, start, clock(), lookahead))
 
     try:
         log("[WAIT] 楽曲を選択し、READY後にゲームを前面にしてF8を押して離す。F9停止")
@@ -378,7 +381,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 win.check()
             intermediate = bool(checkpoints)
             if intermediate:
-                sample, poll_start, poll_end = checkpoints.pop(0)
+                sample, poll_start, poll_end, lookahead = checkpoints.pop(0)
             else:
                 poll_start = None if timing.closed else clock()
                 sample = source.poll()
@@ -396,10 +399,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if intermediate:
                 guard(not unconfirmed and _sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
                       "stale or unconfirmed save checkpoint; no arrow")
-                guard(sample.generation == arm_generation and sample.at <= walk._after,
+                guard(sample.generation == arm_generation and (lookahead or sample.at <= walk._after),
                       "save checkpoint generation/time changed")
                 guard((sample.generation, sample.sequence) != last_token,
                       "cached save checkpoint; no arrow")
+                # If verifying the first sample took a poll period, acquire
+                # before processing the second. This lookahead is itself
+                # verification-only and cannot recursively enqueue another.
+                if not checkpoints and not lookahead and now - poll_end >= .05:
+                    checkpoint(lookahead=True)
             if initial is not None and (walk is None or walk.last_confirmed is None):
                 generation = (sample.generation if sample is not None
                               else getattr(source, "poll_generation", None))
