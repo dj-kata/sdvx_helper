@@ -12,7 +12,7 @@ import numpy as np
 
 from tools import select_collection_capture as cap
 from tools.select_collection_route import Point, guard, Halt
-from tools.select_propose_image import DIGIT_BLANK_MAX
+from tools.select_propose_image import DIGIT_BLANK_MAX, DIGIT_HEIGHT, DIGIT_WIDTH, DIGIT_X
 
 START_MOTION_WAIT = 2.8
 _NAMES = ("left title", "artist", "right title")
@@ -159,7 +159,78 @@ def _edge_shading(a, b, contour):
     return largest > 0 and (not detached or largest > total / 2)
 
 
-def _outline_difference(a, b):
+def _panel_shading(before, after, index):
+    """Find one illumination change supported by both ends of a digit pair.
+
+    Work before min-channel clipping. Rounding can leave almost no signal
+    in one normalized digit even when the RGB gradient spans both corners.
+    """
+    x = DIGIT_X[index]
+    box = (x, 20, x + 2 * DIGIT_WIDTH, 20 + DIGIT_HEIGHT)
+    a, b = (np.asarray(im.crop(box).convert("RGB"), dtype=np.int16) for im in (before, after))
+    diff = b - a
+    if diff.min() < 0 < diff.max():
+        return None
+    strength = np.abs(diff)
+    peak = strength.max()
+    # Stay below a quarter of the digit contrast range. Require evidence
+    # across the spectrum and exclude broad overlays on the panel.
+    if not 0 < peak < .25 * 85 or not strength.any(axis=(0, 1)).all():
+        return None
+    changed = strength.any(axis=2)
+    if changed.sum() > changed.size / 4:
+        return None
+    neighbors = np.lib.stride_tricks.sliding_window_view(np.pad(changed, 1), (3, 3)).sum(axis=(2, 3))
+    radius = min(changed.shape) // 4
+
+    def gradient(region):
+        mask = changed[region]
+        return (mask[0].sum() >= 3 and neighbors[region].max() >= 6
+                and strength[region].max() >= peak / 2
+                and strength[region].any(axis=(0, 1)).sum() >= 2
+                and min(np.ptp(im[region].min(axis=2)[mask]) for im in (a, b)) >= .125 * 85)
+
+    for rows in (slice(0, radius), slice(None, -radius-1, -1)):
+        corners = ((rows, slice(0, radius)), (rows, slice(-radius, None)))
+        if all(gradient(region) for region in corners):
+            supported = np.zeros_like(changed)
+            for region in corners:
+                supported[region] = True
+            if strength[supported].max() == peak:
+                return supported, neighbors
+    return None
+
+
+def _supported_contour(a, b, contour, corners, neighbors):
+    """Corroborate rounding at the stroke boundary and at the lit rim."""
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    changed = low != high
+    crossing = (low < .5) & (high >= .5)
+    y, x = np.indices(a.shape)
+    distance = np.minimum.reduce((y, x, a.shape[0]-1-y, a.shape[1]-1-x))
+    core = (distance > 0) & ~contour & (high >= .8)
+    if not core.any() or np.any(core & (low < .5)):
+        return False
+    # A flip still needs nearby stable foreground and background. Neither
+    # an isolated dot nor an unrelated change inside a stroke qualifies.
+    def nearby(mask):
+        return np.lib.stride_tricks.sliding_window_view(np.pad(mask, 3), (7, 7)).any(axis=(2, 3))
+
+    if crossing.any() and np.any(crossing & ((neighbors < 3) | ~nearby(low >= .5) | ~nearby(high < .5))):
+        return False
+    # As in the single-digit check, rounding on already solid ink cannot
+    # establish shading. Restrict it to the edge between the two witnesses.
+    rounded = np.rint(high*85) - np.rint(low*85) <= 1
+    lit_edge = corners.any(axis=1)[:, None] & ((y == 0) | (y == a.shape[0]-1))
+    rounded_ink = rounded & lit_edge & (low >= .8) & (high < 1)
+    outside = changed & ~contour & ~rounded_ink
+    if np.any(outside & (~corners | (distance >= min(a.shape)/8))):
+        return False
+    isolated = changed & (neighbors == 1)
+    return not np.any(isolated & ~(rounded_ink | (rounded & contour)))
+
+
+def _outline_difference(a, b, *, panel=None):
     """Reject unless both normalized digits describe the same strokes in place.
 
     There is no translation search. Check panel shading separately from
@@ -182,7 +253,8 @@ def _outline_difference(a, b):
     changed = delta > 0
     contour = touches(common) & touches(~(left | right))
     outside = changed & ~contour
-    edge = outside.any() and _edge_shading(a, b, contour)
+    edge = (_supported_contour(a, b, contour, *panel) if panel is not None
+            else outside.any() and _edge_shading(a, b, contour))
     if outside.any() and not edge:
         # Only a distributed background fluctuation below the existing
         # blank signal floor may extend beyond a stroke's contour.
@@ -228,7 +300,8 @@ def digit_failures(reference, current, *, locations=None):
         return []
     failures = []
     for index, slot in enumerate(cap.SLOTS):
-        for place in ("tens", "ones"):
+        panel = None
+        for position, place in enumerate(("tens", "ones")):
             a = cap.digit_crop(before, slot, place)
             b = cap.digit_crop(after, slot, place)
             if np.array_equal(a, b):
@@ -239,6 +312,13 @@ def digit_failures(reference, current, *, locations=None):
                 reason = "level unavailable or changed"
             else:
                 reason = _outline_difference(a, b)
+                if reason:
+                    if panel is None:
+                        panel = _panel_shading(before, after, index)
+                    if panel is not None:
+                        columns = slice(position * DIGIT_WIDTH, (position+1) * DIGIT_WIDTH)
+                        evidence = tuple(field[:, columns] for field in panel)
+                        reason = _outline_difference(a, b, panel=evidence)
             if reason:
                 if locations is not None:
                     locations.append({"slot": slot, "place": place})
