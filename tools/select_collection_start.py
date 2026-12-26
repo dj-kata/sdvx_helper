@@ -102,11 +102,59 @@ def _position_shift(a, b):
     return None
 
 
+def _edge_shading(a, b, contour):
+    """Recognize a connected light/shadow change, not a free border mask."""
+    changed = a != b
+    if np.any(a < b) and np.any(a > b):
+        return False
+    height, width = a.shape
+    y, x = np.indices(a.shape)
+    distance = np.minimum(np.minimum(y, height-1-y), np.minimum(x, width-1-x))
+    # A panel edge cannot explain changes in solid strokes in the interior.
+    outside = changed & ~contour
+    if np.any(outside & (distance >= min(height, width) / 8)):
+        return False
+    crossing = (a >= .5) != (b >= .5)
+    if np.any(crossing & ~contour & (distance > 0)):
+        return False
+    # Keep the same strong interior foreground, even on glyphs reaching
+    # the cell edge. A flat new patch in the corner is not shading.
+    core = (distance > 0) & ~contour & (np.maximum(a, b) >= .8)
+    if not core.any() or np.any(core & (np.minimum(a, b) < .5)):
+        return False
+
+    # Label the sparse differences with 8-connectivity. Off-contour
+    # fragments must each follow an edge. Interior threshold crossings
+    # need support from adjacent changes on the existing glyph.
+    remaining = set(zip(*np.nonzero(changed)))
+    total = len(remaining)
+    supported = False
+    while remaining:
+        group = [remaining.pop()]
+        for row, col in group:
+            for yy in range(row-1, row+2):
+                for xx in range(col-1, col+2):
+                    if (yy, xx) in remaining:
+                        remaining.remove((yy, xx))
+                        group.append((yy, xx))
+        index = tuple(zip(*group))
+        border = np.count_nonzero(distance[index] == 0)
+        if outside[index].any() and border < 2:
+            return False
+        if crossing[index].any() and len(group) < 3:
+            return False
+        if (border >= 3 and len(group) >= max(6, total / 4)
+                and np.ptp(index[0]) and np.ptp(index[1])
+                and min(np.ptp(a[index]), np.ptp(b[index])) >= .125):
+            supported = True
+    return supported
+
+
 def _outline_difference(a, b):
     """Reject unless both normalized digits describe the same strokes in place.
 
-    There is no translation search. A half-contrast crossing is only credible
-    on the shared contour, never inside a solid stroke or in the background.
+    There is no translation search. Check panel shading separately from
+    antialiasing on the shared contour. Both must preserve stroke position.
     """
     left, right = a >= .5, b >= .5
     common = left & right
@@ -117,8 +165,7 @@ def _outline_difference(a, b):
         return "strong contrast change"
     if np.count_nonzero(left ^ right) > .08 * common.sum():
         return "stroke shape changed"
-    # Every changed sample must be within one pixel of both stable ink
-    # and stable background. Check both polarities symmetrically.
+    # The shared contour needs both stable ink and stable background.
     def touches(mask):
         windows = np.lib.stride_tricks.sliding_window_view(np.pad(mask, 1), (3, 3))
         return windows.any(axis=(2, 3))
@@ -126,7 +173,8 @@ def _outline_difference(a, b):
     changed = delta > 0
     contour = touches(common) & touches(~(left | right))
     outside = changed & ~contour
-    if outside.any():
+    edge = outside.any() and _edge_shading(a, b, contour)
+    if outside.any() and not edge:
         # Only a distributed background fluctuation below the existing
         # blank signal floor may extend beyond a stroke's contour.
         background = np.maximum(a, b) <= DIGIT_BLANK_MAX
@@ -139,7 +187,7 @@ def _outline_difference(a, b):
     # defects and opposite-edge changes that move the center of mass.
     y, x = np.nonzero(common)
     dy, dx = np.nonzero(delta >= .25 * delta.max())
-    if np.ptp(dy) < .5 * np.ptp(y) or np.ptp(dx) < .5 * np.ptp(x):
+    if not edge and (np.ptp(dy) < .5 * np.ptp(y) or np.ptp(dx) < .5 * np.ptp(x)):
         return "localized contour change"
     ink_a = np.where(a > DIGIT_BLANK_MAX, a, 0)
     ink_b = np.where(b > DIGIT_BLANK_MAX, b, 0)
