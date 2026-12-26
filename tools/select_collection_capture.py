@@ -27,7 +27,7 @@ from tools.select_capture import capture_digest
 from tools.select_collection_timing import mark
 from tools.select_propose_image import (
     SLOTS, TAB_X, RIGHT_LEVEL_BOX, RIGHT_SLOT_BOX, TITLE_BOXES,
-    analyze_images, digit_crop, tab_measure, load_calibration as _load_calibration,
+    analyze_images, digit_crop, tab_measure, title_features, load_calibration as _load_calibration,
 )
 from src.select_addon import parse
 
@@ -1374,16 +1374,32 @@ def _blank_badge(image):
     return _coherent_badge_background(_rgb_region(image, (4, 6, 80, 64)))
 
 
-def _classify(image, calibration, geometry):
-    if not _ui_gate(image):
-        return Observation("unknown", "selection UI not established", geometry)
-    parts = crops(image)
-    measured = analyze_images({k+".png": v for k, v in parts.items()}, calibration)
-    levels, details = tuple(measured["levels"]), measured["level_details"]
-    slot = measured["slot"]
+def _song_visible(image):
     title = np.asarray(image.crop((151, 916, 529, 942)).convert("L"))
     level = np.asarray(image.crop((581, 977, 635, 1021)).convert("L"))
 
+    return ((title > 135).sum() >= 10 and np.median(title) <= 115
+            and (level > 180).sum() >= 60 and _thumbnail_match(image))
+
+
+def _classify(image, calibration, geometry, *, verified=None):
+    if not _ui_gate(image):
+        return Observation("unknown", "selection UI not established", geometry)
+    parts = crops(image)
+    images = {k+".png": v for k, v in parts.items()}
+    # Only these two panels determine slot, levels, fourth-slot emptiness
+    # and badge conflicts. Reuse their successful checks on byte equality
+    # within the same tracked selection. Never reuse title or row evidence.
+    if (verified is not None and verified.kind == "song" and verified.geometry == geometry
+            and verified.parts is not None
+            and all(parts[k] == verified.parts[k] for k in ("levels", "difficulty"))):
+        if not _song_visible(image) or title_features(images) is None:
+            return Observation("unknown", "title evidence missing", geometry)
+        return _song(image, geometry, parts, verified.slot, verified.levels, verified.reason)
+
+    measured = analyze_images(images, calibration)
+    levels, details = tuple(measured["levels"]), measured["level_details"]
+    slot = measured["slot"]
     # Only consider a folder when PR4 independently measured all four
     # cells as blank, no selected tab, and complete digit calibration.
     # This avoids trying any geometric background fit for an ordinary song.
@@ -1403,8 +1419,7 @@ def _classify(image, calibration, geometry):
                                geometry, parts, Signature.make(parts, folder=True))
     # Keep the prototype's song evidence gate (title, level, synchronized
     # illustration). PR4 adds selected-tab/level and reliable badge conflicts.
-    if ((title > 135).sum() < 10 or np.median(title) > 115
-            or (level > 180).sum() < 60 or not _thumbnail_match(image)):
+    if not _song_visible(image):
         return Observation("unknown", "song title, level or thumbnail not established", geometry)
     if (slot not in SLOTS or len(details) != 4
             or not all(d["status"] == "recognized" for d in details[:3])
@@ -1418,6 +1433,11 @@ def _classify(image, calibration, geometry):
     if (levels[idx] is None or measured["right_check"]["status"] == "conflict"
             or measured["features"] is None):
         return Observation("unknown", "selected chart or title evidence conflicts or is missing", geometry)
+    reason = "song" + ("; right badge unverified" if measured["right_check"]["status"] != "match" else "")
+    return _song(image, geometry, parts, idx, levels, reason)
+
+
+def _song(image, geometry, parts, idx, levels, reason):
     sig = Signature.make(parts)
     if not all(_ink(mask) for mask in sig.titles):
         return Observation("unknown", "title/artist evidence not strong enough", geometry)
@@ -1428,7 +1448,6 @@ def _classify(image, calibration, geometry):
     adjacent, above, two_below = (
         tuple(_list_row_evidence(image, dy) for dy in (174, -174, 348))
         if sig.row is not None else (None, None, None))
-    reason = "song" + ("; right badge unverified" if measured["right_check"]["status"] != "match" else "")
     return Observation("song", reason, geometry, parts, sig, idx, levels,
                        adjacent, above, two_below)
 
@@ -1449,6 +1468,13 @@ class Detector:
         self.last = None
 
     def observe(self, image):
+        return self._observe(image, None)
+
+    def observe_checkpoint(self, image, verified):
+        """Catch up with a queued publication without repeating identical panel OCR."""
+        return self._observe(image, verified)
+
+    def _observe(self, image, verified):
         if self.flip_y:
             image = ImageOps.flip(image)
         if self.rotate != "auto":
@@ -1474,7 +1500,7 @@ class Detector:
                 continue
             # Do not reinterpret a known selection UI at another rotation
             # merely because a transition temporarily fails the song gate.
-            result = _classify(norm, self.calibration, geometry)
+            result = _classify(norm, self.calibration, geometry, verified=verified)
             self.last = angle
             return result
         return unknown

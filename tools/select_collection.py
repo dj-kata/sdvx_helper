@@ -361,14 +361,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     # Keep save checkpoints on the polling thread in acquisition order.
     # Each pending arrow retains its own pinned selection until the tap.
     checkpoints = []
+    caught_up = False
 
-    def checkpoint(*, lookahead=False):
-        # At most two boundary samples, or one extra poll after the first
-        # has been consumed. Never evict an unexamined publication.
+    def checkpoint(*, phase="boundary"):
+        # One publication in processing and at most one waiting behind it.
         guard(len(checkpoints) < 2, "save checkpoint backlog")
         start = clock()
         frame = source.poll()
-        checkpoints.append((frame, start, clock(), lookahead))
+        checkpoints.append((frame, start, clock(), phase))
 
     try:
         log("[WAIT] 楽曲を選択し、READY後にゲームを前面にしてF8を押して離す。F9停止")
@@ -381,7 +381,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 win.check()
             intermediate = bool(checkpoints)
             if intermediate:
-                sample, poll_start, poll_end, lookahead = checkpoints.pop(0)
+                sample, poll_start, poll_end, phase = checkpoints.pop(0)
             else:
                 poll_start = None if timing.closed else clock()
                 sample = source.poll()
@@ -399,15 +399,18 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if intermediate:
                 guard(not unconfirmed and _sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
                       "stale or unconfirmed save checkpoint; no arrow")
-                guard(sample.generation == arm_generation and (lookahead or sample.at <= walk._after),
+                guard(sample.generation == arm_generation and (phase != "boundary" or sample.at <= walk._after),
                       "save checkpoint generation/time changed")
                 guard((sample.generation, sample.sequence) != last_token,
                       "cached save checkpoint; no arrow")
-                # If verifying the first sample took a poll period, acquire
-                # before processing the second. This lookahead is itself
-                # verification-only and cannot recursively enqueue another.
-                if not checkpoints and not lookahead and now - poll_end >= .05:
-                    checkpoint(lookahead=True)
+                # Poll between costly checks. Finish with one incremental
+                # comparison to drain the queue even under sustained load.
+                # Never chain another poll behind the drain publication.
+                if not checkpoints and now - poll_end >= .05:
+                    if phase == "boundary":
+                        checkpoint(phase="lookahead")
+                    elif phase == "lookahead":
+                        checkpoint(phase="drain")
             if initial is not None and (walk is None or walk.last_confirmed is None):
                 generation = (sample.generation if sample is not None
                               else getattr(source, "poll_generation", None))
@@ -470,7 +473,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     sleep(.05)
                     continue
                 timing.mark("recognition_start")
-                ob = observe(detector, sample, region)
+                if intermediate and phase == "drain" and type(detector) is Detector:
+                    caught_up = True
+                    pinned = initial or selection_track
+                    guard(pinned is not None, "missing checkpoint reference")
+                    ob = detector.observe_checkpoint(apply_region(sample.image, region), pinned.reference)
+                else:
+                    ob = observe(detector, sample, region)
                 timing.observed(ob)
                 last_observed_sample = sample
                 if walk:
@@ -631,10 +640,24 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             checkpoint()
                         return result
 
+                    def pre_send_poll(previous):
+                        # When draining a backlog ends in a burst of fast
+                        # checks, return to the normal publication cadence.
+                        # Count analysis time toward that interval. Neither
+                        # the acquisition timestamps nor deadlines move.
+                        if caught_up:
+                            remaining = .05 - (clock() - previous.at)
+                            if remaining > 0:
+                                sleep(remaining)
+                                guard(not win.pressed(win.F9), "F9 stop")
+                                win.check()
+                                walk.check(clock())
+                        return source.poll()
+
                     def send(key, entry):
                         # Immediately recheck latest acquisition and actual foreground.
                         win.check()
-                        current = source.poll()
+                        current = pre_send_poll(sample)
                         guard(_sender_fresh(current, clock()) and current.generation == sample.generation
                               and current.sequence >= sample.sequence,
                               "latest sender frame unconfirmed/changed/disconnected before arrow")
@@ -658,7 +681,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                     "approved variant evidence changed immediately before arrow")
                         guard(_sender_fresh(current, clock()), "final selection verification too slow")
                         # Also reject a newly disconnected/generation-changed stream.
-                        final = source.poll()
+                        final = pre_send_poll(current)
                         guard(_sender_fresh(final, clock()) and final.generation == current.generation
                               and final.sequence >= current.sequence
                               and final.image.size == current.image.size,
@@ -750,6 +773,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         # after a valid durable save stops without an input.
                         arm_point = None
                     if operations.number != op_before or walk.done:
+                        caught_up = False
                         initial = None
                         selection_track = None
                     if walk.done:
