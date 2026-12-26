@@ -1,0 +1,1076 @@
+"""Local SDVX selection image collector; no Portal or registration operations.
+
+Default manual mode never creates a keyboard sender. Down and All explicitly
+arm a foreground Windows game with F8; F9/Ctrl+C stop without auto-restart.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from dataclasses import dataclass, replace
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+from PIL import Image, ImageOps
+
+from tools import select_propose as proposal
+from tools.select_collection_capture import (
+    Catalog, Detector, Stable, apply_region, load_calibration,
+)
+from tools.select_collection_route import Halt, Point, Route, Walk, SLOTS, guard
+from tools.select_collection_start import InitialSelection, SelectionRejected
+from tools.select_collection_timing import StartTiming, mark
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+@dataclass(frozen=True)
+class Sample:
+    image: Image.Image
+    generation: object
+    sequence: int
+    at: float
+    # Explicit proof from the acquisition adapter, never assume a freshly
+    # read texture was freshly published by its sender.
+    sender_new: bool = False
+
+
+class SpoutSource:
+    """Reuse the project's receiver; no duplicate Spout vendor or app startup."""
+
+    def __init__(self, sender, local_logs, *, allow_fallback=False):
+        if os.name != "nt":
+            raise ValueError("SpoutはWindows専用です。--input または --simulate を使用してください")
+        from PySide6.QtGui import QGuiApplication
+        # src.spout_capture initializes the app's file logger at import.
+        # Keep the collector's log files out of the application's log directory.
+        # Import before starting the receiver thread, then restore CWD.
+        local_logs = proposal.safe_path(local_logs, missing=True)
+        local_logs.mkdir(exist_ok=True)
+        from tools.select_collection_capture import validate_receiver_logs
+        validate_receiver_logs(local_logs)
+        previous = Path.cwd()
+        try:
+            os.chdir(local_logs)
+            from src.spout_capture import SpoutCapture
+        finally:
+            os.chdir(previous)
+        self.app = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
+        self.rx = SpoutCapture()
+        self.sender = sender
+        self.cached = None
+        self.allow_fallback = bool(allow_fallback)
+        self.poll_reason = None
+        self.poll_generation = None
+        if not self.rx.start(sender):
+            raise RuntimeError(str(self.rx.current_status() or "Spout initialization failed"))
+
+    def poll(self):
+        self.app.processEvents()
+        # Obtain pixels AND new-frame evidence under one receiver lock.  Do not
+        # mix the flag of the latest publication into an older cached frame.
+        evidence = getattr(self.rx, "latest_sample_evidence", None)
+        if evidence is not None:
+            frame, token, at, sender_new, connected = evidence()
+        else:
+            # A receiver using only the old contract is still usable manually.
+            # It has no positive sender-new evidence for automatic operation.
+            frame, token, at = self.rx.latest_sample()
+            sender_new, connected = False, self.rx.is_connected
+        self.poll_generation = (self.sender, token[0]) if connected else None
+        if frame is None or at is None or not connected:
+            self.cached = None
+            self.poll_reason = "disconnected" if not connected else "no_frame"
+            return None
+        confirmed = sender_new is True
+        # Strict by default, including callers using poll() directly. Manual
+        # display/capture explicitly opts into the legacy readback behavior.
+        if not confirmed and not getattr(self, "allow_fallback", False):
+            self.cached = None
+            self.poll_reason = "sender_new_unconfirmed"
+            return None
+        if (self.cached is None or self.cached.generation != self.poll_generation
+                or self.cached.sequence != token[1]
+                or self.cached.sender_new != confirmed):
+            self.cached = Sample(Image.fromarray(frame), self.poll_generation,
+                                 token[1], at, sender_new=confirmed)
+        self.poll_reason = None
+        return self.cached
+
+    def close(self):
+        if not self.rx.stop():
+            log("[WARN] Spout受信停止がタイムアウトしました")
+
+
+class ScreenSource:
+    """Explicit manual-only desktop fallback."""
+
+    def __init__(self):
+        if os.name != "nt":
+            raise ValueError("--screen is Windows-only")
+        import ctypes
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except AttributeError:
+            ctypes.windll.user32.SetProcessDPIAware()
+        self.sequence = 0
+
+    def poll(self):
+        from PIL import ImageGrab
+        frame = ImageGrab.grab()
+        self.sequence += 1
+        return Sample(frame, "manual-screen", self.sequence, time.monotonic())
+
+    def close(self):
+        pass
+
+
+class Recorder:
+    def __init__(self, catalog, mode, method, force=False, log=log, *, capture_region=None):
+        self.catalog, self.mode, self.method, self.force = catalog, mode, method, force
+        self.capture_region = tuple(capture_region) if capture_region is not None else None
+        self.log = log
+        self.saved = self.duplicates = 0
+        self.last = None
+        self.current_slots = {}
+        self.song_number = None
+
+    def record(self, ob, *, stable_frames, stable_ms, song_number=None):
+        guard(ob.kind == "song" and ob.slot in range(4), "not a verified song")
+        # Route's song_number is supplied only by the already-authorized
+        # automatic Walk. Manual/still callers never inherit a route identity.
+        if song_number is not None:
+            guard(self.mode in ("all", "down") and type(song_number) is int and song_number > 0,
+                  "invalid confirmed route song number")
+        info = {"method": self.method, "collection_mode": self.mode,
+                "stable_frames": stable_frames, "stable_ms": stable_ms,
+                "geometry": ob.geometry, "observation_reason": ob.reason,
+                "collection_slot": SLOTS[ob.slot], "still_input": self.method == "image",
+                "capture_region": (list(self.capture_region)
+                                   if self.capture_region is not None else None)}
+        mark("duplicate_start")
+        old = None if self.force else self.catalog.duplicate(
+            ob.sig, parts=ob.parts, info=info, slot=SLOTS[ob.slot], levels=ob.levels)
+        mark("duplicate_end")
+        if old is None:
+            path = self.catalog.save(ob.parts, ob.sig, info, force=self.force,
+                                     slot=SLOTS[ob.slot], levels=ob.levels)
+            status = "saved"
+            self.saved += 1
+        else:
+            path, status = old, "duplicate"
+            self.duplicates += 1
+        # The route has already established same-song on every horizontal
+        # move, including any explicitly approved display variant. Repeating
+        # the ordinary text similarity here would erase earlier slots on an
+        # authorized variant. Keep the checks for geometry/level/source scope;
+        # an absent route identity is the independent manual/still case.
+        if (song_number != self.song_number or not self.last
+                or self.last[0].geometry != ob.geometry
+                or self.last[0].levels != ob.levels
+                or (song_number is None and not self.last[0].sig.same_song(ob.sig))):
+            self.current_slots = {}
+        self.song_number = song_number
+        self.current_slots[SLOTS[ob.slot]] = {"capture": path.name, "status": status}
+        self.last = (ob, path)
+        mark("progress_start")
+        self.catalog.record_progress(last_confirmed={"capture": path.name, "slot": SLOTS[ob.slot],
+            "levels": list(ob.levels), "status": status}, current_slots=self.current_slots,
+            observed_empty_fourth=ob.levels[3] is None, stop_reason="collecting",
+            saved_this_run=self.saved, duplicates_this_run=self.duplicates,
+            next_manual_position="最後の確定曲を確認し、不足枠を手動で選択")
+        mark("progress_end")
+        self.log(f"[{status.upper()}] {path.name} slot={SLOTS[ob.slot]} "
+                 f"saved={self.saved} duplicate={self.duplicates}; registry=unassigned")
+        return status, path
+
+    def finish(self, reason, *, songs=None, adjacency=0):
+        self.catalog.record_progress(stop_reason=reason, songs_this_run=songs,
+            saved_this_run=self.saved, duplicates_this_run=self.duplicates,
+            adjacency_unverified=adjacency, next_manual_position=
+            "最後の確定楽曲・枠を確認し、不足分を選んで明示的に再開。以前のキーは再送しない")
+
+
+def observe(detector, sample, region):
+    return detector.observe(apply_region(sample.image, region))
+
+
+def _fresh(sample, now, max_age=.35):
+    return sample is not None and 0 <= now - sample.at <= max_age
+
+
+def _sender_fresh(sample, now):
+    return _fresh(sample, now) and getattr(sample, "sender_new", False) is True
+
+
+def _unconfirmed_sender(source, sample):
+    return (sample is not None and getattr(sample, "sender_new", False) is not True
+            or sample is None and getattr(source, "poll_reason", None) == "sender_new_unconfirmed")
+
+
+def run_manual(source, detector, recorder, *, once=False, region=None, stop=lambda: False,
+               clock=time.monotonic, sleep=time.sleep, log=log):
+    stable = Stable(.60)
+    last_token = None
+    last_reason = None
+    reason = "manual_stop"
+    try:
+        while not stop():
+            sample = source.poll()
+            now = clock()
+            if not _fresh(sample, now):
+                stable.reset()
+                if last_reason != "waiting for fresh input":
+                    log("[WAIT] 新しい選曲映像を待っています")
+                    last_reason = "waiting for fresh input"
+            elif (sample.generation, sample.sequence) != last_token:
+                last_token = (sample.generation, sample.sequence)
+                ob = observe(detector, sample, region)
+                if ob.reason != last_reason:
+                    log("[OBS] " + ob.reason)
+                    last_reason = ob.reason
+                if stable.push(ob, generation=sample.generation, sequence=sample.sequence, at=sample.at):
+                    if ob.kind == "song" and not stop() and _fresh(sample, clock()):
+                        recorder.record(ob, stable_frames=stable.count,
+                                        stable_ms=round(1000*(sample.at-stable.start)))
+                        stable.emitted = True
+                        if once:
+                            reason = "manual_once"
+                            return 0
+                    elif ob.kind == "folder":
+                        log("[WAIT] フォルダは撮影しません。楽曲を選択してください")
+                        stable.emitted = True
+            sleep(.05)
+        return 0
+    except KeyboardInterrupt:
+        reason = "Ctrl+C"
+        return 0
+    except Exception as exc:
+        reason = str(exc)
+        raise
+    finally:
+        recorder.finish(reason)
+
+
+class OperationTrace:
+    """Run-local operation IDs, actual API receipts and observed transitions.
+
+    No images, path, foreground identity or inferred hardware event counts.
+    A receipt is evidence of an API call, not evidence of game consumption.
+    """
+    def __init__(self, log):
+        self.log = log
+        self.number = 0
+        self.active = None
+
+    @staticmethod
+    def frame(sample):
+        return {"sequence": sample.sequence, "at": sample.at}
+
+    def emit(self, event, **fields):
+        self.log("[OP] " + json.dumps({"event": event, **fields},
+                                     ensure_ascii=False, allow_nan=False))
+
+    def begin(self, key, sample):
+        self.number += 1
+        self.active = {"id": self.number, "key": key, "request_frame": self.frame(sample),
+                       "pre_send_frame": None, "adapter_called": False, "first_new_frame": None}
+        return self.active
+
+    def receipt(self, entry, win, error):
+        actual = getattr(win, "last_tap_receipt", None) if entry["adapter_called"] else None
+        entry["api_receipt"] = actual
+        self.emit("request_result", id=entry["id"], key=entry["key"],
+                  request_frame=entry["request_frame"], pre_send_frame=entry["pre_send_frame"],
+                  adapter_called=entry["adapter_called"], api_receipt=actual,
+                  stop_reason=error)
+
+    def observe(self, sample):
+        op = self.active
+        if not op or op["first_new_frame"] is not None or op["pre_send_frame"] is None:
+            return
+        pre = op["pre_send_frame"]
+        if sample.sequence > pre["sequence"] and sample.at > pre["at"]:
+            op["first_new_frame"] = self.frame(sample)
+            self.emit("first_new_frame", id=op["id"], frame=op["first_new_frame"])
+
+    def end(self, walk, reason, sample=None):
+        op = self.active
+        if not op:
+            return
+        route = walk.route
+        receipt = op.get("api_receipt") or {}
+        press = receipt.get("press") or {}
+        sent = op["adapter_called"] and press.get("status") not in ("not_attempted", "rejected")
+        outcome = ("not_sent" if not sent else "not_applicable" if op["key"] != "DOWN"
+                   else "unverified")
+        details = {}
+        if sent and op["key"] == "DOWN" and press.get("status") != "unknown":
+            # A tap can raise before Walk resets the previous DOWN's result.
+            # Only consult route diagnostics after this operation saw a new frame.
+            if op["first_new_frame"] is not None:
+                outcome = getattr(route, "adjacency_outcome", "unverified")
+                details = getattr(route, "adjacency_detail", {})
+            # F9, disconnect or track loss may end this operation before
+            # Route.step assesses the destination. Preserve the first pair
+            # without waiting for stability or changing the stop reason.
+            witness = op.get("witness")
+            if witness and witness.skip and "skip_frame" not in details:
+                outcome, details = "suspected_skip", witness.skip
+                fields = " ".join(f"{k}={v}" for k, v in details.items())
+                self.log(f"[ROW] id={op['id']} outcome={outcome} {fields}")
+        self.emit("transition", id=op["id"], key=op["key"], first_new_frame=op["first_new_frame"],
+                  decision_frame=self.frame(sample) if sample else None,
+                  row_outcome=outcome,row_detail=details,stop_reason=reason)
+        self.active = None
+
+
+class _DiagnosticComplete(Halt):
+    """The first post-save check passed. No operation was requested."""
+
+
+class _WriteCheck:
+    """One CPU task. The polling thread retains the UI, catalog and all keys."""
+
+    def __init__(self, frame, start, end):
+        self.frame, self.start, self.end = frame, start, end
+        self.admitted = Event()
+        self.messages = []
+        self.ob = None
+
+    def inspect(self, detector, region, track, walk, clock):
+        # Complete admission before the writer continues. Only this task
+        # owns the detector and pinned tracker until result() joins it.
+        frame = self.frame
+        try:
+            self.started = clock()
+            guard(_sender_fresh(frame, self.started), "stale save checkpoint; no arrow")
+            track.poll(frame, frame.generation, self.started, unconfirmed=False)
+            walk.begin_checkpoint(frame.generation, frame.sequence, frame.at, self.started)
+        finally:
+            self.admitted.set()
+        self.ob = observe(detector, frame, region)
+        self.recognized = clock()
+        try:
+            track.observe(self.ob, self.started, log=self.messages.append)
+        finally:
+            self.finished = clock()
+
+    def confirm(self, timing, track, walk, log):
+        # The only result crossing the write barrier is verification of
+        # historical continuity. Never use it as a fresh send publication.
+        error = self.job.exception()
+        status = "new" if _sender_fresh(self.frame, self.started) else "stale"
+        timing.poll(self.frame, self.end, self.start, status, "save_checkpoint",
+                    processing_at=self.started)
+        if self.ob is not None and not timing.closed:
+            timing.observed(self.ob)
+            if error is not None:
+                timing.failure(track, error)
+            timing.evaluated(track, self.ob)
+            timing.current["times"].update(recognition_start=self.started,
+                                           recognition_end=self.recognized, selection_end=self.finished)
+        for message in self.messages:
+            log(message)
+        self.job.result()
+        walk.require_pending(self.ob, track.tracking, checkpoint=True)
+
+
+def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
+             diagnostic_archive=None,
+             variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
+    """Windows entry point with injected source/clock/key sink for regression."""
+    # READY means a fresh, corroborated selection can be pinned by F8.
+    # It does not mean the title is stationary or a capture is authorized.
+    last_token = None
+    ready = None
+    previous_candidate = None
+    ready_announced = False
+    rejection = "新規フレームで対象曲と譜面枠を確認中"
+    rejection_code = "candidate_missing"
+    rejected_digits = None
+    arm_point = None
+    initial = None
+    selection_track = None
+    arm_generation = None
+    walk = None
+    started = False
+    reason = "manual_stop"
+    last_reason = None
+    latch = win.pressed(win.F8)  # held at launch cannot arm
+    timing = StartTiming(clock)
+    operations = OperationTrace(log)
+    last_observed_sample = None
+    # Keep save checkpoints on the polling thread in acquisition order.
+    # Each pending arrow retains its own pinned selection until the tap.
+    checkpoints = []
+    worker = None
+    in_flight = None
+    caught_up = False
+
+    def checkpoint(*, phase="boundary"):
+        # One publication in processing and at most one waiting behind it.
+        guard(len(checkpoints) < 2, "save checkpoint backlog")
+        start = clock()
+        frame = source.poll()
+        checkpoints.append((frame, start, clock(), phase))
+
+    try:
+        log("[WAIT] 楽曲を選択し、READY後にゲームを前面にしてF8を押して離す。F9停止")
+        if latch:
+            log("[WAIT] 起動時のF8長押しは受付しません。一度離してください")
+        while True:
+            if win.pressed(win.F9):
+                raise Halt("F9 stop")
+            if started or arm_point is not None:
+                win.check()
+            intermediate = bool(checkpoints)
+            if intermediate:
+                sample, poll_start, poll_end, phase = checkpoints.pop(0)
+            else:
+                poll_start = None if timing.closed else clock()
+                sample = source.poll()
+                poll_end = clock()
+            now = clock() if intermediate else poll_end
+            unconfirmed = _unconfirmed_sender(source, sample)
+            if not timing.closed:
+                status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
+                          else "cached" if (sample.generation, sample.sequence) == last_token
+                          else "new" if _sender_fresh(sample, now) else "stale")
+                stage = ("post_save" if timing.saved else "settling" if started else
+                         "armed" if arm_point is not None else "candidate")
+                timing.poll(sample, poll_end, poll_start, status,
+                            "save_checkpoint" if intermediate else stage, processing_at=now)
+            if intermediate:
+                guard(not unconfirmed, "sender notification unavailable at save checkpoint; no arrow")
+                guard(sample is not None, "disconnected at save checkpoint; no arrow")
+                guard(_sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
+                      "stale save checkpoint; no arrow")
+                guard(sample.generation == arm_generation and (phase != "boundary" or sample.at <= walk._after),
+                      "save checkpoint generation/time changed")
+                guard((sample.generation, sample.sequence) != last_token,
+                      "cached save checkpoint; no arrow")
+                # Poll between costly checks. Finish with one incremental
+                # comparison to drain the queue even under sustained load.
+                # Never chain another poll behind the drain publication.
+                if not checkpoints and now - poll_end >= .05:
+                    if phase == "boundary":
+                        checkpoint(phase="lookahead")
+                    elif phase == "lookahead":
+                        checkpoint(phase="drain")
+            if initial is not None and (walk is None or walk.last_confirmed is None):
+                generation = (sample.generation if sample is not None
+                              else getattr(source, "poll_generation", None))
+                initial.poll(sample, generation, now, unconfirmed=unconfirmed)
+            # After a durable first save, Walk owns the original freshness /
+            # cached-token stall deadline. Only the pinned image evidence is
+            # retained for the first key's fresh checks, not a second timer.
+            if walk:
+                # Fallback-only updates must never keep the actual-publication
+                # deadline alive; explain this stop separately from a broken
+                # video connection.
+                if unconfirmed and now - walk.last_frame > 1.2:
+                    raise Halt("Spout sender new-frame notification unavailable; no retry")
+                walk.check(now)
+            if unconfirmed:
+                # Ignore fallback publications at *every* automatic gate.
+                # Retain the genuine-frame window until its normal gap limit
+                # expires; a slower sender can still provide positive evidence.
+                # A ready indication is revoked immediately until another
+                # verified frame arrives, and old F8 presses cannot rearm.
+                ready = None
+                rejection = "送信元の新規フレーム未確認"
+                rejection_code, rejected_digits = "sender_unconfirmed", None
+                generation = (sample.generation if sample is not None
+                              else getattr(source, "poll_generation", None))
+                if arm_generation is not None and generation is not None:
+                    guard(generation == arm_generation, "capture generation changed")
+                if last_reason != "sender_new_unconfirmed":
+                    log("[WAIT] Spoutの新規フレーム通知を確認できません。再取得のみでは自動入力しません")
+                    last_reason = "sender_new_unconfirmed"
+            elif sample is None:
+                if arm_point is not None or walk:
+                    raise Halt("capture disconnected; explicit restart required")
+                previous_candidate = None
+                ready = None
+                rejection = "送信元未接続"
+                rejection_code, rejected_digits = "disconnected", None
+                if last_reason != "disconnected":
+                    log("[WAIT] Spout未接続。送信名を確認してください")
+                    last_reason = "disconnected"
+            elif not _sender_fresh(sample, now):
+                if arm_generation is not None:
+                    guard(sample.generation == arm_generation, "capture generation changed")
+                if walk is None:
+                    ready = None
+                    previous_candidate = None
+                    rejection = "映像の鮮度未確認"
+                    rejection_code, rejected_digits = "stale_frame", None
+                    if arm_point is not None:
+                        raise Halt("stale capture during arm")
+            elif (sample.generation, sample.sequence) != last_token:
+                last_token = (sample.generation, sample.sequence)
+                if (walk is not None and walk.route._arrow_witness is not None
+                        and not walk.route.arrival_fresh(generation=sample.generation,
+                                                         sequence=sample.sequence,at=sample.at,
+                                                         after=walk._after)):
+                    # A cached final probe or publication during the key hold
+                    # is not a post-key acquisition. Do not spend stability
+                    # credit, or let it mint a destination tracking identity.
+                    sleep(.05)
+                    continue
+                timing.mark("recognition_start")
+                if intermediate and phase == "drain" and type(detector) is Detector:
+                    caught_up = True
+                    pinned = initial or selection_track
+                    guard(pinned is not None, "missing checkpoint reference")
+                    ob = detector.observe_checkpoint(apply_region(sample.image, region), pinned.reference)
+                else:
+                    ob = observe(detector, sample, region)
+                timing.observed(ob)
+                last_observed_sample = sample
+                if walk:
+                    operations.observe(sample)
+                if ob.reason != last_reason:
+                    log("[OBS] " + ob.reason)
+                    last_reason = ob.reason
+                # Each accepted key consumes its old tracking identity. A
+                # subsequent ordinary slot/row gets a new candidate from
+                # genuine observations; Route still validates the transition
+                # from the previous saved selection independently.
+                if (walk is not None and initial is None and selection_track is None
+                        and walk.route.waiting is not None
+                        and walk.route.arrival_fresh(generation=sample.generation,
+                                                     sequence=sample.sequence,at=sample.at,
+                                                     after=walk._after)
+                        and ob.kind == "song" and ob.parts is not None and walk.route.last is not None):
+                    old = walk.route.last
+                    waiting = walk.route.waiting
+                    if waiting == "DOWN":
+                        row = getattr(old.sig,"row",None)
+                        cmp = getattr(row,"compare_row",None)
+                        old_row = cmp is not None and cmp(getattr(ob.sig,"row",None)) == "match"
+                        # Historic raw similarity may identify a still-visible
+                        # old row for waiting only; it cannot authorize new input.
+                        old_visible = (old.unchanged(ob,walk.route.variant_policy)
+                                       or old.tracking_identity is not None and
+                                       replace(old,tracking_identity=None).unchanged(
+                                           ob,walk.route.variant_policy))
+                        candidate = not old_visible and not old_row
+                    else:
+                        candidate = ob.slot == old.slot + (1 if waiting==walk.route.up else -1)
+                    if candidate and walk.route.variant_policy and waiting != "DOWN":
+                        # Local approval is not a global tracking disable.
+                        # Only the established EXH/fourth-slot exception
+                        # crossing retains its own pinned-reference gate;
+                        # ordinary movements need new continuous evidence
+                        # even when a different chart has local approval.
+                        candidate = not walk.route._crossing_anchors(
+                            Point.from_observation(ob), waiting)
+                    if candidate:
+                        # Pin every ordinary destination, not only titles
+                        # touching an edge. Near-margin one-pixel motion can
+                        # satisfy the coarse match with both edges blank.
+                        # InitialSelection itself starts the expensive
+                        # marquee tracker only for clipping-risk masks.
+                        selection_track = InitialSelection(ob,sample)
+                active_track = initial or selection_track
+                if walk is not None:
+                    # The first frame used by a new destination tracker binds
+                    # to that tracker only, not a previously consumed ID.
+                    arrival_identity = selection_track.identity if selection_track is not None else None
+                    walk.route.observe_arrival(ob,generation=sample.generation,
+                                               sequence=sample.sequence,at=sample.at,
+                                               after=walk._after,identity=arrival_identity,
+                                               origin=selection_track is not None
+                                                      and selection_track.reference is ob)
+                try:
+                    if active_track is None:
+                        original_position = True
+                    elif active_track is selection_track or active_track.tracked_authorized:
+                        original_position = active_track.observe_fresh(ob,sample,now,log=log)
+                    else:
+                        original_position = active_track.observe(ob, now, log=log)
+                except Halt as exc:
+                    if active_track is not None:
+                        timing.failure(active_track, exc)
+                    if active_track is not None and ob.parts is not None and active_track.reference.parts is not None:
+                        # Separate raw differences, digit continuity and actual tracking.
+                        from tools.select_collection_variants import _region_stats
+                        from tools.select_collection_start import digit_failures
+                        try:
+                            trace = active_track.evaluated_trace
+                            report = {"tracking": trace.status if trace else "not evaluated",
+                                      "digit_failures": digit_failures(active_track.reference, ob),
+                                      "reference_levels": active_track.reference.levels,
+                                      "observed_levels": ob.levels,
+                                      "reference_geometry": active_track.reference.geometry,
+                                      "observed_geometry": ob.geometry,
+                                      "regions": _region_stats(ob.parts, active_track.reference.parts)}
+                            log("[START_EVIDENCE] " + json.dumps(report, ensure_ascii=False, allow_nan=False))
+                        except (ValueError, TypeError, KeyError, AttributeError):
+                            log("[START_EVIDENCE] comparison unavailable")
+                    raise
+                finally:
+                    if active_track is not None:
+                        timing.evaluated(active_track, ob)
+                if walk is None:
+                    ready = None
+                    if arm_point is None:
+                        # A previous independently established same-selection
+                        # publication plus the current valid slot is enough
+                        # to accept a gesture. This does not grant a single
+                        # frame of the post-release .60 s stability window.
+                        valid = (ob.kind == "song" and ob.sig is not None
+                                 and type(ob.slot) is int and 0 <= ob.slot < 4
+                                 and ob.levels is not None and len(ob.levels) == 4
+                                 and ob.levels[ob.slot] is not None
+                                 and (mode == "down" or ob.slot == 0))
+                        if valid and previous_candidate is not None:
+                            prior, prior_sample = previous_candidate
+                            if (sample.generation == prior_sample.generation
+                                    and sample.sequence > prior_sample.sequence
+                                    and 0 < sample.at-prior_sample.at <= .40
+                                    and sample.image.size == prior_sample.image.size):
+                                timing.compared(prior_sample.at, prior.slot, ob.slot)
+                                try:
+                                    InitialSelection(prior, prior_sample, track_temporal=False).observe(ob, now, log=lambda _: None)
+                                    ready = (ob, sample)
+                                except Halt as exc:
+                                    rejection = str(exc)
+                                    rejection_code, rejected_digits = "selection_unverified", None
+                                    if isinstance(exc, SelectionRejected):
+                                        rejection_code, rejected_digits = exc.code, exc.digits
+                            else:
+                                rejection = "連続した新規フレームを確認中"
+                                rejection_code, rejected_digits = "candidate_discontinuous", None
+                        else:
+                            rejection = "対象曲・譜面枠が未確定または連続観測不足"
+                            rejected_digits = None
+                            if valid:
+                                rejection_code = "candidate_missing"
+                            elif mode == "all" and ob.kind == "song" and ob.slot in (1, 2, 3):
+                                rejection_code = "nov_required"
+                                timing.current["slot"] = ob.slot
+                            else:
+                                rejection_code = "song_unavailable"
+                        previous_candidate = (ob, sample) if valid else None
+                        if ready is not None and not ready_announced:
+                            log(f"[READY] {mode} count={count}; F8受付可能（撮影は解放後の安定確認から）")
+                            ready_announced = True
+                else:
+                    guard(sample.generation == arm_generation, "capture generation changed")
+                    def save(current):
+                        nonlocal worker, in_flight
+                        win.check()
+                        if active_track is not None:
+                            active_track.check_deadline(clock())
+                        diagnose = getattr(walk.route.variant_policy, "diagnose", None)
+                        if diagnose is not None:
+                            log("[VARIANT_SAVE] " + json.dumps(diagnose(current),
+                                                             ensure_ascii=False, allow_nan=False))
+                        # A receiver publication may already have consumed
+                        # part of its freshness budget on delivery. Admit it
+                        # before storage, then overlap recognition with I/O.
+                        bridge = (walk.route.waiting is not None and active_track is not None
+                                  and active_track.tracked_authorized and clock() - sample.at >= .05)
+                        if bridge:
+                            checkpoint()
+                            frame, start, end, _ = checkpoints[-1]
+                            if (_sender_fresh(frame, end) and frame.at < end
+                                    and frame.generation == arm_generation and type(frame.sequence) is int
+                                    and frame.sequence > sample.sequence
+                                    and frame.at > sample.at):
+                                if worker is None:
+                                    worker = ThreadPoolExecutor(max_workers=1)
+                                in_flight = _WriteCheck(frame, start, end)
+                                checkpoints.pop()
+                                in_flight.job = worker.submit(in_flight.inspect, detector, region,
+                                                              active_track, walk, clock)
+                                in_flight.admitted.wait()
+                        with timing.recording():
+                            result = recorder.record(current, stable_frames=walk.stable_frames,
+                                stable_ms=round(1000*(sample.at-walk.stable_since)),
+                                song_number=len(walk.route.starts))
+                            if not timing.closed:
+                                status = result[0] if isinstance(result, tuple) else result
+                                timing.current["record"] = status if status in ("saved", "duplicate") else "invalid"
+                        if bridge and clock() - end >= .05:
+                            checkpoint()
+                        return result
+
+                    def pre_send_poll(previous):
+                        # When draining a backlog ends in a burst of fast
+                        # checks, return to the normal publication cadence.
+                        # Count analysis time toward that interval. Neither
+                        # the acquisition timestamps nor deadlines move.
+                        if caught_up:
+                            remaining = .05 - (clock() - previous.at)
+                            if remaining > 0:
+                                sleep(remaining)
+                                guard(not win.pressed(win.F9), "F9 stop")
+                                win.check()
+                                walk.check(clock())
+                        return source.poll()
+
+                    def send(key, entry):
+                        # Immediately recheck latest acquisition and actual foreground.
+                        win.check()
+                        current = pre_send_poll(sample)
+                        guard(_sender_fresh(current, clock()) and current.generation == sample.generation
+                              and current.sequence >= sample.sequence,
+                              "latest sender frame unconfirmed/changed/disconnected before arrow")
+                        latest = ob
+                        if current.sequence != sample.sequence:
+                            latest = observe(detector, current, region)
+                            if active_track is not None:
+                                stable = (active_track.observe_fresh(latest,current,clock(),log=log)
+                                          if active_track.tracked_authorized else
+                                          active_track.observe(latest,clock(),log=log))
+                                guard(stable,"initial reference moved after save; no arrow")
+                            evidence = active_track.tracking if active_track is not None else None
+                            walk.route.last.require_unchanged(latest, walk.route.variant_policy,
+                                  "selection changed immediately before arrow",tracking=evidence)
+                            if key == "DOWN":
+                                walk.route.require_down_evidence(latest,
+                                      "adjacent row changed immediately before arrow",tracking=evidence)
+                            if walk.route.last.variant_anchor:
+                                Point.from_observation(ob, True).require_unchanged(
+                                    latest, walk.route.variant_policy,
+                                    "approved variant evidence changed immediately before arrow")
+                        guard(_sender_fresh(current, clock()), "final selection verification too slow")
+                        # Also reject a newly disconnected/generation-changed stream.
+                        final = pre_send_poll(current)
+                        guard(_sender_fresh(final, clock()) and final.generation == current.generation
+                              and final.sequence >= current.sequence
+                              and final.image.size == current.image.size,
+                              "sender frame unconfirmed/changed during final verification")
+                        last_ob = latest
+                        if final.sequence != current.sequence:
+                            last_ob = observe(detector, final, region)
+                            if active_track is not None:
+                                stable = (active_track.observe_fresh(last_ob,final,clock(),log=log)
+                                          if active_track.tracked_authorized else
+                                          active_track.observe(last_ob,clock(),log=log))
+                                guard(stable,"initial reference moved at final verification; no arrow")
+                            evidence = active_track.tracking if active_track is not None else None
+                            walk.route.last.require_unchanged(last_ob, walk.route.variant_policy,
+                                  "selection changed at final verification",tracking=evidence)
+                            if key == "DOWN":
+                                walk.route.require_down_evidence(last_ob,
+                                      "adjacent row changed at final verification",tracking=evidence)
+                            if walk.route.last.variant_anchor:
+                                Point.from_observation(latest, True).require_unchanged(
+                                    last_ob, walk.route.variant_policy,
+                                    "approved variant evidence changed during final verification")
+                        # Preserve old stationary/approved paths for an
+                        # equal-time distinct probe, but a sender timestamp
+                        # regression or a changed cached-token time is invalid.
+                        # Equal time cannot justify a positive R46 bridge.
+                        guard((current.at == sample.at if current.sequence==sample.sequence
+                               else current.at >= sample.at),
+                              "latest sender acquisition identity/time changed before arrow")
+                        guard((final.at == current.at if final.sequence==current.sequence
+                               else final.at >= current.at),
+                              "sender acquisition identity/time changed during final verification")
+                        temporal = ((current.sequence==sample.sequence or current.at>sample.at)
+                                    and (final.sequence==current.sequence or final.at>current.at))
+                        guard(_sender_fresh(final, clock()), "final capture no longer fresh")
+                        walk.check(clock())
+                        if active_track is not None:
+                            active_track.check_deadline(clock())
+                        walk.route.before_arrow(key,last_ob,generation=final.generation,
+                                                sequence=final.sequence,at=final.at,temporal=temporal)
+                        entry["pre_send_frame"] = operations.frame(final)
+                        if key == "DOWN":
+                            entry["witness"] = walk.route._arrow_witness
+                        entry["adapter_called"] = True
+                        if hasattr(win, "last_tap_receipt"):
+                            win.last_tap_receipt = None
+                        win.tap(key)
+
+                    def tap(key):
+                        # Walk consumed pending before invoking this callback.
+                        # No key retries, including when pre-send checks fail.
+                        timing.mark("post_save_check")
+                        timing.closed = True
+                        if diagnostic_archive is not None:
+                            raise _DiagnosticComplete("diagnostic_before_input")
+                        entry = operations.begin(key, sample)
+                        failure = None
+                        try:
+                            send(key, entry)
+                        except BaseException as exc:
+                            failure = "Ctrl+C" if isinstance(exc, KeyboardInterrupt) else str(exc)
+                            raise
+                        finally:
+                            # Only after the adapter has attempted release.
+                            operations.receipt(entry, win, failure)
+
+                    evidence = active_track.tracking if active_track is not None else None
+                    if active_track is not None and active_track.restored_static:
+                        walk.restart_stationary_window(active_track.identity)
+                    guard(original_position or walk.pending is None or intermediate,
+                          "initial reference moved after save; no arrow")
+                    # Unverified moving frames do not accumulate stability.
+                    # Positively continuous frames can accumulate a fresh
+                    # selection window; only ready per-pane proof permits saving.
+                    initial_frame = (ob if original_position or (evidence and evidence.continuous)
+                                     else replace(ob, kind="unknown",
+                                                  reason="initial title motion; waiting for verified position"))
+                    op_before = operations.number
+                    timing.mark("walk_start")
+                    walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
+                               timestamp=sample.at, save=save, tap=tap, now=now,
+                               tracking=evidence, checkpoint=intermediate)
+                    timing.mark("walk_end")
+                    if in_flight is not None:
+                        in_flight.confirm(timing, active_track, walk, log)
+                        last_observed_sample = in_flight.frame
+                        last_token = (in_flight.frame.generation, in_flight.frame.sequence)
+                        in_flight = None
+                    if operations.active is not None and (walk.pending is not None or walk.done):
+                        operations.end(walk, walk.reason if walk.done else None, sample)
+                    if walk.last_confirmed is not None:
+                        # Keep the pinned F8 evidence through the first key,
+                        # including both fresh pre-send checks. A movement
+                        # after a valid durable save stops without an input.
+                        arm_point = None
+                    if operations.number != op_before or walk.done:
+                        caught_up = False
+                        initial = None
+                        selection_track = None
+                    if walk.done:
+                        reason = walk.reason
+                        return 0 if walk.completed else 1
+            active = win.pressed(win.F8)
+            if not started and arm_point is None and active and not latch:
+                if ready is None or not _sender_fresh(ready[1], clock()):
+                    if ready is None:
+                        timing.reject(rejection_code, rejected_digits)
+                    else:
+                        timing.reject("stale_frame")
+                    log("[REJECT] F8不受理（予約なし）: " + rejection)
+                else:
+                    ob, s = ready
+                    try:
+                        win.arm()
+                    except Halt as exc:
+                        # A foreground rejection is not deferred to a later
+                        # selection or focus gain. Require another fresh press.
+                        win.disarm()
+                        timing.reject("focus_rejected")
+                        log("[REJECT] F8不受理（予約なし）: " + str(exc))
+                    else:
+                        timing.arm(ob)
+                        initial = InitialSelection(ob, s)
+                        arm_point = initial.point
+                        arm_generation = s.generation
+                        ready = None
+                        log("[ARMED] F8受付済み。離してください。フォーカス喪失・F9で停止")
+            if not started and arm_point is not None and not active:
+                win.check()
+                # Do not use a frame from before F8 release.
+                started = True
+                walk = Walk(Route(mode, count, reverse, variant_policy=variant_policy),
+                            clock(), clock=clock, log=log)
+                ready = None
+                log("[WAIT] F8解放済み。固定位置と新規フレームの安定を確認中")
+            latch = active
+            if checkpoints or intermediate:
+                continue
+            timing.mark("wait_start")
+            sleep(.05)
+            timing.mark("wait_end")
+    except _DiagnosticComplete as exc:
+        reason = str(exc)
+        return 0
+    except KeyboardInterrupt:
+        reason = "Ctrl+C"
+        if walk:
+            walk.stop(reason)
+        return 1
+    except Exception as exc:
+        reason = str(exc)
+        if walk:
+            walk.stop(reason)
+        else:
+            log(f"[STOP] {reason}; explicit restart required")
+        raise
+    finally:
+        if worker is not None:
+            worker.shutdown(wait=True)
+        win.disarm()
+        try:
+            if walk:
+                operations.end(walk, reason, last_observed_sample)
+        finally:
+            try:
+                recorder.finish(reason, songs=walk.songs if walk else 0,
+                                adjacency=walk.adjacency_warnings if walk else 0)
+            finally:
+                try:
+                    timing.finish(log, reason, diagnostic_archive)
+                except Exception:
+                    # Do not replace an existing stop or prevent disarm/finish.
+                    log("[WARN] Start diagnostics incomplete")
+                    if diagnostic_archive is not None and reason == "diagnostic_before_input":
+                        raise
+
+
+def run_images(path, detector, recorder, *, once=False, region=None):
+    path = proposal.safe_path(path)
+    files = [path] if path.is_file() else sorted(
+        f for f in path.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp", ".webp"))
+    saved = False
+    reason = "image_complete"
+    try:
+        for file in files:
+            try:
+                with Image.open(proposal.safe_path(file)) as src:
+                    frame = ImageOps.exif_transpose(src).convert("RGB")
+                ob = detector.observe(apply_region(frame, region))
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                log(f"[REJECT] {file.name}: {exc}")
+                continue
+            log("[OBS] " + ob.reason)
+            if ob.kind == "song":
+                # Explicit offline still, not a live stability claim. All
+                # output remains unassigned and requires human confirmation.
+                recorder.record(ob, stable_frames=1, stable_ms=0)
+                saved = True
+                if once:
+                    break
+        return 0 if saved else 2
+    except BaseException as exc:
+        reason = str(exc)
+        raise
+    finally:
+        recorder.finish(reason)
+
+
+def _default_root(session):
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "sdvx-select-collection"
+    return base / f"collection-{session:02d}"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", type=str.lower, choices=("manual", "down", "all", "reviewnew"),
+                        default="manual")
+    parser.add_argument("--count", type=int, default=2)
+    parser.add_argument("--diagnose-start", action="store_true",
+                        help="Spout: first save and post-save checks only, no arrow; write timing ZIP")
+    parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--session", type=int, default=1)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--variants", type=Path, help="Allのみ：明示承認した表示差のローカルJSON")
+    parser.add_argument("--sender", default="Spout_OBS_Filter")
+    parser.add_argument("--rotate", choices=("auto", "0", "90", "180", "270"), default="auto")
+    parser.add_argument("--flip-y", action="store_true")
+    parser.add_argument("--region", type=int, nargs=4)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--force-once", action="store_true")
+    src = parser.add_mutually_exclusive_group()
+    src.add_argument("--input", type=Path)
+    src.add_argument("--screen", action="store_true")
+    src.add_argument("--simulate", action="store_true", help="送信なしの人工ルート試験")
+    parser.add_argument("--review-dir", type=Path)
+    parser.add_argument("--addon", type=Path)
+    parser.add_argument("--condition")
+    parser.add_argument("--prepare-only", action="store_true", help="PR4/5固定集合のみ準備")
+    args = parser.parse_args(argv)
+    if not (1 <= args.count <= 1000 and 1 <= args.session <= 999):
+        parser.error("count 1..1000, session 1..999")
+    if args.mode != "manual" and (args.input or args.screen or args.once or args.force_once):
+        parser.error("画像・画面・単発撮影はmanualのみ")
+    if args.variants and (args.mode != "all" or args.simulate):
+        parser.error("--variants requires live All mode")
+    if args.diagnose_start and (args.mode not in ("down", "all") or args.simulate
+                                or args.count != 2 or not args.out or args.out.exists()):
+        parser.error("--diagnose-start requires live Down/All, count 2 and a new --out")
+    if args.simulate:
+        if args.mode not in ("down", "all"):
+            parser.error("--simulate requires Down or All")
+        from tools.select_collection_simulate import simulate
+        return simulate(args.mode, args.count, args.reverse)
+    if args.calibration is None:
+        parser.error("--calibration is required")
+    if not args.sender.strip():
+        parser.error("Spout sender must not be empty")
+    if args.mode != "reviewnew" and (args.prepare_only or args.review_dir or args.addon or args.condition):
+        parser.error("review options require ReviewNew")
+    root = args.out or _default_root(args.session)
+    log(f"[START] mode={args.mode}, count={args.count}, sender={args.sender}, root={root}")
+    log(f"[WAIT] 校正セットを読み込み中: {args.calibration}")
+    try:
+        if args.mode == "reviewnew":
+            from tools.select_collection_review import review_round
+            rounds = args.review_dir or root.with_name(root.name+"-reviews")
+            if not args.prepare_only and os.name != "nt":
+                raise ValueError("Windows版uvでGUIを起動するか --prepare-only を指定")
+            session, path, resumed = review_round(root, rounds, args.calibration,
+                addon=args.addon, condition=args.condition, status=log)
+            log(f"[REVIEW] {'RESUME' if resumed else 'NEW'} {path}; 未承認、登録は未実行")
+            if not args.prepare_only:
+                from tools.select_review_ui import run_ui
+                run_ui(session)
+            return 0
+        cal = load_calibration(args.calibration)
+        detector = Detector(cal, args.rotate, args.flip_y)
+        refs = tuple(args.calibration.parent / ref["image"] for ref in cal["identity"]["templates"])
+        protected = (args.calibration, *refs, *((args.input,) if args.input else ()))
+        variant_policy = False
+        if args.mode == "all":
+            from tools.select_collection_variants import ENV, load_policy
+            config = args.variants or os.environ.get(ENV)
+            if config:
+                variant_policy = load_policy(config)
+                if variant_policy.calibration_identity != cal["identity"]:
+                    raise ValueError("variant policy calibration disagrees with collector")
+                # The authorized references and calibration are read-only.
+                # Never let collection create a lock/write in an overlapping
+                # policy directory, even with env-based opt in.
+                protected = (*protected, variant_policy.root)
+                log("[VARIANTS] 明示承認した横移動用の表示差を照合します")
+        log("[WAIT] 既存撮影の索引を検証中")
+        with Catalog(root, protected=protected, status=log) as catalog:
+            if catalog.progress:
+                log("[RESUME HINT] " + json.dumps(catalog.progress, ensure_ascii=False))
+            method = "image" if args.input else "screen" if args.screen else "spout"
+            recorder = Recorder(catalog, args.mode, method, args.force_once,
+                                capture_region=args.region)
+            if args.input:
+                return run_images(args.input, detector, recorder,
+                                  once=args.once or args.force_once, region=args.region)
+            source = (ScreenSource() if args.screen else
+                      SpoutSource(args.sender, catalog.root / "receiver-logs",
+                                  allow_fallback=args.mode == "manual"))
+            try:
+                if args.mode == "manual":
+                    # Poll F9 only; manual never instantiates a key sender.
+                    import ctypes
+                    stop = lambda: bool(ctypes.windll.user32.GetAsyncKeyState(0x78) & 0x8000)
+                    return run_manual(source, detector, recorder, once=args.once or args.force_once,
+                                      region=args.region, stop=stop)
+                from tools.select_collection_route import Win
+                return run_auto(source, detector, recorder, Win(), mode=args.mode,
+                                count=args.count, reverse=args.reverse, region=args.region,
+                                variant_policy=variant_policy,
+                                diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)
+            finally:
+                source.close()
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError, KeyboardInterrupt) as exc:
+        log(f"[STOP] {exc}; 原本と確定撮影は保持。手動で位置を確認してください")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

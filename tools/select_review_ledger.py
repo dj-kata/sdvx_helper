@@ -16,6 +16,7 @@ from src.select_addon import exception_errors, parse, require, validate, valid_h
 from tools.select_propose import MAX_JSON_BYTES, REPO, overlap, read_bytes, safe_path
 from tools.select_register import add_group, scan_capture
 from tools.select_review_inputs import _registration_safe_root
+from tools.select_portal_text import master_artist, portal_search_text
 
 
 def _same_json(left, right):
@@ -452,7 +453,7 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
             "registration_missing_keys": sorted(missing) if missing is not None else None}
 
 
-def filter_missing(ledger, *, slot=None, level=None, reason=None, query=""):
+def filter_missing(ledger, *, slot=None, level=None, reason=None, query="", master=None):
     """Return unhandled charts only. Long/identical titles do not collapse keys."""
     query = query.casefold().strip()
     matches = [
@@ -460,7 +461,8 @@ def filter_missing(ledger, *, slot=None, level=None, reason=None, query=""):
         if c["coverage"] == "unhandled" and (slot is None or c["slot"] == slot)
         and (level is None or c["level"] == level)
         and (reason is None or reason in c["missing_reasons"])
-        and (not query or any(query in str(c[name]).casefold() for name in ("title", "song", "key")))
+        and (not query or query in portal_search_text(c["title"], c["song"], c["key"],
+                                                    master_artist(master, c["song"])))
     ]
     return sorted(matches, key=lambda c: (c["title"].casefold(), c["song"], c["slot"], c["key"]))
 

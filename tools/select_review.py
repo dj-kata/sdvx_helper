@@ -14,6 +14,7 @@ from tools.select_review_inputs import (
 from tools.select_review_ledger import build_ledger, assignment_keys, collaboration_payload
 from tools.select_propose import read_bytes, safe_path
 from tools.select_propose_match import NearHashIndex
+from tools.select_portal_text import master_artist, portal_search_text
 
 STATUSES = {"pending", "approved", "rejected", "example", "reshoot"}
 HARD_REASONS = {"transition", "invalid_meta", "flat_jacket", "jacket_unavailable",
@@ -196,9 +197,17 @@ class ReviewSession:
                 continue
             if filter_name and not flags.get(filter_name, False):
                 continue
+            # Only the ephemeral search string contains decoded display text.
+            # The original song key still defines the group and decisions.
             haystack = " ".join(str(v) for v in (source, key, chart.get("title"),
                                                 chart.get("song"), r.get("proposal_title"),
                                                 r.get("proposal_song"), r.get("group_id"))).casefold()
+            if query:
+                master = self.inputs.master
+                haystack += " " + portal_search_text(
+                    chart.get("title"), chart.get("song"), r.get("proposal_title"),
+                    r.get("proposal_song"), master_artist(master, chart.get("song")),
+                    master_artist(master, r.get("proposal_song")))
             if query and query not in haystack:
                 continue
             group = chart.get("song") or r.get("group_id") or source
