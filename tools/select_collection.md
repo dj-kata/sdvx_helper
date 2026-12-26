@@ -134,7 +134,11 @@ function Invoke-SelectStartDiagnostic {
   `reason_code` は枠変更が `slot_changed`、読取値変更が `levels_changed`、桁画像差が
   `digit_changed`、前面確認の拒否が `focus_rejected`、新規映像未確認が `sender_unconfirmed`。
   候補を比較した場合は `previous_slot` と `slot`（NOV から順に 0〜3）、取得間隔 `interval_ms`
-  を記録する。比較していない場合の間隔は null。`digit_failures` は差のある枠と桁
+  を記録する。比較していない場合の間隔は null。
+  同じ映像を再取得したときの拒否は `source=cached`。再取得時刻は `times` に残し、
+  同一世代・連番・取得時刻の根拠が連続している場合だけ、元の枠と取得間隔を
+  `comparison` に記録する。根拠が途切れた場合は `cached_unverified` として過去の桁差を使わない。
+  `digit_failures` は差のある枠と桁
   （`tens` は十の位、`ones` は一の位）。桁の情報がない場合は null、桁差の報告がない画像比較は空配列。
 - `trial` は起動内の識別子、`generation` は送信元名を含まない世代の通し番号。
   `sequence` と `acquired` は受信側の連番と取得時刻。連番の飛びだけでゲーム側の欠落数は分からない。

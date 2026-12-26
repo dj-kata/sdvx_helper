@@ -20,17 +20,21 @@ class RejectionTrace(unittest.TestCase):
         cls.image = live.frame(0, 0)
         cls.first = live.ContinuousCollector.detector.observe(cls.image)
 
-    def trace(self, second, *, sender=True, focus=True, missing=False):
+    def trace(self, second, *, sender=True, focus=True, missing=False,
+              repoll=None, press=.05):
         clock = live.FakeClock()
         source = Mock()
-        source.poll.side_effect = lambda: app.Sample(
-            self.image, ("secret-sender", 8), round(clock.now * 20), clock.now,
-            sender_new=sender and (not missing or clock.now > 0))
+        def poll():
+            if repoll and clock.now > .05:
+                return repoll(clock.now)
+            return app.Sample(self.image, ("secret-sender", 8), round(clock.now * 20), clock.now,
+                              sender_new=sender and (not missing or clock.now > 0))
+        source.poll.side_effect = poll
         detector = Mock()
         detector.observe.side_effect = lambda _: replace(
             second if clock.now else self.first, reason="secret-title")
         keys = live.Keys(source, clock)
-        keys.pressed = lambda key: clock.now >= .15 if key == keys.F9 else clock.now == .05
+        keys.pressed = lambda key: clock.now > press if key == keys.F9 else clock.now == press
         if not focus:
             keys.arm = Mock(side_effect=app.Halt("level digit image changed /secret-path/approval"))
         logs = []
@@ -81,3 +85,33 @@ class RejectionTrace(unittest.TestCase):
             self.assertEqual(row["reason_code"], code)
             self.assertIsNone(row["interval_ms"])
             self.assertIsNone(row["digit_failures"])
+
+    def test_repeated_cached_poll_keeps_original_comparison_separate(self):
+        frame = app.Sample(self.image, ("secret-sender", 8), 1, .05, True)
+        row = self.trace(replace(self.first, slot=3), repoll=lambda _: frame, press=.2)
+        self.assertEqual((row["source"], row["acquired"], row["times"]["poll_end"]),
+                         ("cached", .05, .2))
+        self.assertNotIn("recognition_start", row["times"])
+        self.assertIsNone(row["interval_ms"])
+        self.assertEqual(row["comparison"], {"previous_slot": 0, "slot": 3, "interval_ms": 50})
+        self.assertEqual(row["reason_code"], "slot_changed")
+
+    def test_no_comparison_reuse_across_publications_or_loss(self):
+        frame = app.Sample(self.image, ("secret-sender", 8), 1, .05, True)
+        levels = list(self.first.levels)
+        levels[0] += 1
+        second = replace(self.first, levels=tuple(levels))
+        for other in (None, replace(frame, sender_new=False), replace(frame, at=.08),
+                      replace(frame, generation=("secret-sender", 9)), replace(frame, sequence=7)):
+            with self.subTest(other=other is None):
+                row = self.trace(second, repoll=lambda t: other if t == .1 else frame, press=.15)
+                self.assertNotIn("comparison", row)
+                self.assertNotEqual(row["reason_code"], "levels_changed")
+                self.assertIsNone(row["digit_failures"])
+
+    def test_expired_cached_frame_does_not_reuse_slots(self):
+        frame = app.Sample(self.image, ("secret-sender", 8), 1, .05, True)
+        row = self.trace(replace(self.first, slot=2), repoll=lambda _: frame, press=.45)
+        self.assertEqual(row["reason_code"], "stale_frame")
+        self.assertNotIn("comparison", row)
+        self.assertNotIn("previous_slot", row)
