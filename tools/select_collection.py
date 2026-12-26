@@ -6,6 +6,8 @@ arm a foreground Windows game with F8; F9/Ctrl+C stop without auto-restart.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from dataclasses import dataclass, replace
 import json
 import os
@@ -333,6 +335,53 @@ class _DiagnosticComplete(Halt):
     """The first post-save check passed. No operation was requested."""
 
 
+class _WriteCheck:
+    """One CPU task. The polling thread retains the UI, catalog and all keys."""
+
+    def __init__(self, frame, start, end):
+        self.frame, self.start, self.end = frame, start, end
+        self.admitted = Event()
+        self.messages = []
+        self.ob = None
+
+    def inspect(self, detector, region, track, walk, clock):
+        # Complete admission before the writer continues. Only this task
+        # owns the detector and pinned tracker until result() joins it.
+        frame = self.frame
+        try:
+            self.started = clock()
+            guard(_sender_fresh(frame, self.started), "stale save checkpoint; no arrow")
+            track.poll(frame, frame.generation, self.started, unconfirmed=False)
+            walk.begin_checkpoint(frame.generation, frame.sequence, frame.at, self.started)
+        finally:
+            self.admitted.set()
+        self.ob = observe(detector, frame, region)
+        self.recognized = clock()
+        try:
+            track.observe(self.ob, self.started, log=self.messages.append)
+        finally:
+            self.finished = clock()
+
+    def confirm(self, timing, track, walk, log):
+        # The only result crossing the write barrier is verification of
+        # historical continuity. Never use it as a fresh send publication.
+        error = self.job.exception()
+        status = "new" if _sender_fresh(self.frame, self.started) else "stale"
+        timing.poll(self.frame, self.end, self.start, status, "save_checkpoint",
+                    processing_at=self.started)
+        if self.ob is not None and not timing.closed:
+            timing.observed(self.ob)
+            if error is not None:
+                timing.failure(track, error)
+            timing.evaluated(track, self.ob)
+            timing.current["times"].update(recognition_start=self.started,
+                                           recognition_end=self.recognized, selection_end=self.finished)
+        for message in self.messages:
+            log(message)
+        self.job.result()
+        walk.require_pending(self.ob, track.tracking, checkpoint=True)
+
+
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              diagnostic_archive=None,
              variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
@@ -361,6 +410,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     # Keep save checkpoints on the polling thread in acquisition order.
     # Each pending arrow retains its own pinned selection until the tap.
     checkpoints = []
+    worker = None
+    in_flight = None
     caught_up = False
 
     def checkpoint(*, phase="boundary"):
@@ -395,10 +446,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 stage = ("post_save" if timing.saved else "settling" if started else
                          "armed" if arm_point is not None else "candidate")
                 timing.poll(sample, poll_end, poll_start, status,
-                            "save_checkpoint" if intermediate else stage)
+                            "save_checkpoint" if intermediate else stage, processing_at=now)
             if intermediate:
-                guard(not unconfirmed and _sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
-                      "stale or unconfirmed save checkpoint; no arrow")
+                guard(not unconfirmed, "sender notification unavailable at save checkpoint; no arrow")
+                guard(sample is not None, "disconnected at save checkpoint; no arrow")
+                guard(_sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
+                      "stale save checkpoint; no arrow")
                 guard(sample.generation == arm_generation and (phase != "boundary" or sample.at <= walk._after),
                       "save checkpoint generation/time changed")
                 guard((sample.generation, sample.sequence) != last_token,
@@ -614,6 +667,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 else:
                     guard(sample.generation == arm_generation, "capture generation changed")
                     def save(current):
+                        nonlocal worker, in_flight
                         win.check()
                         if active_track is not None:
                             active_track.check_deadline(clock())
@@ -621,14 +675,25 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         if diagnose is not None:
                             log("[VARIANT_SAVE] " + json.dumps(diagnose(current),
                                                              ensure_ascii=False, allow_nan=False))
-                        # Analysis may already have used a poll period. Sample
-                        # at both boundaries of the blocking write. Walk
-                        # validates these frames after durable confirmation and
-                        # cannot consume the arrow until a later publication.
+                        # A receiver publication may already have consumed
+                        # part of its freshness budget on delivery. Admit it
+                        # before storage, then overlap recognition with I/O.
                         bridge = (walk.route.waiting is not None and active_track is not None
                                   and active_track.tracked_authorized and clock() - sample.at >= .05)
                         if bridge:
                             checkpoint()
+                            frame, start, end, _ = checkpoints[-1]
+                            if (_sender_fresh(frame, end) and frame.at < end
+                                    and frame.generation == arm_generation and type(frame.sequence) is int
+                                    and frame.sequence > sample.sequence
+                                    and frame.at > sample.at):
+                                if worker is None:
+                                    worker = ThreadPoolExecutor(max_workers=1)
+                                in_flight = _WriteCheck(frame, start, end)
+                                checkpoints.pop()
+                                in_flight.job = worker.submit(in_flight.inspect, detector, region,
+                                                              active_track, walk, clock)
+                                in_flight.admitted.wait()
                         with timing.recording():
                             result = recorder.record(current, stable_frames=walk.stable_frames,
                                 stable_ms=round(1000*(sample.at-walk.stable_since)),
@@ -636,7 +701,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             if not timing.closed:
                                 status = result[0] if isinstance(result, tuple) else result
                                 timing.current["record"] = status if status in ("saved", "duplicate") else "invalid"
-                        if bridge and clock() - checkpoints[-1][2] >= .05:
+                        if bridge and clock() - end >= .05:
                             checkpoint()
                         return result
 
@@ -765,6 +830,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                timestamp=sample.at, save=save, tap=tap, now=now,
                                tracking=evidence, checkpoint=intermediate)
                     timing.mark("walk_end")
+                    if in_flight is not None:
+                        in_flight.confirm(timing, active_track, walk, log)
+                        last_observed_sample = in_flight.frame
+                        last_token = (in_flight.frame.generation, in_flight.frame.sequence)
+                        in_flight = None
                     if operations.active is not None and (walk.pending is not None or walk.done):
                         operations.end(walk, walk.reason if walk.done else None, sample)
                     if walk.last_confirmed is not None:
@@ -834,6 +904,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             log(f"[STOP] {reason}; explicit restart required")
         raise
     finally:
+        if worker is not None:
+            worker.shutdown(wait=True)
         win.disarm()
         try:
             if walk:

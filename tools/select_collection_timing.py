@@ -60,7 +60,7 @@ class StartTiming:
         if self.current is not None and not self.closed:
             self.current["times"][stage] = self.clock()
 
-    def poll(self, sample, now, started, status, stage):
+    def poll(self, sample, now, started, status, stage, *, processing_at=None):
         if self.closed:
             return
         generation = getattr(sample, "generation", None)
@@ -79,6 +79,14 @@ class StartTiming:
                             round(1000*(at-self.previous_at), 3),
                             tracking="not evaluated", panes=None,
                             times=dict(poll_start=started, poll_end=now))
+        if stage == "save_checkpoint" and processing_at is not None:
+            self.current.update(processing_age_ms=None if at is None else round(1000*(processing_at-at), 3),
+                                queue_wait_ms=round(1000*(processing_at-now), 3))
+            if status in ("stale", "unconfirmed", "disconnected", "cached"):
+                self.current["reason_code"] = {
+                    "stale": "stale_frame", "unconfirmed": "sender_unconfirmed",
+                    "disconnected": "disconnected", "cached": "cached_frame",
+                }[status]
         # Retain evidence only across uninterrupted re-polls of this
         # publication. The raw sender identity never enters the trace.
         if (status != "cached" or None in self._publication()

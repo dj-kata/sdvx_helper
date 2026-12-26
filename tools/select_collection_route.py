@@ -952,6 +952,25 @@ class Walk:
         self.last_frame = timestamp
         return True
 
+    def begin_checkpoint(self, generation, sequence, timestamp, now):
+        """Admit a verification-only publication while a write is pending."""
+        guard(self.route.waiting is not None and self._fresh(generation, sequence, timestamp, now),
+              "invalid save checkpoint")
+
+    def require_pending(self, ob, tracking, *, checkpoint):
+        if checkpoint:
+            # Continuity suffices only for evidence that cannot send a key.
+            guard(self.pending is not None and self.route.last.tracks(ob, tracking, checkpoint=True),
+                  "selection tracking lost at save checkpoint")
+        if not checkpoint or self.route.last.variant_anchor:
+            self.route.last.require_unchanged(ob, self.route.variant_policy,
+                  "selection or approved variant evidence changed after save/before arrow",
+                  tracking=tracking)
+        if self.pending == "DOWN":
+            self.route.require_down_evidence(ob,
+                  "adjacent row or title position changed after save/before arrow",
+                  tracking=tracking, checkpoint=checkpoint)
+
     def restart_stationary_window(self, identity):
         """Discard provisional credit when the driver proved the original position."""
         guard(self.pending is None and self._stable.tracking_identity in (None,identity),
@@ -999,21 +1018,10 @@ class Walk:
                               "initial selection tracking lost; explicit restart required")
                     self._initial_continuity |= _tracking_continuous(tracking)
             if checkpoint:
-                # Continuous pane evidence may be short of send readiness.
-                # Validate the pinned ID and all other witnesses, then wait.
-                guard(self.pending is not None and self.route.last.tracks(ob, tracking, checkpoint=True),
-                      "selection tracking lost at save checkpoint")
+                self.require_pending(ob, tracking, checkpoint=True)
+                return
             if self.pending is not None:
-                if not checkpoint or self.route.last.variant_anchor:
-                    self.route.last.require_unchanged(ob, self.route.variant_policy,
-                          "selection or approved variant evidence changed after save/before arrow",
-                          tracking=tracking)
-                if self.pending == "DOWN":
-                    self.route.require_down_evidence(ob,
-                          "adjacent row or title position changed after save/before arrow",
-                          tracking=tracking, checkpoint=checkpoint)
-                if checkpoint:
-                    return
+                self.require_pending(ob, tracking, checkpoint=False)
                 # Timestamp, not merely a distinct token, must be later than
                 # the completion of the save/check that caused this key.
                 if timestamp <= self._after:
