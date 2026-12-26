@@ -285,6 +285,107 @@ def _outline_difference(a, b, *, panel=None):
     return None
 
 
+def _glow_preserves_digits(before, after, index):
+    """Corroborate a selected-frame pulse independently of both glyphs.
+
+    The exterior strip supplies direction, channel amplitudes and scale.
+    Neither the digit readings nor the size of a corner delta prove a pulse.
+    """
+    x = DIGIT_X[index]
+    top = 20
+    depth = DIGIT_HEIGHT // 5
+    box = (x, top-depth, x+2*DIGIT_WIDTH, top+DIGIT_HEIGHT)
+    a, b = (np.asarray(im.crop(box).convert("RGB"), dtype=np.int16) for im in (before, after))
+    if a[:depth].sum() > b[:depth].sum():
+        a, b = b, a
+    diff = b - a
+    if diff.min() < 0:
+        return False
+    band, digits = diff[:depth], diff[depth:]
+    scale = band.max(axis=(0, 1))
+    peak = scale.max()
+    width = digits.shape[1]
+    if (not peak or np.any(band.sum(axis=(0, 1)) < width/6)
+            or band.any(axis=(0, 2)).sum() < width/6):
+        return False
+
+    # Both ends must carry the dominant colors of the exterior illumination.
+    # Allow integer rounding and attenuation, not an unrelated color spike.
+    channels = np.argsort(scale)[-2:]
+    if np.any(digits > scale * 1.25 + 1):
+        return False
+    radius = DIGIT_WIDTH // 2
+    strength = digits.max(axis=2)
+    for side in (digits[:radius, :radius], digits[:radius, -radius:]):
+        amplitude = side.max(axis=(0, 1))
+        # Strong, flat blocks are not a fading highlight. For small
+        # signals integer rounding can eliminate intermediate shades.
+        intensity = side.max(axis=2)
+        if peak > .2*85 and not np.any((intensity >= peak/4) & (intensity < .75*peak)):
+            return False
+        if (side.any(axis=2).sum() < 4 or amplitude.max() < peak/2
+                or np.any(amplitude[channels] + 1 < .75 * scale[channels])):
+            return False
+
+    # A saturated corner can change the apparent center of mass. Separate
+    # only the measured, edge-connected highlight from the interior shape.
+    y, x = np.indices(strength.shape)
+    distance = np.minimum.reduce((y, x, width-1-x, DIGIT_HEIGHT-1-y))
+    corners = (y < radius) & ((x < radius) | (x >= width-radius))
+    rim = corners & (distance < DIGIT_WIDTH/8)
+    light = (strength >= .25 * peak) & rim
+    if not light[:, 0].any() or not light[:, -1].any():
+        return False
+    low, high = (np.clip(im[depth:].min(axis=2)-155, 0, 85) for im in (a, b))
+    delta = high-low
+    strong = delta > .2*85
+    if np.any(strong & ~light):
+        return False
+    # A fading tail is only evidence in a column that remains illuminated
+    # all the way from the band. It cannot justify a detached highlight.
+    tail = rim & np.logical_and.accumulate(strength > 0, axis=0)
+    if np.any(strong & ~tail):
+        return False
+    # The strongest changes must taper into the surrounding gradient.
+    local = np.lib.stride_tricks.sliding_window_view(np.pad(strength, 1), (3, 3))
+    supported = (local >= strength[:, :, None, None]/3).sum(axis=(2, 3)) >= 3
+    if np.any(strong & ~supported):
+        return False
+    for pos in (0, DIGIT_WIDTH):
+        region = np.s_[:, pos:pos+DIGIT_WIDTH]
+        lo, hi, lit = low[region], high[region], light[region]
+        stable = lo == hi
+        ink, background = lo >= .5*85, hi < .5*85
+        if (stable.mean() < .8 or not (stable & (lo >= .8*85) & ~lit).any()
+                or not (stable & background & ~lit).any()
+                or (~(ink | background)).sum() > .08*ink.sum()):
+            return False
+
+        def touches(mask):
+            return np.lib.stride_tricks.sliding_window_view(np.pad(mask, 1), (3, 3)).any(axis=(2, 3))
+
+        contour = touches(ink) & touches(background)
+        # At the fringe of a highlight the same stroke can remain
+        # solid while its intensity varies less than the edge peak.
+        solid = lo >= .8*85
+        rounding = solid & (((distance[region] == 0) & (hi-lo <= DIGIT_BLANK_MAX*85))
+                            | touches(lit))
+        # The fading tail may lie on already solid ink or on background.
+        # Require the same binary class and a locally supported falloff.
+        fading = np.zeros_like(lit)
+        fading[1:] = lit[:-1] & (strength[region][1:] < strength[region][:-1])
+        rounding |= tail[region] & (ink | background) & (supported[region] | fading)
+        if np.any(~stable & ~lit & ~contour & ~rounding):
+            return False
+        for axis in (0, 1):
+            weights = np.arange(lo.shape[1-axis])
+            centers = [np.average(weights, weights=np.where(lit, 0, im).sum(axis=axis))
+                       for im in (lo, hi)]
+            if abs(centers[0]-centers[1]) > .25:
+                return False
+    return True
+
+
 class SelectionRejected(Halt):
     """Machine-readable comparison failure separate from the console message."""
     def __init__(self, message, code, digits=None):
@@ -301,6 +402,7 @@ def digit_failures(reference, current, *, locations=None):
     failures = []
     for index, slot in enumerate(cap.SLOTS):
         panel = None
+        glow = None
         for position, place in enumerate(("tens", "ones")):
             a = cap.digit_crop(before, slot, place)
             b = cap.digit_crop(after, slot, place)
@@ -319,6 +421,10 @@ def digit_failures(reference, current, *, locations=None):
                         columns = slice(position * DIGIT_WIDTH, (position+1) * DIGIT_WIDTH)
                         evidence = tuple(field[:, columns] for field in panel)
                         reason = _outline_difference(a, b, panel=evidence)
+                if reason and glow is None:
+                    glow = _glow_preserves_digits(before, after, index)
+                if glow:
+                    reason = None
             if reason:
                 if locations is not None:
                     locations.append({"slot": slot, "place": place})
