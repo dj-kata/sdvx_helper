@@ -200,7 +200,15 @@ def _outline_difference(a, b):
     return None
 
 
-def digit_failures(reference, current):
+class SelectionRejected(Halt):
+    """Machine-readable comparison failure separate from the console message."""
+    def __init__(self, message, code, digits=None):
+        super().__init__(message)
+        self.code = code
+        self.digits = digits
+
+
+def digit_failures(reference, current, *, locations=None):
     """Collection continuity only. Decoding, approvals and dedup stay independent."""
     before, after = reference.parts["levels"], current.parts["levels"]
     if before.tobytes() == after.tobytes():
@@ -219,11 +227,13 @@ def digit_failures(reference, current):
             else:
                 reason = _outline_difference(a, b)
             if reason:
+                if locations is not None:
+                    locations.append({"slot": slot, "place": place})
                 failures.append(f"level digit image changed ({slot}.{place}: {reason})")
     return failures
 
 
-def _raw_stationary_support(reference, current):
+def _raw_stationary_support(reference, current, *, locations=None):
     # A shared jacket alone never permits waiting: this is only one of
     # several independent guards used in addition to both title panes.
     a, b = reference.parts, current.parts
@@ -241,7 +251,7 @@ def _raw_stationary_support(reference, current):
             reasons.append("jacket center evidence insufficient")
         if a["difficulty"].tobytes() != b["difficulty"].tobytes():
             reasons.append("difficulty badge image changed")
-        reasons.extend(digit_failures(reference, current))
+        reasons.extend(digit_failures(reference, current, locations=locations))
         return list(dict.fromkeys(reasons))
     except (KeyError, TypeError, ValueError, AttributeError):
         return ["raw image evidence unavailable"]
@@ -411,18 +421,24 @@ class InitialSelection:
         self.evaluated_trace = None
         self.tracking = None
         self.restored_static = False
-        guard(b.kind == "song" and b.sig is not None, "song screen unavailable during arm")
-        guard(a.geometry == b.geometry, "input geometry changed during arm")
-        guard(a.slot == b.slot, "selected slot changed during arm")
+        if b.kind != "song" or b.sig is None:
+            raise SelectionRejected("song screen unavailable during arm", "song_unavailable")
+        if a.geometry != b.geometry:
+            raise SelectionRejected("input geometry changed during arm", "geometry_changed")
+        if a.slot != b.slot:
+            raise SelectionRejected("selected slot changed during arm", "slot_changed")
         if a.levels != b.levels:
             changed = []
             for slot, old, new in zip(cap.SLOTS, a.levels or (), b.levels or ()):
                 if old != new:
                     for place, value in (("tens", 10), ("ones", 1)):
                         if old is None or new is None or old // value % 10 != new // value % 10:
-                            changed.append(f"{slot}.{place}")
-            raise Halt("level list changed during arm: " + ", ".join(changed) + "; tracking not evaluated")
-        guard(self._row_support(a,b), "neighboring row contradiction during arm")
+                            changed.append({"slot": slot, "place": place})
+            names = ", ".join(f"{d['slot']}.{d['place']}" for d in changed)
+            raise SelectionRejected("level list changed during arm: " + names + "; tracking not evaluated",
+                                    "levels_changed", changed)
+        if not self._row_support(a, b):
+            raise SelectionRejected("neighboring row contradiction during arm", "row_contradiction")
         if self.deadline is None and a.sig.exact_key == b.sig.exact_key:
             if self.tracker is not None:
                 trace=self._trace(cap._collection_text_masks(b.parts, clipped_status=False),log,b.sig.exact_key)
@@ -434,6 +450,7 @@ class InitialSelection:
             self.last_observation = b
             return True
 
+        digit_locations = []
         ordinary = self.point.unchanged(ob)
         raw_a = cap._collection_text_masks(a.parts, clipped_status=False) if a.parts else None
         raw_b = cap._collection_text_masks(b.parts, clipped_status=False) if b.parts else None
@@ -448,9 +465,10 @@ class InitialSelection:
         ambiguous = "ambiguous" in shifts
         if self.deadline is None and ordinary and not (motion or shifted or ambiguous):
             if raw_a and raw_b:
-                failures = digit_failures(a, b)
+                failures = digit_failures(a, b, locations=digit_locations)
                 if failures:
-                    raise Halt("initial selection changed: " + "; ".join(failures) + "; tracking not evaluated")
+                    raise SelectionRejected("initial selection changed: " + "; ".join(failures)
+                                            + "; tracking not evaluated", "digit_changed", digit_locations)
             if raw_b:
                 trace=self._trace(raw_b,log,b.sig.exact_key)
                 if self.tracked_authorized:
@@ -461,7 +479,7 @@ class InitialSelection:
             self.last_observation = b
             return True
 
-        support_failures = _raw_stationary_support(a, b)
+        support_failures = _raw_stationary_support(a, b, locations=digit_locations)
         # Artist is independent evidence, not necessarily stationary.
         # Raw selection invariants still have to hold throughout a wait.
         supported = not support_failures
@@ -553,5 +571,7 @@ class InitialSelection:
             details.append("tracking not evaluated")
         if self.deadline is not None and not details:
             details.append("pinned position evidence lost")
-        raise Halt("initial selection changed: " +
-                   ("; ".join(dict.fromkeys(details)) or "independent image evidence unavailable"))
+        code = ("digit_changed" if digit_locations else
+                "image_mismatch" if support_failures else "title_unverified")
+        message = "; ".join(dict.fromkeys(details)) or "independent image evidence unavailable"
+        raise SelectionRejected("initial selection changed: " + message, code, digit_locations)

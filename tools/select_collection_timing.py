@@ -92,11 +92,16 @@ class StartTiming:
         self.anchor = self.previous = ob
         self.previous_at = self.current["acquired"]
 
-    def reject(self, reason):
-        # Only include fixed digit diagnostics, never arbitrary exception text.
-        failures = [part.split("level digit image changed", 1)[1].strip()
-                    for part in reason.split("; ") if "level digit image changed" in part]
-        self.rejections.append({**self.current, "stage": "F8 rejected", "digit_failures": failures})
+    def compared(self, prior, previous_slot, slot):
+        # F8 comparisons precede arm(), so previous_at is not set yet.
+        self.current.update(interval_ms=round(1000*(self.current["acquired"] - prior), 3),
+                            previous_slot=previous_slot, slot=slot)
+
+    def reject(self, code, digits=None):
+        # Only structured fields from the gates. Never parse or copy a
+        # console message (including errors from the foreground adapter).
+        self.rejections.append({**self.current, "stage": "F8 rejected",
+                                "reason_code": code, "digit_failures": digits})
 
     def evaluated(self, selection, ob):
         if self.closed:

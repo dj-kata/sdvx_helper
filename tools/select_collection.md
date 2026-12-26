@@ -130,6 +130,12 @@ function Invoke-SelectStartDiagnostic {
 コンソールの抽出フィルターは不要。共有する場合はこの ZIP だけにする。
 撮影フォルダ、校正、承認ファイル、コンソール全文は含めない。
 
+- F8 不受理時は直近4回までの `F8 rejected` 行を見る。終了行の `F9` は利用者による停止。
+  `reason_code` は枠変更が `slot_changed`、読取値変更が `levels_changed`、桁画像差が
+  `digit_changed`、前面確認の拒否が `focus_rejected`、新規映像未確認が `sender_unconfirmed`。
+  候補を比較した場合は `previous_slot` と `slot`（NOV から順に 0〜3）、取得間隔 `interval_ms`
+  を記録する。比較していない場合の間隔は null。`digit_failures` は差のある枠と桁
+  （`tens` は十の位、`ones` は一の位）。桁の情報がない場合は null、桁差の報告がない画像比較は空配列。
 - `trial` は起動内の識別子、`generation` は送信元名を含まない世代の通し番号。
   `sequence` と `acquired` は受信側の連番と取得時刻。連番の飛びだけでゲーム側の欠落数は分からない。
 - `times` は単調時計の秒。各 `_start` と `_end` の差で認識、重複検索、PNG 書き込み、
@@ -139,8 +145,9 @@ function Invoke-SelectStartDiagnostic {
   一意に測れない変位は null。実際の追跡は `tracking` と `panes` に分けて記録し、
   `not evaluated` は未評価、`acquisition gap` は350ms超過。停止後に計算した変位は入力根拠に使わない。
 - 30秒診断の `digits_exact` は正規化配列の完全一致、
-  `collection_digit_failures` は収集用の桁別照合の失敗一覧。選択中の輪郭だけが
-  弱く変わった場合は完全一致でなくても桁別照合を通ることがある。読取値・他の枠・選択位置の確認は別に行う。
+  `collection_digit_failures` は収集用の桁別照合の失敗一覧。選択中の数字の弱い輪郭変化や、
+  字形と位置を保ったまま枠の縁に沿って連続する陰影の変化は許容する場合がある。
+  読取値・他の枠・選択位置の確認は別に行う。
 
 診断で保存後の処理時間と追跡継続を確認してから、実入力の試験を1件ずつ行う。
 

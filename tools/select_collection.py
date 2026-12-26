@@ -20,7 +20,7 @@ from tools.select_collection_capture import (
     Catalog, Detector, Stable, apply_region, load_calibration,
 )
 from tools.select_collection_route import Halt, Point, Route, Walk, SLOTS, guard
-from tools.select_collection_start import InitialSelection
+from tools.select_collection_start import InitialSelection, SelectionRejected
 from tools.select_collection_timing import StartTiming, mark
 
 
@@ -344,6 +344,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     previous_candidate = None
     ready_announced = False
     rejection = "新規フレームで対象曲と譜面枠を確認中"
+    rejection_code = "candidate_missing"
+    rejected_digits = None
     arm_point = None
     initial = None
     selection_track = None
@@ -398,6 +400,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 # verified frame arrives, and old F8 presses cannot rearm.
                 ready = None
                 rejection = "送信元の新規フレーム未確認"
+                rejection_code, rejected_digits = "sender_unconfirmed", None
                 generation = (sample.generation if sample is not None
                               else getattr(source, "poll_generation", None))
                 if arm_generation is not None and generation is not None:
@@ -411,6 +414,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 previous_candidate = None
                 ready = None
                 rejection = "送信元未接続"
+                rejection_code, rejected_digits = "disconnected", None
                 if last_reason != "disconnected":
                     log("[WAIT] Spout未接続。送信名を確認してください")
                     last_reason = "disconnected"
@@ -421,6 +425,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     ready = None
                     previous_candidate = None
                     rejection = "映像の鮮度未確認"
+                    rejection_code, rejected_digits = "stale_frame", None
                     if arm_point is not None:
                         raise Halt("stale capture during arm")
             elif (sample.generation, sample.sequence) != last_token:
@@ -539,15 +544,28 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                     and sample.sequence > prior_sample.sequence
                                     and 0 < sample.at-prior_sample.at <= .40
                                     and sample.image.size == prior_sample.image.size):
+                                timing.compared(prior_sample.at, prior.slot, ob.slot)
                                 try:
                                     InitialSelection(prior, prior_sample, track_temporal=False).observe(ob, now, log=lambda _: None)
                                     ready = (ob, sample)
                                 except Halt as exc:
                                     rejection = str(exc)
+                                    rejection_code, rejected_digits = "selection_unverified", None
+                                    if isinstance(exc, SelectionRejected):
+                                        rejection_code, rejected_digits = exc.code, exc.digits
                             else:
                                 rejection = "連続した新規フレームを確認中"
+                                rejection_code, rejected_digits = "candidate_discontinuous", None
                         else:
                             rejection = "対象曲・譜面枠が未確定または連続観測不足"
+                            rejected_digits = None
+                            if valid:
+                                rejection_code = "candidate_missing"
+                            elif mode == "all" and ob.kind == "song" and ob.slot in (1, 2, 3):
+                                rejection_code = "nov_required"
+                                timing.current["slot"] = ob.slot
+                            else:
+                                rejection_code = "song_unavailable"
                         previous_candidate = (ob, sample) if valid else None
                         if ready is not None and not ready_announced:
                             log(f"[READY] {mode} count={count}; F8受付可能（撮影は解放後の安定確認から）")
@@ -698,7 +716,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             active = win.pressed(win.F8)
             if not started and arm_point is None and active and not latch:
                 if ready is None or not _sender_fresh(ready[1], clock()):
-                    timing.reject(rejection)
+                    if ready is None:
+                        timing.reject(rejection_code, rejected_digits)
+                    else:
+                        timing.reject("stale_frame")
                     log("[REJECT] F8不受理（予約なし）: " + rejection)
                 else:
                     ob, s = ready
@@ -708,6 +729,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         # A foreground rejection is not deferred to a later
                         # selection or focus gain. Require another fresh press.
                         win.disarm()
+                        timing.reject("focus_rejected")
                         log("[REJECT] F8不受理（予約なし）: " + str(exc))
                     else:
                         timing.arm(ob)
