@@ -285,6 +285,29 @@ def _outline_difference(a, b, *, panel=None):
     return None
 
 
+def _glow_erases_detail(dim, bright, light):
+    """Test local RGB structure before discounting the measured highlight.
+
+    A light pulse can cross the ink threshold, but a uniform replacement
+    of a textured stroke is not evidence of illumination. Check both
+    endpoints, including neighborhoods straddling the highlight boundary.
+    """
+    def tiles(image):
+        return np.lib.stride_tricks.sliding_window_view(image, (2, 2), axis=(0, 1))
+
+    affected = tiles(light).any(axis=(-1, -2))
+    a, b = tiles(dim), tiles(bright)
+    for flat, other in ((a, b), (b, a)):
+        # Allow rounding and clipping to the blank signal floor. Detect
+        # texture collapse across any channel, not just the minimum RGB.
+        uniform = np.ptp(flat, axis=(-1, -2)).max(axis=2) <= 2
+        visible = flat.min(axis=2).max(axis=(-1, -2)) > 155
+        textured = np.ptp(other, axis=(-1, -2)).max(axis=2) >= .125 * 85
+        if np.any(affected & uniform & visible & textured):
+            return True
+    return False
+
+
 def _glow_preserves_digits(before, after, index):
     """Corroborate a selected-frame pulse independently of both glyphs.
 
@@ -345,6 +368,13 @@ def _glow_preserves_digits(before, after, index):
     # all the way from the band. It cannot justify a detached highlight.
     tail = rim & np.logical_and.accumulate(strength > 0, axis=0)
     if np.any(strong & ~tail):
+        return False
+    # A strong change cannot have a different color from the pulse
+    # across a whole neighborhood. Individual channels can clip locally.
+    unsupported = strong & (digits[:, :, channels].min(axis=2) + 1 < strength/2)
+    if (np.any(unsupported[:, 1:] & unsupported[:, :-1])
+            or np.any(unsupported[1:] & unsupported[:-1])
+            or _glow_erases_detail(a[depth:], b[depth:], light)):
         return False
     # The strongest changes must taper into the surrounding gradient.
     local = np.lib.stride_tricks.sliding_window_view(np.pad(strength, 1), (3, 3))
