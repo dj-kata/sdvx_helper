@@ -60,3 +60,17 @@ class PulseOcclusion(unittest.TestCase):
             run = Driver([good], False, inject).run(count=1)
             self.assertEqual((run.saved, run.keys), ([0] if gate else [], []), run.reason)
             self.assertIn("digit image changed", run.reason)
+
+    def test_color_gradient_without_stroke_contrast(self):
+        bright = relief(True)
+        for side in (0, 1):
+            x = DIGIT_X[0] + side * (2*DIGIT_WIDTH - 3)
+            for step in (5, 9, 14):
+                damaged = relief(False)
+                for row in range(3):
+                    color = [186]*3
+                    color[side] = 192 + row*step
+                    damaged.paste(tuple(color), (x, 20+row, x+3, 21+row))
+                with self.subTest(side=side, step=step):
+                    self.assertTrue(compare(bright, damaged))
+                    self.assertTrue(compare(damaged, bright))

@@ -301,9 +301,14 @@ def _glow_erases_detail(dim, bright, light):
         # Allow rounding and clipping to the blank signal floor. Detect
         # texture collapse across any channel, not just the minimum RGB.
         uniform = np.ptp(flat, axis=(-1, -2)).max(axis=2) <= 2
-        visible = flat.min(axis=2).max(axis=(-1, -2)) > 155
+        ink = flat.min(axis=2)
+        visible = ink.max(axis=(-1, -2)) > 155
         textured = np.ptp(other, axis=(-1, -2)).max(axis=2) >= .125 * 85
-        if np.any(affected & uniform & visible & textured):
+        # The digit mask uses the minimum channel. A color gradient in
+        # a non-limiting channel cannot restore erased stroke contrast.
+        erased = ((np.ptp(ink, axis=(-1, -2)) == 0)
+                  & (np.ptp(other.min(axis=2), axis=(-1, -2)) >= .125 * 85))
+        if np.any(affected & visible & ((uniform & textured) | erased)):
             return True
     return False
 
