@@ -394,7 +394,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 timing.poll(sample, poll_end, poll_start, status,
                             "save_checkpoint" if intermediate else stage)
             if intermediate:
-                guard(not unconfirmed and _sender_fresh(sample, now),
+                guard(not unconfirmed and _sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
                       "stale or unconfirmed save checkpoint; no arrow")
                 guard(sample.generation == arm_generation and sample.at <= walk._after,
                       "save checkpoint generation/time changed")

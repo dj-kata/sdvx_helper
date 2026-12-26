@@ -124,12 +124,18 @@ function Invoke-SelectStartDiagnostic {
 1. 第4枠で `Invoke-SelectStartDiagnostic -Mode Down` を実行する。
 2. 終了後、同じ曲の NOV に手動で戻し、`Invoke-SelectStartDiagnostic -Mode All` を実行する。
 
-保存後の新規映像で再確認を通過すると `diagnostic_before_input` で正常終了する。
+両方とも、1件保存・矢印0回で `diagnostic_before_input` になれば開始診断は成功。
+どちらかが停止した場合は実入力へ進まず、該当する試行の ZIP を手元で確認する。
 それより前の安全停止では終了コード1でも ZIP を確認する。診断は終了時に
 `[START_TRACE]` と同じ内容を1試行1個の `start-trace.zip` に直接書く。
 コンソールの抽出フィルターは不要。共有する場合はこの ZIP だけにする。
 撮影フォルダ、校正、承認ファイル、コンソール全文は含めない。
 
+- 初回のスクロール追跡中、認識・照合に時間がかかった場合は保存処理の前後でも映像を取得する。
+  `save_checkpoint` は保存確定後に取得順で評価する中間映像。保存に使う5枚は元の同一フレームから切り出す。
+  中間映像からは入力せず、保存後に発行された新しい映像で再確認する。
+  `reason_code=acquisition_gap` は追跡の取得間隔超過、`digit_changed` は桁画像差。
+  桁比較で止まり追跡が未評価なら `tracking` は `not evaluated` のままになる。
 - F8 不受理時は直近4回までの `F8 rejected` 行を見る。終了行の `F9` は利用者による停止。
   `reason_code` は枠変更が `slot_changed`、読取値変更が `levels_changed`、桁画像差が
   `digit_changed`、前面確認の拒否が `focus_rejected`、新規映像未確認が `sender_unconfirmed`。

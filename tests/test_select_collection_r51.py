@@ -62,6 +62,10 @@ class SaveInterval(unittest.TestCase):
                 if work and 1.05 < clock.now < 1.05 + work + delay:
                     if fault == "different":
                         image = lower
+                    if fault == "digit":
+                        from tools.select_propose_image import DIGIT_X
+                        x = cap.BOXES["levels"][0] + DIGIT_X[0]
+                        image.putpixel((x, cap.BOXES["levels"][1] + 20), (199,)*3)
                     if fault == "generation":
                         generation = ("private sender", 10)
                 self.last = app.Sample(image, generation, seq, at, True)
@@ -146,11 +150,14 @@ class SaveInterval(unittest.TestCase):
                 self.assertEqual(taps[0][1], rows[-2]["acquired"])
 
     def test_checkpoint_fault_cannot_be_hidden_by_a_good_final_frame(self):
-        for fault in ("different", "generation", "frozen", "unconfirmed", "stop", "focus", "save"):
+        for fault in ("different", "digit", "generation", "frozen", "unconfirmed", "stop", "focus", "save"):
             with self.subTest(fault=fault):
                 reason, saved, taps, rows = self.drive(work=.18, delay=.23, fault=fault)
                 self.assertEqual((saved, taps), (0 if fault == "save" else 1, []), reason)
                 self.assertNotEqual(reason, "count_limit")
+                if fault == "digit":
+                    self.assertEqual(rows[-2]["reason_code"], "digit_changed")
+                    self.assertEqual(rows[-2]["tracking"], "not evaluated")
                 if fault == "different":
                     self.assertEqual(rows[-2]["stage"], "save_checkpoint")
                     self.assertEqual(rows[-2]["reason_code"], "levels_changed")
