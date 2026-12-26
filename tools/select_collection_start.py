@@ -128,7 +128,14 @@ def _edge_shading(a, b, contour):
     # need support from adjacent changes on the existing glyph.
     remaining = set(zip(*np.nonzero(changed)))
     total = len(remaining)
-    supported = False
+    # Quantization can leave scattered rounding differences on solid
+    # foreground at the rim. They cannot establish shading themselves.
+    rounded_ink = (distance == 0) & (np.minimum(a, b) >= .8) & (np.maximum(a, b) < 1)
+    # digit_crop uses 85 levels of contrast. Compare integer steps so
+    # floating-point rounding is symmetric at both ends of the range.
+    quantized = np.all(np.abs(np.rint(a*85) - np.rint(b*85)) <= 1)
+    detached = 0
+    largest = 0
     while remaining:
         group = [remaining.pop()]
         for row, col in group:
@@ -140,14 +147,16 @@ def _edge_shading(a, b, contour):
         index = tuple(zip(*group))
         border = np.count_nonzero(distance[index] == 0)
         if outside[index].any() and border < 2:
-            return False
+            if not (quantized and rounded_ink[index].all()):
+                return False
+            detached += len(group)
         if crossing[index].any() and len(group) < 3:
             return False
         if (border >= 3 and len(group) >= max(6, total / 4)
                 and np.ptp(index[0]) and np.ptp(index[1])
                 and min(np.ptp(a[index]), np.ptp(b[index])) >= .125):
-            supported = True
-    return supported
+            largest = max(largest, len(group))
+    return largest > 0 and (not detached or largest > total / 2)
 
 
 def _outline_difference(a, b):
@@ -188,7 +197,11 @@ def _outline_difference(a, b):
     y, x = np.nonzero(common)
     dy, dx = np.nonzero(delta >= .25 * delta.max())
     if not edge and (np.ptp(dy) < .5 * np.ptp(y) or np.ptp(dx) < .5 * np.ptp(x)):
-        return "localized contour change"
+        # A weak rim gradient can be entirely inside the shared contour.
+        # Require the same connected tonal evidence and a stable silhouette.
+        if (outside.any() or np.any(left ^ right) or delta.max() >= .125
+                or not _edge_shading(a, b, contour)):
+            return "localized contour change"
     ink_a = np.where(a > DIGIT_BLANK_MAX, a, 0)
     ink_b = np.where(b > DIGIT_BLANK_MAX, b, 0)
     for axis in (0, 1):
