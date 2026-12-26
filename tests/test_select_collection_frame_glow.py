@@ -62,9 +62,12 @@ class FrameGlow(unittest.TestCase):
     def test_pulse_does_not_cover_corner_damage_or_stroke_faults(self):
         x = DIGIT_X[0]
         for color in ("white", "black"):
-            for dx, dy in ((0, 20), (51, 20), (7, 40), (35, 40)):
+            for dx, dy in ((0, 20), (51, 20), (10, 40), (35, 40)):
                 bad = glow(72)
-                bad.paste(color, (x+dx, dy, x+dx+3, dy+5))
+                box = (x+dx, dy, x+dx+3, dy+5)
+                original = bad.crop(box).tobytes()
+                bad.paste(color, box)
+                self.assertNotEqual(original, bad.crop(box).tobytes())
                 self.assertTrue(compare(glow(), bad))
         bad = glow(72)
         bad.paste(bad.crop((x, 20, x+54, 70)), (x, 21))
