@@ -358,8 +358,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     timing = StartTiming(clock)
     operations = OperationTrace(log)
     last_observed_sample = None
-    # Only the first pending arrow needs the pinned start tracker. Keep
-    # publications on the polling thread, in acquisition order.
+    # Keep save checkpoints on the polling thread in acquisition order.
+    # Each pending arrow retains its own pinned selection until the tap.
     checkpoints = []
 
     def checkpoint():
@@ -605,10 +605,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             log("[VARIANT_SAVE] " + json.dumps(diagnose(current),
                                                              ensure_ascii=False, allow_nan=False))
                         # Analysis may already have used a poll period. Sample
-                        # at both boundaries of the blocking first write. Walk
+                        # at both boundaries of the blocking write. Walk
                         # validates these frames after durable confirmation and
                         # cannot consume the arrow until a later publication.
-                        bridge = (walk.last_confirmed is None and active_track is not None
+                        bridge = (walk.route.waiting is not None and active_track is not None
                                   and active_track.tracked_authorized and clock() - sample.at >= .05)
                         if bridge:
                             checkpoint()
@@ -720,7 +720,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     evidence = active_track.tracking if active_track is not None else None
                     if active_track is not None and active_track.restored_static:
                         walk.restart_stationary_window(active_track.identity)
-                    guard(original_position or walk.pending is None,
+                    guard(original_position or walk.pending is None or intermediate,
                           "initial reference moved after save; no arrow")
                     # Unverified moving frames do not accumulate stability.
                     # Positively continuous frames can accumulate a fresh
@@ -732,7 +732,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     timing.mark("walk_start")
                     walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
                                timestamp=sample.at, save=save, tap=tap, now=now,
-                               tracking=evidence)
+                               tracking=evidence, checkpoint=intermediate)
                     timing.mark("walk_end")
                     if operations.active is not None and (walk.pending is not None or walk.done):
                         operations.end(walk, walk.reason if walk.done else None, sample)

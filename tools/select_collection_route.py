@@ -74,9 +74,9 @@ class Point:
     def name(self):
         return SLOTS[self.slot]
 
-    def tracks(self, ob, tracking):
+    def tracks(self, ob, tracking, *, checkpoint=False):
         return (self.tracking_identity is not None
-                and _tracking_ready(tracking)
+                and (_tracking_continuous(tracking) if checkpoint else _tracking_ready(tracking))
                 and self.tracking_identity == _tracking_identity(tracking)
                 and ob.kind == "song" and self.geometry == ob.geometry
                 and self.slot == ob.slot and self.levels == tuple(ob.levels)
@@ -123,12 +123,12 @@ class Point:
         optional = getattr(self.adjacent_below, "optional_source", None)
         return bool(optional and optional(self.sig))
 
-    def down_evidence_unchanged(self, ob, *, tracking=None):
+    def down_evidence_unchanged(self, ob, *, tracking=None, checkpoint=False):
         """If a neighboring-row witness was retained, it must still hold."""
         check = getattr(self.adjacent_below, "source_matches", None)
         if check is None:
             return True
-        if self.tracks(ob, tracking) and not self.variant_anchor:
+        if self.tracks(ob, tracking, checkpoint=checkpoint) and not self.variant_anchor:
             art = getattr(getattr(self.sig, "row", None), "same_art", None)
             check_row = getattr(self.adjacent_below, "same_position", None)
             return bool(art and art(getattr(ob.sig, "row", None)) and check_row
@@ -266,11 +266,11 @@ class Route:
         self.last = replace(self.last, adjacent_below=None, adjacent_two_below=None)
         self._last_titles_stationary = False
 
-    def retain_down_row_witnesses(self, ob, *, tracking=None):
+    def retain_down_row_witnesses(self, ob, *, tracking=None, checkpoint=False):
         """Irreversibly drop optional row evidence if a later source frame disagrees."""
         if self.last.row_stable:
             row = getattr(self.last.sig, "row", None)
-            tracked = self.last.tracks(ob, tracking) and not self.last.variant_anchor
+            tracked = self.last.tracks(ob, tracking, checkpoint=checkpoint) and not self.last.variant_anchor
             check = getattr(row, "same_art" if tracked else "same_position", None)
             if check is None or not check(getattr(ob.sig, "row", None)):
                 self.last = replace(self.last, row_stable=False)
@@ -278,9 +278,9 @@ class Route:
         if check is not None and not check(getattr(ob, "adjacent_two_below", None)):
             self.last = replace(self.last, adjacent_two_below=None)
 
-    def require_down_evidence(self, ob, reason, *, tracking=None):
-        self.retain_down_row_witnesses(ob, tracking=tracking)
-        if self.last.down_evidence_unchanged(ob, tracking=tracking):
+    def require_down_evidence(self, ob, reason, *, tracking=None, checkpoint=False):
+        self.retain_down_row_witnesses(ob, tracking=tracking, checkpoint=checkpoint)
+        if self.last.down_evidence_unchanged(ob, tracking=tracking, checkpoint=checkpoint):
             return
         if not self.last.optional_down_evidence():
             raise Halt(reason)
@@ -962,7 +962,8 @@ class Walk:
             self._initial_track_identity = None
             self._initial_continuity = False
 
-    def frame(self, ob, *, generation, sequence, timestamp, save, tap, now=None, tracking=None):
+    def frame(self, ob, *, generation, sequence, timestamp, save, tap, now=None, tracking=None,
+              checkpoint=False):
         now = self.clock() if now is None else now
         if not self.check(now):
             return
@@ -997,13 +998,22 @@ class Walk:
                               and (not self._initial_continuity or _tracking_continuous(tracking)),
                               "initial selection tracking lost; explicit restart required")
                     self._initial_continuity |= _tracking_continuous(tracking)
+            if checkpoint:
+                # Continuous pane evidence may be short of send readiness.
+                # Validate the pinned ID and all other witnesses, then wait.
+                guard(self.pending is not None and self.route.last.tracks(ob, tracking, checkpoint=True),
+                      "selection tracking lost at save checkpoint")
             if self.pending is not None:
-                self.route.last.require_unchanged(ob, self.route.variant_policy,
-                      "selection or approved variant evidence changed after save/before arrow",
-                      tracking=tracking)
+                if not checkpoint or self.route.last.variant_anchor:
+                    self.route.last.require_unchanged(ob, self.route.variant_policy,
+                          "selection or approved variant evidence changed after save/before arrow",
+                          tracking=tracking)
                 if self.pending == "DOWN":
                     self.route.require_down_evidence(ob,
-                          "adjacent row or title position changed after save/before arrow", tracking=tracking)
+                          "adjacent row or title position changed after save/before arrow",
+                          tracking=tracking, checkpoint=checkpoint)
+                if checkpoint:
+                    return
                 # Timestamp, not merely a distinct token, must be later than
                 # the completion of the save/check that caused this key.
                 if timestamp <= self._after:
