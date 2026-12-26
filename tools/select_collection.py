@@ -358,6 +358,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     timing = StartTiming(clock)
     operations = OperationTrace(log)
     last_observed_sample = None
+    # Only the first pending arrow needs the pinned start tracker. Keep
+    # publications on the polling thread, in acquisition order.
+    checkpoints = []
+
+    def checkpoint():
+        start = clock()
+        frame = source.poll()
+        checkpoints.append((frame, start, clock()))
+
     try:
         log("[WAIT] 楽曲を選択し、READY後にゲームを前面にしてF8を押して離す。F9停止")
         if latch:
@@ -367,9 +376,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 raise Halt("F9 stop")
             if started or arm_point is not None:
                 win.check()
-            poll_start = None if timing.closed else clock()
-            sample = source.poll()
-            now = clock()
+            intermediate = bool(checkpoints)
+            if intermediate:
+                sample, poll_start, poll_end = checkpoints.pop(0)
+            else:
+                poll_start = None if timing.closed else clock()
+                sample = source.poll()
+                poll_end = clock()
+            now = clock() if intermediate else poll_end
             unconfirmed = _unconfirmed_sender(source, sample)
             if not timing.closed:
                 status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
@@ -377,7 +391,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                           else "new" if _sender_fresh(sample, now) else "stale")
                 stage = ("post_save" if timing.saved else "settling" if started else
                          "armed" if arm_point is not None else "candidate")
-                timing.poll(sample, now, poll_start, status, stage)
+                timing.poll(sample, poll_end, poll_start, status,
+                            "save_checkpoint" if intermediate else stage)
+            if intermediate:
+                guard(not unconfirmed and _sender_fresh(sample, now),
+                      "stale or unconfirmed save checkpoint; no arrow")
+                guard(sample.generation == arm_generation and sample.at <= walk._after,
+                      "save checkpoint generation/time changed")
+                guard((sample.generation, sample.sequence) != last_token,
+                      "cached save checkpoint; no arrow")
             if initial is not None and (walk is None or walk.last_confirmed is None):
                 generation = (sample.generation if sample is not None
                               else getattr(source, "poll_generation", None))
@@ -506,6 +528,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     else:
                         original_position = active_track.observe(ob, now, log=log)
                 except Halt as exc:
+                    if active_track is not None:
+                        timing.failure(active_track, exc)
                     if active_track is not None and ob.parts is not None and active_track.reference.parts is not None:
                         # Separate raw differences, digit continuity and actual tracking.
                         from tools.select_collection_variants import _region_stats
@@ -580,6 +604,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         if diagnose is not None:
                             log("[VARIANT_SAVE] " + json.dumps(diagnose(current),
                                                              ensure_ascii=False, allow_nan=False))
+                        # Analysis may already have used a poll period. Sample
+                        # at both boundaries of the blocking first write. Walk
+                        # validates these frames after durable confirmation and
+                        # cannot consume the arrow until a later publication.
+                        bridge = (walk.last_confirmed is None and active_track is not None
+                                  and active_track.tracked_authorized and clock() - sample.at >= .05)
+                        if bridge:
+                            checkpoint()
                         with timing.recording():
                             result = recorder.record(current, stable_frames=walk.stable_frames,
                                 stable_ms=round(1000*(sample.at-walk.stable_since)),
@@ -587,7 +619,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             if not timing.closed:
                                 status = result[0] if isinstance(result, tuple) else result
                                 timing.current["record"] = status if status in ("saved", "duplicate") else "invalid"
-                            return result
+                        if bridge and clock() - checkpoints[-1][2] >= .05:
+                            checkpoint()
+                        return result
 
                     def send(key, entry):
                         # Immediately recheck latest acquisition and actual foreground.
@@ -747,6 +781,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 ready = None
                 log("[WAIT] F8解放済み。固定位置と新規フレームの安定を確認中")
             latch = active
+            if checkpoints or intermediate:
+                continue
             timing.mark("wait_start")
             sleep(.05)
             timing.mark("wait_end")

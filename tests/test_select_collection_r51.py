@@ -19,7 +19,7 @@ class SaveInterval(unittest.TestCase):
         cls.detector = live.ContinuousCollector.detector
 
     def drive(self, *, delay=0., disconnected=False, diagnostic=False, mode="down",
-              slow_analysis=False, cached=False, buffered=False):
+              slow_analysis=False, cached=False, buffered=False, work=0., fault=None):
         clock = live.FakeClock()
         logs, taps = [], []
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -34,6 +34,12 @@ class SaveInterval(unittest.TestCase):
             buffered_sent = False
 
             def poll(self):
+                if work and 1.05 < clock.now < 1.05 + work + delay:
+                    if fault == "frozen":
+                        return self.last
+                    if fault == "unconfirmed":
+                        return app.Sample(self.last.image, self.last.generation, self.last.sequence,
+                                          self.last.at, False)
                 if recorder.saved:
                     if disconnected:
                         return None
@@ -52,13 +58,24 @@ class SaveInterval(unittest.TestCase):
                     image = live.neighbor(lower, upper, -174)
                 else:
                     image = live.neighbor(live.picture(0, 0, seq // 5), lower, 174)
-                self.last = app.Sample(image, ("private sender", 9), seq, at, True)
+                generation = ("private sender", 9)
+                if work and 1.05 < clock.now < 1.05 + work + delay:
+                    if fault == "different":
+                        image = lower
+                    if fault == "generation":
+                        generation = ("private sender", 10)
+                self.last = app.Sample(image, generation, seq, at, True)
                 return self.last
 
         stream = Source()
         class Keys(live.Keys):
             def pressed(self, key):
-                return clock.now > 9 if key == self.F9 else .25 <= clock.now < .4
+                return clock.now > (1.4 if fault == "stop" else 9) if key == self.F9 else .25 <= clock.now < .4
+
+            def check(self):
+                super().check()
+                if fault == "focus" and clock.now >= 1.4:
+                    raise Halt("focus lost")
 
             def tap(self, key):
                 nonlocal upper
@@ -75,9 +92,13 @@ class SaveInterval(unittest.TestCase):
             def save(*args, **kwargs):
                 if not recorder.saved and not slow_analysis:
                     clock.sleep(delay)
+                    if fault == "save":
+                        raise Halt("storage failed")
                 return original_save(*args, **kwargs)
             def analyze(image):
                 ob = detect(image)
+                if clock.now == 1.05:
+                    clock.sleep(work)
                 if slow_analysis and clock.now == .95:
                     clock.sleep(delay)
                 return ob
@@ -106,6 +127,34 @@ class SaveInterval(unittest.TestCase):
             self.assertFalse(any(s.startswith(("[KEY]", "[OP]")) for s in logs))
         return reason, recorder.saved, taps, rows
 
+    def test_processing_and_write_overlap_live_publications(self):
+        for diagnostic in (True, False):
+            reason, saved, taps, rows = self.drive(work=.18, delay=.23, diagnostic=diagnostic)
+            store = next(r for r in rows if r.get("record"))
+            times = store["times"]
+            self.assertAlmostEqual(times["record_start"] - store["acquired"], .18)
+            self.assertAlmostEqual(times["record_end"] - times["record_start"], .23)
+            samples = [r for r in rows if r["stage"] == "save_checkpoint"]
+            self.assertEqual([r["interval_ms"] for r in samples], [180, 230])
+            self.assertTrue(all(r["tracking"] == "tracking" for r in samples))
+            self.assertGreater(rows[-2]["acquired"], times["record_end"])
+            if diagnostic:
+                self.assertEqual((reason, saved, taps), ("diagnostic_before_input", 1, []))
+            else:
+                self.assertEqual((reason, saved, [k for _, _, k in taps]), ("count_limit", 2, ["DOWN"]))
+                self.assertGreater(taps[0][0], times["record_end"])
+                self.assertEqual(taps[0][1], rows[-2]["acquired"])
+
+    def test_checkpoint_fault_cannot_be_hidden_by_a_good_final_frame(self):
+        for fault in ("different", "generation", "frozen", "unconfirmed", "stop", "focus", "save"):
+            with self.subTest(fault=fault):
+                reason, saved, taps, rows = self.drive(work=.18, delay=.23, fault=fault)
+                self.assertEqual((saved, taps), (0 if fault == "save" else 1, []), reason)
+                self.assertNotEqual(reason, "count_limit")
+                if fault == "different":
+                    self.assertEqual(rows[-2]["stage"], "save_checkpoint")
+                    self.assertEqual(rows[-2]["reason_code"], "levels_changed")
+
     def test_slow_storage_loses_observations_without_losing_publications(self):
         reason, saved, taps, rows = self.drive(delay=.32)
         self.assertEqual((saved, taps), (1, []), reason)
@@ -114,6 +163,7 @@ class SaveInterval(unittest.TestCase):
         self.assertEqual(last["source"], "new")
         self.assertGreater(last["sequence"] - store["sequence"], 30)
         self.assertEqual(last["tracking"], "acquisition gap")
+        self.assertEqual(last["reason_code"], "acquisition_gap")
         self.assertEqual(last["interval_ms"], 370)
         self.assertIsNone(last["panes"])
         self.assertIn("measured_dx", last["vs_previous"])

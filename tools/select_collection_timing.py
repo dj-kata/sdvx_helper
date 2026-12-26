@@ -120,6 +120,16 @@ class StartTiming:
         self.rejections.append({**self.current, "stage": "F8 rejected",
                                 "reason_code": code, "digit_failures": digits})
 
+    def failure(self, selection, error):
+        if self.closed:
+            return
+        from tools.select_collection_start import SelectionRejected
+        trace = selection.evaluated_trace
+        if trace is not None and trace.status == "acquisition gap":
+            self.current["reason_code"] = "acquisition_gap"
+        elif isinstance(error, SelectionRejected):
+            self.current.update(reason_code=error.code, digit_failures=error.digits)
+
     def evaluated(self, selection, ob):
         if self.closed:
             return
