@@ -1541,6 +1541,9 @@ class ScoreViewer(QMainWindow):
 
     def _try_auto_register(self):
         """自動登録を試みる（同一データの重複登録は防ぐ）"""
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            self.statusBar().showMessage("DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.", 0)
+            return
         if self._edit_data.get('held'):
             return
         data  = self._edit_data
@@ -1649,7 +1652,7 @@ class ScoreViewer(QMainWindow):
                     return
             self._edit_candidate_list.clearSelection()
         added = self._do_register(title, diff, score, exscore, lamp)
-        if not added:
+        if not added and getattr(self.result_database, "storage_is_unsafe", False) is not True:
             QMessageBox.information(self, "情報",
                 "スコアに更新がなかったため登録をスキップしました\n"
                 "（現在の自己ベスト以下のスコア・ランプ）")
@@ -1659,6 +1662,10 @@ class ScoreViewer(QMainWindow):
 
         編集モード中は、曲名候補とランプコンボで補正された値を使用する。
         """
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            QMessageBox.critical(self, "DBエラー / Database error",
+                                 "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.")
+            return False
         if self._edit_data.get('held'):
             return False
         data = self._edit_data
@@ -1690,7 +1697,8 @@ class ScoreViewer(QMainWindow):
 
         added = self._do_register(title, diff, score, exscore, lamp)
         if not added:
-            self.statusBar().showMessage("更新がなかったため登録をスキップしました", 3000)
+            if getattr(self.result_database, "storage_is_unsafe", False) is not True:
+                self.statusBar().showMessage("更新がなかったため登録をスキップしました", 3000)
             return False
 
         self.last_registered_select_title = title
@@ -1707,6 +1715,13 @@ class ScoreViewer(QMainWindow):
         auto: bool = False,
     ) -> bool:
         """result_database に1件登録して保存・テーブル更新する。"""
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            message = "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app."
+            if auto:
+                self.statusBar().showMessage(message, 0)
+            else:
+                QMessageBox.critical(self, "DBエラー / Database error", message)
+            return False
         info  = self.result_database.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
         result = OneResult(
@@ -1728,7 +1743,10 @@ class ScoreViewer(QMainWindow):
         try:
             added = self.result_database.add(result)
         except BatchRecoveryError as exc:
-            QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+            if auto:
+                self.statusBar().showMessage(str(exc), 0)
+            else:
+                QMessageBox.critical(self, "DBエラー / Database error", str(exc))
             return False
         if added:
             self._refresh_song_row(title, diff)
@@ -1762,7 +1780,7 @@ class ScoreViewer(QMainWindow):
                 QMessageBox.critical(self, "DBエラー / Database error", str(exc))
                 return
             if not deleted:
-                if self.result_database.storage_is_unsafe is True:
+                if getattr(self.result_database, "storage_is_unsafe", False) is True:
                     QMessageBox.critical(self, "DBエラー / Database error",
                         "DBの復旧に失敗しました。再試行せず再起動してください。 / "
                         "Database recovery failed. Do not retry; restart the app.")

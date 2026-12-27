@@ -120,7 +120,8 @@ class ResultDatabase:
         self.ws_thread = None
         self.mobile_http_server = None
         # 新方式: RivalManager (起動後に外部から設定される)
-        self.rival_manager = None
+        self._rival_manager = None
+        self._shares_rival_storage = False
         self.jacket_dir = Path("jackets")
         self.jacket_dir.mkdir(exist_ok=True)
         self._jacket_status_path = self.jacket_dir / "_status.json"
@@ -278,8 +279,39 @@ class ResultDatabase:
     # ─── 登録 ─────────────────────────────────────────────────────────────────
 
     @property
+    def rival_manager(self):
+        return self._rival_manager
+
+    @rival_manager.setter
+    def rival_manager(self, manager):
+        # Bind once, using the actual SQLite file identities (including
+        # aliases), not the account label. Neither connection is replaced.
+        with self._mobile_api_lock:
+            shared = False
+            if manager is not None:
+                rival_path = manager.db.db_path
+                personal_path = self.db.db_path
+                if os.path.normcase(os.path.realpath(personal_path)) == os.path.normcase(os.path.realpath(rival_path)):
+                    shared = True
+                else:
+                    try:
+                        shared = os.path.samefile(personal_path, rival_path)
+                    except OSError:
+                        pass
+                if shared:
+                    manager.bind_personal_storage_lock(
+                        self._mobile_api_lock, lambda: self.storage_is_busy)
+            self._rival_manager = manager
+            self._shares_rival_storage = shared
+
+    @property
+    def rival_storage_blocks_results(self):
+        return (self._shares_rival_storage
+                and self._rival_manager.storage_is_unsafe is True)
+
+    @property
     def storage_is_unsafe(self):
-        return self._storage_unsafe
+        return self._storage_unsafe or self.rival_storage_blocks_results
 
     @property
     def storage_is_busy(self):
@@ -287,6 +319,11 @@ class ResultDatabase:
             return self._result_batch_owner is not None or self.db.in_transaction
 
     def _require_storage(self):
+        if self.rival_storage_blocks_results:
+            raise BatchRecoveryError(
+                "共有DBのライバル処理の復旧に失敗しました。書込みを停止しました。再起動してください。 / "
+                "Shared database rival recovery failed. Result writes stopped; restart the app."
+            )
         if self._storage_unsafe:
             raise BatchRecoveryError(
                 "スコアDBの復旧に失敗しました。書込み・アカウント切替を停止しました。再起動してください。 / "
@@ -316,6 +353,7 @@ class ResultDatabase:
         """Run SQL and COMMIT while the caller owns the idle connection lock."""
         try:
             value = write()
+            self._require_storage()
             self.db.commit()
             return value
         except BaseException:
@@ -370,6 +408,7 @@ class ResultDatabase:
         if self._result_batch_owner is not threading.current_thread():
             raise sqlite3.OperationalError("Another result transaction is active")
         try:
+            self._require_storage()
             if self._result_batch_failed:
                 raise sqlite3.OperationalError("Result batch has a failed write")
             self.db.commit()
@@ -400,7 +439,15 @@ class ResultDatabase:
 
     def add(self, result: OneResult, commit: bool = True) -> bool:
         with self._mobile_api_lock:
-            self._require_storage()
+            try:
+                self._require_storage()
+            except BatchRecoveryError:
+                # An implicit batch has no context manager to unwind it.
+                # Abort only our own; a foreign caller must not touch it.
+                if (not commit and not self._result_batch_explicit
+                        and self._result_batch_owner is threading.current_thread()):
+                    self._recover_result_batch()
+                raise
             if commit:
                 self._require_idle_storage()
                 return self._add_result_locked(result, commit=True)
@@ -636,7 +683,6 @@ class ResultDatabase:
     def commit(self):
         """Commit only the current thread's implicit batch, never another's."""
         with self._mobile_api_lock:
-            self._require_storage()
             if self._result_batch_owner is not None:
                 if self._result_batch_explicit:
                     raise sqlite3.OperationalError("Explicit result batch owns commit")
@@ -739,6 +785,7 @@ class ResultDatabase:
                     "image_path": getattr(res, "image_path", None),
                 }
                 self.db.insert_personal_result(data)
+            self._require_storage()
             self.db.commit()
             committed = True
 
@@ -774,6 +821,7 @@ class ResultDatabase:
                     )
                     updated += 1
             if updated:
+                self._require_storage()
                 self.db.commit()
                 logger.info(f"v1曲名表記をv2/portal表記へ更新: {updated} 件")
         except BaseException as exc:

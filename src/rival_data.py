@@ -13,7 +13,7 @@ import traceback
 import datetime
 import threading
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable, Dict, List, Tuple, Optional
 
@@ -377,6 +377,8 @@ class RivalManager(QObject):
         self._closing = False
         self._closed = False
         self._storage_unsafe = False
+        self._personal_storage_lock = None
+        self._personal_storage_busy = None
         self.rivals:            List[RivalData]         = []
         self._worker:           Optional[RivalFetchWorker] = None
         self.last_fetch_time:   Optional[str]           = None
@@ -447,26 +449,42 @@ class RivalManager(QObject):
     def storage_is_busy(self):
         return not self._closed and self.db.in_transaction
 
+    def bind_personal_storage_lock(self, lock, is_busy):
+        """Serialize shared-file mutations with personal SQL and final COMMIT."""
+        self._personal_storage_lock = lock
+        self._personal_storage_busy = is_busy
+
     @contextmanager
     def _cache_transaction(self):
-        # Never take over pending work on this separate SQLite connection.
-        if (QThread.currentThread() != self.thread() or self._closing
-                or self._storage_unsafe or self.storage_is_busy):
+        # Serialize only when both connections refer to the same file.
+        # This makes the personal precommit poison check and the rival
+        # failure transition mutually exclusive, even on import threads.
+        # Check the Qt owner before taking a lock held by a worker.
+        if QThread.currentThread() != self.thread():
             raise RuntimeError("Rival cache storage is not available")
-        try:
-            yield
-            self.db.commit()
-        except BaseException:
+        with self._personal_storage_lock or nullcontext():
+            # Never take over pending work on this separate SQLite connection.
+            if (self._closing or self._storage_unsafe or self.storage_is_busy):
+                raise RuntimeError("Rival cache storage is not available")
+            # A shared personal batch may have staged rows while releasing
+            # its mutex between inserts. Do not wait for a SQLite writer
+            # lock while holding the mutex the importing worker needs.
+            if self._personal_storage_busy is not None and self._personal_storage_busy():
+                raise RuntimeError("Personal result transaction is active; retry rival cache update later")
             try:
-                self.db.rollback()
-                if self.db.in_transaction:
-                    raise RuntimeError("Rival transaction remains after rollback")
+                yield
+                self.db.commit()
             except BaseException:
-                self._storage_unsafe = True
-                logger.exception("Rival cache rollback failed; writes and account changes are disabled")
-                self.storage_recovery_failed.emit()
+                try:
+                    self.db.rollback()
+                    if self.db.in_transaction:
+                        raise RuntimeError("Rival transaction remains after rollback")
+                except BaseException:
+                    self._storage_unsafe = True
+                    logger.exception("Rival cache rollback failed; writes and account changes are disabled")
+                    self.storage_recovery_failed.emit()
+                    raise
                 raise
-            raise
 
     def _delete_stale_cache_rows(self):
         """設定から消えた CSV ライバル、および無効時の Portal キャッシュを削除する。"""

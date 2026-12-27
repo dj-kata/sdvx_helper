@@ -165,11 +165,11 @@ class MainWindow(MainWindowUI):
         self.rival_manager.storage_recovery_failed.connect(
             self._on_rival_storage_recovery_failed, Qt.QueuedConnection,
         )
+        self.result_database.rival_manager = self.rival_manager
         self.rival_manager.load_cache(
             self.config.rivals,
             include_portal=bool(self.config.portal_token),
         )
-        self.result_database.rival_manager = self.rival_manager
         portal_fn = (self.portal_manager.get_rivals
                      if self.config.portal_token else None)
         QTimer.singleShot(2000, lambda: self.rival_manager.start_fetch(
@@ -570,6 +570,10 @@ class MainWindow(MainWindowUI):
         """F7: 選曲画面から現在曲の自己ベストを登録する。"""
         if self.__dict__.get("_account_closing", False):
             return
+        if getattr(getattr(self, "result_database", None), "storage_is_unsafe", False) is True:
+            self.statusBar().showMessage(
+                "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.", 0)
+            return
         if self.current_mode != detect_mode.select:
             logger.info(f"F7選曲登録スキップ: 選曲画面ではありません mode={self.current_mode}")
             self.statusBar().showMessage("選曲画面ではないのでスキップします", 3000)
@@ -624,6 +628,8 @@ class MainWindow(MainWindowUI):
                 )
             else:
                 self.statusBar().showMessage("更新がなかったため登録をスキップしました", 3000)
+        except BatchRecoveryError as exc:
+            self.statusBar().showMessage(str(exc), 0)
         except Exception:
             logger.error(f"F7選曲登録エラー:\n{traceback.format_exc()}")
             self.statusBar().showMessage("選曲画面からの登録でエラーが発生しました", 5000)
@@ -716,8 +722,9 @@ class MainWindow(MainWindowUI):
     def _rival_storage_blocks_results(self):
         paths = getattr(self, "_account_paths", None)
         rival = getattr(self, "rival_manager", None)
-        return (getattr(rival, "storage_is_unsafe", False) is True
-                and paths is not None and paths.score_db == paths.rival_db)
+        return (getattr(self.result_database, "rival_storage_blocks_results", False) is True
+                or (getattr(rival, "storage_is_unsafe", False) is True
+                    and paths is not None and paths.score_db == paths.rival_db))
 
     def _rival_recovery_message(self):
         jp = self.config.language == "ja"
@@ -904,6 +911,9 @@ class MainWindow(MainWindowUI):
     def import_score_csv(self):
         jp = self.config.language == 'ja'
         title = self.ui.menu.import_score_csv
+        if self.result_database.storage_is_unsafe is True:
+            QMessageBox.warning(self, title, "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.")
+            return
         filename, _ = QFileDialog.getOpenFileName(self, title, '', 'CSV (*.csv)')
         if not filename:
             return
