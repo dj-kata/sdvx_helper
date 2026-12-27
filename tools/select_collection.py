@@ -220,9 +220,11 @@ def _unconfirmed_sender(source, sample):
 class _SourceEcho:
     """One fully classified Down source echo, scoped to its operation.
 
-    Only share recognition results after exact equality of independently
-    acquired *entire* effective RGB images. This is not a sample cache:
-    the caller still has to validate/consume the actual new acquisition.
+    Share recognition results only on exact normalized equality of every
+    Detector input region. This is not a sample cache: each actual new
+    acquisition still passes the route's full per-frame checks. A fully
+    recognized pre-key frame is an eligible seed, but not a source-echo
+    classification until the first post-key publication is checked.
     """
 
     witness: object
@@ -231,9 +233,11 @@ class _SourceEcho:
     at: float
     size: tuple
     pixels: bytes
+    full_pixels: bytes
     observation: object
     detector: object
     config: tuple
+    classified: bool = True
 
     @staticmethod
     def configuration(detector):
@@ -245,11 +249,30 @@ class _SourceEcho:
                 and not witness.arrived and witness.skip is None
                 and witness.conflict is None and 0 <= now-witness.at < .4)
 
+    def evidence(self, image):
+        if (self.configuration(self.detector) != self.config
+                or image.size != self.size):
+            return None
+        return self.detector.echo_pixels(image, self.observation.geometry)
+
     def matches(self, witness, sample, image, pixels):
         return (witness is self.witness and sample.generation == self.generation
                 and sample.sequence > self.sequence and sample.at > self.at
-                and self.configuration(self.detector) == self.config
-                and image.size == self.size and pixels == self.pixels)
+                and pixels is not None and pixels == self.pixels)
+
+    @classmethod
+    def from_observation(cls, witness, sample, image, ob, *, classified):
+        origin = getattr(ob, "_source_echo_detector", None)
+        if (type(origin) is not Detector or origin._echo_observation is not ob
+                or origin._echo_configuration != cls.configuration(origin)
+                or image.mode != "RGB"):
+            return None
+        pixels = origin.echo_pixels(image, ob.geometry)
+        if pixels is None or pixels != origin._echo_pixels:
+            return None
+        return cls(witness, sample.generation, sample.sequence, sample.at,
+                   image.size, pixels, image.tobytes(), ob, origin,
+                   cls.configuration(origin), classified)
 
 
 def run_manual(source, detector, recorder, *, once=False, region=None, stop=lambda: False,
@@ -332,7 +355,11 @@ class OperationTrace:
         self.emit("request_result", id=entry["id"], key=entry["key"],
                   request_frame=entry["request_frame"], pre_send_frame=entry["pre_send_frame"],
                   adapter_called=entry["adapter_called"], api_receipt=actual,
-                  stop_reason=error, verification_rejection=entry.get("verification_rejection"))
+                  stop_reason=error, verification_rejection=entry.get("verification_rejection"),
+                  **({"pre_send_timing_ms":entry["pre_send_timing_ms"],
+                      "current_recognition_reused":entry.get("current_recognition_reused"),
+                      "final_recognition_reused":entry.get("final_recognition_reused")}
+                     if "pre_send_timing_ms" in entry else {}))
 
     def observe(self, sample):
         op = self.active
@@ -619,13 +646,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if source_echo is not None and sample.sequence == source_echo.sequence:
                 cached = apply_region(sample.image, region)
                 if (cached.mode != "RGB" or cached.size != source_echo.size
-                        or cached.tobytes() != source_echo.pixels):
+                        or cached.tobytes() != source_echo.full_pixels):
                     source_echo = None
             if not timing.closed or measure_poll:
                 status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
                           else "cached" if (sample.generation, sample.sequence) == last_token
                           else "new" if _sender_fresh(sample, now) else "stale")
             poll_pending = measure_poll
+            recognition_ms = arrival_ms = None
             if not timing.closed:
                 stage = ("post_save" if timing.saved else "settling" if started else
                          "armed" if arm_point is not None else "candidate")
@@ -721,18 +749,21 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                          pre_send_at=poll_origin, status=status,
                                          poll_start=poll_start, poll_end=poll_end,
                                          wait_start=prior_wait, requested=.05,
-                                         wait_end=clock(), switching=False)
+                                         wait_end=clock(), switching=False,
+                                         recognition_ms=recognition_ms, arrival_ms=arrival_ms,
+                                         recognition_reused=exact_echo)
                         poll_pending = False
                     continue
                 timing.mark("recognition_start")
-                # A new old-selection frame is frequently byte-identical
-                # during a Down transition. Save the full effective RGB
-                # pixels before classification; no crop-only, approximate
-                # or token-only match can certify an echo. Changes anywhere
-                # in that image still take the ordinary detector path.
+                recognition_start = clock() if measure_poll else None
+                # Exact equality of the complete normalized Detector
+                # input envelope is sufficient; a changed relevant pixel
+                # still takes the ordinary recognition path. Keep full
+                # raw pixels separately to detect mutable cached tokens.
                 echo_image = apply_region(sample.image, region) if echo_wait else None
-                echo_pixels = (echo_image.tobytes() if echo_image is not None
-                               and echo_image.mode == "RGB" else None)
+                echo_pixels = (source_echo.evidence(echo_image)
+                               if echo_image is not None and source_echo is not None
+                               else None)
                 exact_echo = (echo_pixels is not None and source_echo is not None
                               and source_echo.matches(pending_witness, sample,
                                                       echo_image, echo_pixels))
@@ -752,6 +783,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     ob = detector.observe(echo_image)
                 else:
                     ob = observe(detector, sample, region)
+                if measure_poll:
+                    recognition_ms = (clock()-recognition_start)*1000
+                    arrival_start = clock()
                 timing.observed(ob)
                 last_observed_sample = sample
                 if walk:
@@ -764,22 +798,19 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     down_status = walk.route.prepare_down_arrival(
                         ob, generation=sample.generation, sequence=sample.sequence,
                         at=sample.at, after=walk._after)
-                if exact_echo:
+                if exact_echo and echo_reference.classified:
                     guard(down_status == "source_echo", "exact source echo no longer matches route")
-                if (echo_pixels is not None and down_status == "source_echo"
+                if (echo_image is not None and down_status == "source_echo"
                         and _SourceEcho.pending(pending_witness, clock())):
-                    # At most one prior echo retained; a changed, missing,
-                    # unconfirmed or non-source observation breaks the chain.
-                    # The crop observations must still be from these same
-                    # pixels, not from a different/modified detector input.
-                    origin = (echo_reference.detector if exact_echo
-                              else getattr(ob, "_source_echo_detector", None))
-                    if (type(origin) is Detector
-                            and (exact_echo or echo_image.tobytes() == echo_pixels)):
-                        source_echo = _SourceEcho(pending_witness, sample.generation,
-                                                  sample.sequence, sample.at,
-                                                  echo_image.size, echo_pixels, ob,
-                                                  origin, _SourceEcho.configuration(origin))
+                    if exact_echo:
+                        source_echo = replace(echo_reference, sequence=sample.sequence,
+                                              at=sample.at, observation=ob,
+                                              full_pixels=echo_image.tobytes(), classified=True)
+                    else:
+                        source_echo = _SourceEcho.from_observation(
+                            pending_witness, sample, echo_image, ob, classified=True)
+                if measure_poll:
+                    arrival_ms = (clock()-arrival_start)*1000
                 # Each accepted key consumes its old tracking identity. A
                 # subsequent ordinary slot/row gets a new candidate from
                 # genuine observations; Route still validates the transition
@@ -836,7 +867,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             active_track = selection_track
                             walk.restart_stationary_window(selection_track.identity)
                         switching = (witness is not None and not witness.arrived
-                                     and (witness.key == "DOWN" or ob.kind != "song"))
+                                     and (witness.key == "DOWN" or ob.kind != "song"
+                                          or ob.slot == witness.source.slot))
                     if active_track is None:
                         original_position = True
                     elif active_track is selection_track or active_track.tracked_authorized:
@@ -1050,30 +1082,67 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                          for x in trace.panes] if trace else None}
                             raise
 
+                    def pre_send_observe(acquisition, prior, previous):
+                        # Reuse only a full, exact normalized input from
+                        # the immediately prior verified publication.
+                        # The caller still validates every new acquisition
+                        # with verify_selection and all final guards.
+                        origin = getattr(prior, "_source_echo_detector", None)
+                        if (type(origin) is Detector and origin._echo_observation is prior
+                                and origin._echo_configuration == _SourceEcho.configuration(origin)
+                                and acquisition.at > previous.at):
+                            image = apply_region(acquisition.image, region)
+                            pixels = origin.echo_pixels(image, prior.geometry)
+                            if pixels is not None and pixels == origin._echo_pixels:
+                                equivalent = replace(prior)
+                                equivalent._source_echo_detector = origin
+                                origin._echo_observation = equivalent
+                                return equivalent, True
+                        return observe(detector, acquisition, region), False
+
                     def send(key, entry):
+                        nonlocal source_echo
+                        timestamps = {} if field_polls is not None else None
+                        def stamp(name):
+                            if timestamps is not None:
+                                timestamps[name] = clock()
+
                         # Immediately recheck latest acquisition and actual foreground.
                         entry["verification_stage"] = "current"
+                        stamp("start")
                         win.check()
+                        stamp("current_poll_start")
                         current = pre_send_poll(sample)
+                        stamp("current_poll_end")
                         guard(_sender_fresh(current, clock()) and current.generation == sample.generation
                               and current.sequence >= sample.sequence,
                               "latest sender frame unconfirmed/changed/disconnected before arrow")
                         latest = ob
                         if current.sequence != sample.sequence:
-                            latest = observe(detector, current, region)
+                            latest, reused = pre_send_observe(current, ob, sample)
+                            if timestamps is not None:
+                                entry["current_recognition_reused"] = reused
+                            stamp("current_recognition_end")
                             verify_selection(active_track,latest,current,"current",entry,ob,sample,key)
+                        stamp("current_verification_end")
                         guard(_sender_fresh(current, clock()), "final selection verification too slow")
                         # Also reject a newly disconnected/generation-changed stream.
                         entry["verification_stage"] = "final"
+                        stamp("final_poll_start")
                         final = pre_send_poll(current)
+                        stamp("final_poll_end")
                         guard(_sender_fresh(final, clock()) and final.generation == current.generation
                               and final.sequence >= current.sequence
                               and final.image.size == current.image.size,
                               "sender frame unconfirmed/changed during final verification")
                         last_ob = latest
                         if final.sequence != current.sequence:
-                            last_ob = observe(detector, final, region)
+                            last_ob, reused = pre_send_observe(final, latest, current)
+                            if timestamps is not None:
+                                entry["final_recognition_reused"] = reused
+                            stamp("final_recognition_end")
                             verify_selection(active_track,last_ob,final,"final",entry,latest,current,key)
+                        stamp("final_verification_end")
                         # Preserve old stationary/approved paths for an
                         # equal-time distinct probe, but a sender timestamp
                         # regression or a changed cached-token time is invalid.
@@ -1103,9 +1172,18 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         entry["pre_send_frame"] = operations.frame(final)
                         if key == "DOWN":
                             entry["witness"] = walk.route._arrow_witness
+                            if temporal and not observe_down:
+                                source_echo = _SourceEcho.from_observation(
+                                    entry["witness"], final, apply_region(final.image, region),
+                                    last_ob, classified=False)
                         trace = MovementTrace(log, timing.trial, entry.get("id"),
                                               walk.route._arrow_witness, walk.route.up,
                                               archive=field_archive)
+                        stamp("witness_ready")
+                        if timestamps is not None:
+                            entry["pre_send_timing_ms"] = {
+                                name: round(1000*(at-final.at), 3)
+                                for name, at in timestamps.items()}
                         if observe_down:
                             guard(key == "DOWN", "passive mode requires Down")
                             return _passive_down(source, detector, region, win, walk.route,
@@ -1204,7 +1282,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         caught_up = False
                         initial = None
                         selection_track = None
-                        source_echo = None
+                        if (walk.done or source_echo is None
+                                or source_echo.witness is not walk.route._arrow_witness):
+                            source_echo = None
                     if walk.done:
                         reason = walk.reason
                         return 0 if walk.completed else 1
@@ -1248,7 +1328,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                      pre_send_at=poll_origin, status=status,
                                      poll_start=poll_start, poll_end=poll_end,
                                      processing_end=clock(), wait_start=None,
-                                     requested=None, wait_end=None, switching=switching)
+                                     requested=None, wait_end=None, switching=switching,
+                                     recognition_ms=recognition_ms, arrival_ms=arrival_ms,
+                                     recognition_reused=exact_echo)
                     poll_pending = False
                 continue
             timing.mark("wait_start")
@@ -1274,7 +1356,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                  pre_send_at=poll_origin, status=status,
                                  poll_start=poll_start, poll_end=poll_end,
                                  wait_start=before_wait, requested=delay,
-                                 wait_end=clock(), switching=switching)
+                                 wait_end=clock(), switching=switching,
+                                 recognition_ms=recognition_ms, arrival_ms=arrival_ms,
+                                 recognition_reused=exact_echo)
                 poll_pending = False
             timing.mark("wait_end")
     except _DiagnosticComplete as exc:
@@ -1306,7 +1390,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                  poll_start=poll_start, poll_end=poll_end,
                                  processing_end=terminal_end, wait_start=None,
                                  requested=None, wait_end=None, switching=switching,
-                                 terminal=True)
+                                 terminal=True, recognition_ms=recognition_ms,
+                                 arrival_ms=arrival_ms, recognition_reused=exact_echo)
             except Exception:
                 log("[WARN] Terminal movement polling diagnostics incomplete")
         try:

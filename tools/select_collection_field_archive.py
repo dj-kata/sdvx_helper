@@ -87,7 +87,8 @@ class FieldPollingTrace:
 
     def note(self, *, operation, sample, pre_send_at, status,
              poll_start, poll_end, wait_start, requested, wait_end, switching,
-             processing_end=None, terminal=False):
+             processing_end=None, terminal=False, recognition_ms=None,
+             arrival_ms=None, recognition_reused=False):
         if len(self.rows) >= self.LIMIT:
             self.omitted += 1
             if not terminal:
@@ -105,6 +106,9 @@ class FieldPollingTrace:
                               after_pre_send_ms=ms(at-pre_send_at) if at is not None else None,
                               status=status, switching=bool(switching),
                               terminal=bool(terminal),
+                              recognition_ms=None if recognition_ms is None else round(recognition_ms, 3),
+                              arrival_ms=None if arrival_ms is None else round(arrival_ms, 3),
+                              recognition_reused=bool(recognition_reused),
                               poll_ms=ms(poll_end-poll_start),
                               processing_ms=ms(processing_end-poll_end),
                               before_wait_ms=None if wait_start is None else ms(wait_start-poll_end),

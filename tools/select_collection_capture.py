@@ -1660,14 +1660,25 @@ def centered(size, horizontal):
     return x, y, x+cw, y+ch
 
 
+# Detector reads only the five BOXES, fixed UI-gate / thumbnail / song
+# crops, and four list rows at offsets -174, 0, +174, +348. The latter's
+# highest bottom is 1053+348=1401; the lowest top is jacket y=225.
+# Keep this conservative rectangular envelope in sync with those accesses.
+# Compare after the identical crop/flip/rotate/resize pipeline, so pixels
+# outside this envelope that affect resampling cannot bypass recognition.
+DETECTOR_EVIDENCE_BOX = (0, 225, SIZE[0], 1401)
+
+
 class Detector:
     def __init__(self, calibration, rotate="auto", flip_y=False):
         if rotate != "auto" and int(rotate) not in TURN:
             raise ValueError("unsupported rotation")
         self.calibration, self.rotate, self.flip_y = calibration, rotate, flip_y
         self.last = None
+        self._echo_observation = self._echo_pixels = self._echo_configuration = None
 
     def observe(self, image):
+        self._echo_observation = self._echo_pixels = self._echo_configuration = None
         result = self._observe(image, None)
         if result.kind == "song":
             # Provenance for exact-image Down echo reuse. A fabricated
@@ -1675,8 +1686,27 @@ class Detector:
             result._source_echo_detector = self
         return result
 
+    def echo_pixels(self, image, geometry):
+        """Exact normalized evidence input for the known first rotation only."""
+        if not isinstance(image, Image.Image) or geometry is None:
+            return None
+        size, box, flip, angle = geometry
+        if (image.mode != "RGB" or image.size != size
+                or flip != self.flip_y or self.last != angle
+                or self.rotate != "auto" and int(self.rotate) != angle
+                or box != centered(size, angle in (90, 270))):
+            return None
+        norm = ImageOps.flip(image) if flip else image
+        norm = norm if box == (0, 0, *size) else norm.crop(box)
+        if angle:
+            norm = norm.transpose(TURN[angle])
+        if norm.size != SIZE:
+            norm = norm.resize(SIZE, Image.Resampling.BILINEAR)
+        return norm.crop(DETECTOR_EVIDENCE_BOX).tobytes()
+
     def observe_checkpoint(self, image, verified):
         """Catch up with a queued publication without repeating identical panel OCR."""
+        self._echo_observation = self._echo_pixels = self._echo_configuration = None
         return self._observe(image, verified)
 
     def _observe(self, image, verified):
@@ -1707,6 +1737,10 @@ class Detector:
             # merely because a transition temporarily fails the song gate.
             result = _classify(norm, self.calibration, geometry, verified=verified)
             self.last = angle
+            if verified is None and result.kind == "song":
+                self._echo_observation = result
+                self._echo_pixels = norm.crop(DETECTOR_EVIDENCE_BOX).tobytes()
+                self._echo_configuration = (id(self.calibration), self.rotate, self.flip_y, self.last)
             return result
         return unknown
 
