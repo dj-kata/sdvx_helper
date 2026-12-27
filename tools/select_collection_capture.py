@@ -153,19 +153,38 @@ def _green_status_fringe(unexpected, chromatic, rgb, contrast, *, top, bottom):
     if ys.min() < top or ys.max() >= bottom:
         return False
     colors = rgb[ys, xs]
-    # A muted green fringe may cross the strong threshold under a small
-    # photometric change. Retain the same absolute contrast floor used for
-    # the field's backing, rather than accepting achromatic white pixels.
-    if np.any(colors[:, 1] - np.maximum(colors[:, 0], colors[:, 2]) < 5):
+    green_excess = colors[:, 1] - np.maximum(colors[:, 0], colors[:, 2])
+    # Achromatic and non-green intrusions remain disqualifying. A very
+    # attenuated green edge needs stronger geometric corroboration instead
+    # of a lower unconditional color threshold.
+    if np.any(green_excess <= 0):
         return False
     height, width = chromatic.shape
-    for y, x in zip(ys, xs):
-        near = (slice(max(0, y-1), min(height, y+2)),
-                slice(max(0, x-1), min(width, x+2)))
-        # Only a directly neighboring strong green glyph with substantially
-        # higher local luminance contrast can support this weak edge.
-        if not np.any(chromatic[near] & (contrast[near] >= 1.25*contrast[y, x])):
+    for y, x, color, excess in zip(ys, xs, colors, green_excess):
+        y0, x0 = max(0, y-1), max(0, x-1)
+        near = (slice(y0, min(height, y+2)),
+                slice(x0, min(width, x+2)))
+        # Only directly neighboring original strong green glyphs with
+        # substantially higher local luminance contrast can support an edge.
+        support = chromatic[near] & (contrast[near] >= 1.25*contrast[y, x])
+        if not support.any():
             return False
+        if excess < 5:
+            # Near-neutral fringe: color alone is weak evidence. Require
+            # green dominance over red/blue channel imbalance and a
+            # contiguous local contour of multiple stronger glyph pixels.
+            # The contour must touch along a pixel edge, not only a corner.
+            # A weak pixel cannot support another weak pixel.
+            if excess <= abs(int(color[0])-int(color[2])):
+                return False
+            sy, sx = np.nonzero(support)
+            dy, dx = sy+y0-y, sx+x0-x
+            if not any(
+                    abs(ay)+abs(ax) == 1
+                    and np.any((np.maximum(abs(dy-ay), abs(dx-ax)) <= 1)
+                               & ((dy != ay) | (dx != ax)))
+                    for ay, ax in zip(dy, dx)):
+                return False
     return True
 
 
