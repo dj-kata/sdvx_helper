@@ -106,7 +106,18 @@ class WorkerBatchTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db.db.db_path, timeout=0)) as reader:
             reader.execute("BEGIN")
             self.assertEqual(reader.execute("SELECT count(*) FROM personal_results").fetchone()[0], 1)
-            worker.run()
+            inserted = []
+            insert = self.db.db.insert_personal_result
+
+            def successful_insert(data):
+                insert(data)
+                inserted.append(data["score"])
+
+            with patch.object(self.db.db, "insert_personal_result", side_effect=successful_insert), \
+                 patch.object(self.db.db, "commit", wraps=self.db.db.commit) as final_commit:
+                worker.run()
+            self.assertEqual(inserted, [9500000, 9700000])
+            final_commit.assert_called_once_with()
             self.assertEqual(reader.execute("SELECT count(*) FROM personal_results").fetchone()[0], 1)
             self.assertEqual(finished, [])
             self.assertEqual(len(errors), 1)
@@ -123,6 +134,18 @@ class WorkerBatchTest(unittest.TestCase):
         reopened = self.session(DEFAULT_ID)
         self.assertEqual(self.snapshot(reopened), saved)
         self.assertEqual(self.snapshot(self.other_db), self.other_baseline)
+        reopened.shutdown()
+        self.other_db.shutdown()
+        # Reopen according to the actual persisted account selection, not
+        # just an already-open independent connection.
+        selection = Accounts(self.accounts.path)
+        selection.select(self.other.id)
+        selection.save()
+        active = Accounts(self.accounts.path)
+        self.assertEqual(active.active_id, self.other.id)
+        switched = ResultDatabase(account_paths=active.paths(), start_services=False)
+        self.addCleanup(switched.shutdown)
+        self.assertEqual(self.snapshot(switched), self.other_baseline)
 
     def test_alllog_real_commit_failure(self):
         self.check_commit_failure("alllog")
