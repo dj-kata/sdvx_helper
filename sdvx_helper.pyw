@@ -715,6 +715,9 @@ class MainWindow(MainWindowUI):
         if any(t.name in ("SDVXAccountJob", "SDVXSummary", "DiscordWebhookThread",
                           "UnknownJacketWebhookThread", "MissingJacketHashWebhookThread", "DiscordUnknownResultWebhookThread") for t in threading.enumerate()):
             return True
+        if (getattr(self.rival_manager, "storage_is_unsafe", False) is True
+                or getattr(self.rival_manager, "storage_is_busy", False) is True):
+            return True
         rival_worker = getattr(self.rival_manager, "_worker", None)
         if rival_worker is not None and rival_worker.isRunning():
             return True

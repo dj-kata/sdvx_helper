@@ -13,6 +13,7 @@ import traceback
 import datetime
 import threading
 import unicodedata
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable, Dict, List, Tuple, Optional
 
@@ -374,6 +375,7 @@ class RivalManager(QObject):
             self.db = SQLiteDatabase(db_path)
         self._closing = False
         self._closed = False
+        self._storage_unsafe = False
         self.rivals:            List[RivalData]         = []
         self._worker:           Optional[RivalFetchWorker] = None
         self.last_fetch_time:   Optional[str]           = None
@@ -384,7 +386,7 @@ class RivalManager(QObject):
     def shutdown(self):
         """Stop accepting old callbacks; close the bound DB after the worker exits."""
         if self._closed:
-            return True
+            return not self._storage_unsafe
         self._closing = True
         if self._worker and self._worker.isRunning():
             logger.info("ライバル取得スレッドをキャンセル中...")
@@ -393,7 +395,7 @@ class RivalManager(QObject):
                 return False
         self.db.close()
         self._closed = True
-        return True
+        return not self._storage_unsafe
 
     # ── キャッシュ ────────────────────────────────────────────────────────
 
@@ -436,24 +438,53 @@ class RivalManager(QObject):
             return True
         return rival.name in self._active_csv_names
 
+    @property
+    def storage_is_unsafe(self):
+        return self._storage_unsafe
+
+    @property
+    def storage_is_busy(self):
+        return not self._closed and self.db.in_transaction
+
+    @contextmanager
+    def _cache_transaction(self):
+        # Never take over pending work on this separate SQLite connection.
+        if self._closing or self._storage_unsafe or self.storage_is_busy:
+            raise RuntimeError("Rival cache storage is not available")
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            try:
+                self.db.rollback()
+                if self.db.in_transaction:
+                    raise RuntimeError("Rival transaction remains after rollback")
+            except BaseException:
+                self._storage_unsafe = True
+                logger.exception("Rival cache rollback failed; writes and account changes are disabled")
+                raise
+            raise
+
     def _delete_stale_cache_rows(self):
         """設定から消えた CSV ライバル、および無効時の Portal キャッシュを削除する。"""
         try:
-            if self._configured_csv_names is not None:
-                if self._configured_csv_names:
-                    placeholders = ','.join('?' for _ in self._configured_csv_names)
-                    self.db.execute(
-                        f"DELETE FROM rival_scores "
-                        f"WHERE source != 'portal' AND rival_name NOT IN ({placeholders})",
-                        tuple(self._configured_csv_names),
-                    )
-                else:
-                    self.db.execute("DELETE FROM rival_scores WHERE source != 'portal'")
-            if not self._include_portal_cache:
-                self.db.execute("DELETE FROM rival_scores WHERE source = 'portal'")
-            self.db.commit()
+            with self._cache_transaction():
+                if self._configured_csv_names is not None:
+                    if self._configured_csv_names:
+                        placeholders = ','.join('?' for _ in self._configured_csv_names)
+                        self.db.execute(
+                            f"DELETE FROM rival_scores "
+                            f"WHERE source != 'portal' AND rival_name NOT IN ({placeholders})",
+                            tuple(self._configured_csv_names),
+                        )
+                    else:
+                        self.db.execute("DELETE FROM rival_scores WHERE source != 'portal'")
+                if not self._include_portal_cache:
+                    self.db.execute("DELETE FROM rival_scores WHERE source = 'portal'")
+            return True
         except Exception as e:
             logger.error(f"古いライバルDB削除失敗: {e}")
+            return False
 
     def load_cache(
         self,
@@ -461,11 +492,15 @@ class RivalManager(QObject):
         include_portal: bool = True,
     ):
         """SQLite からライバルデータを読み込む。初回は旧キャッシュからの移行。"""
+        if self._storage_unsafe:
+            return
         self._set_active_rivals(rival_configs, include_portal)
         # 1. 移行チェック
         if self._legacy_cache_path is not None and os.path.exists(self._legacy_cache_path):
             self._migrate_from_bz2pkl()
         self._delete_stale_cache_rows()
+        if self._storage_unsafe:
+            return
 
         # 2. SQLite から読み込み
         try:
@@ -496,16 +531,16 @@ class RivalManager(QObject):
         try:
             with bz2.BZ2File(self._legacy_cache_path, 'rb') as f:
                 old_rivals = pickle.load(f)
-            
-            for rd in old_rivals:
-                for (title, diff_str), entry in rd.scores.items():
-                    self.db.upsert_rival_score(
-                        rd.name, _normalize_title(title), diff_str, 
-                        entry.score, entry.lamp.value, entry.exscore,
-                        getattr(rd, 'source', 'csv')
-                    )
-            self.db.commit()
-            
+
+            with self._cache_transaction():
+                for rd in old_rivals:
+                    for (title, diff_str), entry in rd.scores.items():
+                        self.db.upsert_rival_score(
+                            rd.name, _normalize_title(title), diff_str,
+                            entry.score, entry.lamp.value, entry.exscore,
+                            getattr(rd, 'source', 'csv')
+                        )
+
             backup_path = self._legacy_cache_path + '.bak'
             if os.path.exists(backup_path):
                 os.remove(backup_path)
@@ -517,31 +552,35 @@ class RivalManager(QObject):
     def _save_cache(self):
         """SQLite への保存 (逐次 upsert するため、fetch 完了時の一括保存のみ担当)"""
         try:
-            self._delete_stale_cache_rows()
-            if self._include_portal_cache:
-                self.db.execute("DELETE FROM rival_scores WHERE source = 'portal'")
-            for rd in self.rivals:
-                if rd.error: continue
-                self.db.delete_rival(rd.name)
-                for (title, diff_str), entry in rd.scores.items():
-                    self.db.upsert_rival_score(
-                        rd.name, _normalize_title(title), diff_str,
-                        entry.score, entry.lamp.value, entry.exscore,
-                        getattr(rd, 'source', 'csv')
-                    )
-            self.db.commit()
+            if not self._delete_stale_cache_rows():
+                return
+            with self._cache_transaction():
+                if self._include_portal_cache:
+                    self.db.execute("DELETE FROM rival_scores WHERE source = 'portal'")
+                for rd in self.rivals:
+                    if rd.error:
+                        continue
+                    self.db.delete_rival(rd.name)
+                    for (title, diff_str), entry in rd.scores.items():
+                        self.db.upsert_rival_score(
+                            rd.name, _normalize_title(title), diff_str,
+                            entry.score, entry.lamp.value, entry.exscore,
+                            getattr(rd, 'source', 'csv')
+                        )
             logger.debug("ライバルDB保存完了")
         except Exception as e:
             logger.error(f"ライバルDB保存失敗: {e}")
 
     def delete_cached_rival(self, rival_name: str):
         """指定ライバルをメモリとSQLiteキャッシュから削除する。"""
+        if self._storage_unsafe:
+            return
         if self._active_csv_names is not None:
             self._active_csv_names.discard(rival_name)
         self.rivals = [r for r in self.rivals if r.name != rival_name]
         try:
-            self.db.delete_rival(rival_name)
-            self.db.commit()
+            with self._cache_transaction():
+                self.db.delete_rival(rival_name)
             logger.info(f"ライバルDB削除完了: {rival_name}")
         except Exception as e:
             logger.error(f"ライバルDB削除失敗 ({rival_name}): {e}")
@@ -561,7 +600,7 @@ class RivalManager(QObject):
             portal_fetch_fn: ポータル API からライバルリストを返す callable。
                              None の場合はポータル取得をスキップ。
         """
-        if self._closing:
+        if self._closing or self._storage_unsafe:
             return
         self._set_active_rivals(rival_configs, portal_fetch_fn is not None)
         active_configs = self._active_rival_configs(rival_configs)
@@ -585,7 +624,7 @@ class RivalManager(QObject):
         self._worker.start()
 
     def _on_fetch_finished(self, results: List[RivalData]):
-        if self._closing:
+        if self._closing or self._storage_unsafe:
             return
         self.rivals          = [rd for rd in results if self._is_active_rival(rd)]
         self.last_fetch_time = datetime.datetime.now().strftime('%H:%M')

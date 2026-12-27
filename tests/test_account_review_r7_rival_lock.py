@@ -1,0 +1,134 @@
+"""Rival cache is a separate owner, but legacy default shares the SQLite file."""
+import bz2
+from contextlib import closing
+from pathlib import Path
+import pickle
+import sqlite3
+import unittest
+from unittest.mock import patch
+
+from misc import test_result_capture_identity as capture
+from src.classes import clear_lamp, detect_mode as Mode
+from src.rival_data import RivalData, RivalManager, RivalScoreEntry
+from test_multi_account_sqlite_write import result
+
+
+class RivalConnectionRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        capture.ResultCaptureIdentityTests.setUpClass()
+
+    def start(self):
+        h = capture.ResultCaptureIdentityTests()
+        self.addCleanup(h.doCleanups)
+        h.start(api_on=False)
+        h.app._account_unfinished = False
+        h.app._account_config_dialog = None
+        h.app.score_viewer = None
+        h.tick(Mode.select)
+        self.assertTrue(h.db.add(result("Personal existing", 1)))
+        h.db.db.execute("PRAGMA busy_timeout=0")
+        rival = RivalManager(db_path=h.db.db.db_path, legacy_cache_path=Path.cwd() / "legacy-rival.sdvxh")
+        h.app.rival_manager = rival
+        h.app._account_busy.side_effect = lambda: h.window._account_busy(h.app)
+        self.addCleanup(rival.shutdown)
+        rival.db.execute("PRAGMA busy_timeout=0")
+        self.assertEqual(rival.db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        rival.db.upsert_rival_score("Old", "Song", "EXH", 9000000, clear_lamp.clear.value, 100)
+        rival.db.commit()
+        return h, rival
+
+    @staticmethod
+    def operation(rival, kind):
+        data = RivalData("New")
+        entry = RivalScoreEntry()
+        entry.lamp = clear_lamp.clear
+        entry.score = 9500000
+        data.scores[("Song", "EXH")] = entry
+        if kind == "prune":
+            rival._configured_csv_names = set()
+            return rival._delete_stale_cache_rows
+        if kind == "delete":
+            return lambda: rival.delete_cached_rival("Old")
+        if kind == "save":
+            rival.rivals = [data]
+            return rival._save_cache
+        with bz2.BZ2File(rival._legacy_cache_path, "wb") as stream:
+            pickle.dump([data], stream)
+        return rival._migrate_from_bz2pkl
+
+    def check_real_lock(self, kind):
+        h, rival = self.start()
+        operation = self.operation(rival, kind)
+        events = []
+        sql, commit = rival.db.execute, rival.db.commit
+        def observe_sql(statement, params=()):
+            ret = sql(statement, params)
+            if statement.lstrip().startswith(("DELETE", "INSERT", "UPDATE")):
+                events.append("sql_ok")
+            return ret
+        def observe_commit():
+            try:
+                commit()
+            except sqlite3.OperationalError as error:
+                events.append(("commit_failed", str(error)))
+                raise
+            events.append("commit_ok")
+        with closing(sqlite3.connect(rival.db.db_path, timeout=0)) as reader:
+            reader.execute("BEGIN")
+            initial = reader.execute("SELECT rival_name,score FROM rival_scores").fetchall()
+            with patch.object(rival.db, "execute", side_effect=observe_sql), patch.object(
+                    rival.db, "commit", side_effect=observe_commit):
+                operation()
+            self.assertIn("sql_ok", events)
+            self.assertEqual(events[-1], ("commit_failed", "database is locked"))
+            self.assertFalse(rival.db.in_transaction)
+            self.assertEqual(reader.execute("SELECT rival_name,score FROM rival_scores").fetchall(), initial)
+            reader.rollback()
+        with closing(sqlite3.connect(rival.db.db_path, timeout=0)) as external:
+            self.assertEqual(external.execute("SELECT rival_name,score FROM rival_scores").fetchall(), initial)
+        self.assertTrue(h.db.add(result("Personal after rival rollback", 2)))
+        self.assertTrue(h.window._can_change_account(h.app))
+
+    def test_real_commit_lock_prune(self):
+        self.check_real_lock("prune")
+
+    def test_real_commit_lock_delete(self):
+        self.check_real_lock("delete")
+
+    def test_real_commit_lock_save(self):
+        self.check_real_lock("save")
+
+    def test_real_commit_lock_migration(self):
+        self.check_real_lock("migration")
+
+    def test_rival_rollback_failure_poison_blocks_cache_and_account_switch(self):
+        for silent in (False, True):
+            with self.subTest(silent=silent):
+                h, rival = self.start()
+                with patch.object(rival.db, "commit", side_effect=sqlite3.OperationalError("locked")), patch.object(
+                        rival.db, "rollback", side_effect=None if silent else OSError("rollback failed"),
+                        return_value=None):
+                    rival.delete_cached_rival("Old")
+                self.assertTrue(rival.storage_is_unsafe)
+                self.assertTrue(rival.db.in_transaction)
+                self.assertFalse(h.window._can_change_account(h.app))
+                with patch.object(rival.db, "delete_rival") as delete:
+                    rival.delete_cached_rival("Old")
+                    delete.assert_not_called()
+                rival.db.rollback()
+                self.assertFalse(h.window._can_change_account(h.app))
+                # Closing keeps the account switch veto even after releasing
+                # this separate connection's pending transaction.
+                self.assertFalse(rival.shutdown())
+
+    def test_unowned_rival_transaction_not_taken_by_cache_write(self):
+        h, rival = self.start()
+        rival.db.execute("UPDATE rival_scores SET score=111")
+        with patch.object(rival.db, "rollback", wraps=rival.db.rollback) as rollback:
+            rival.delete_cached_rival("Old")
+            rollback.assert_not_called()
+        self.assertTrue(rival.db.in_transaction)
+        self.assertFalse(h.window._can_change_account(h.app))
+        rival.db.rollback()
+        self.assertTrue(h.window._can_change_account(h.app))
