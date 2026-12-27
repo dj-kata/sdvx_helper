@@ -361,8 +361,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                 seq, at = sample.sequence, sample.at
                 if at > start:
                     ob = observe(detector, sample, region)
-                    route.observe_arrival(ob, generation=sample.generation, sequence=seq,
-                                          at=at, after=start)
+                    route.observe_passive_down(ob, generation=sample.generation, sequence=seq,
+                                               at=at, after=start)
                     trace.observe(sample, ob, None, False, clock()-now)
                     guard(not trace.w.skip, "passive suspected skip")
                     guard(trace.w.conflict is None, "passive row contradiction")

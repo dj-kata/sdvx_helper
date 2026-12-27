@@ -74,6 +74,8 @@ class MovementTrace:
                             below=_row(s.adjacent_two_below, lower))
                 status = ("source_echo" if rows["selected"]["result"] == "match" else
                           "destination" if rows["expected"]["result"] == "match" else "unverified")
+                if self.tags["passive"]:
+                    status = w.passive_state or "unverified"
             else:
                 rows.update(above=_row(s.adjacent_above, upper), below=_row(s.adjacent_below, lower))
                 status = ("source_echo" if ob.slot == s.slot else

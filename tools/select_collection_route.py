@@ -176,6 +176,7 @@ class _ArrowWitness:
     static_reference: object | None = None
     static_failure: str | None = None
     static_frames: int = 0
+    passive_state: str | None = None
 
 @dataclass(frozen=True)
 class Confirmed:
@@ -377,6 +378,65 @@ class Route:
         if rows["two_below"] == rows["skip_above"] == "match":
             w.skip = {"skip_frame": sequence, **rows}
         return False
+
+    def observe_passive_down(self, ob, *, generation, sequence, at, after):
+        """Diagnostic-only row observations, never an arrival authorization.
+
+        No key was sent by us, so the source can scroll for the whole five
+        seconds. A title failing fixed-position comparison is not proof of
+        departure. Preserve the original row witnesses and use positive
+        destination/skip evidence only within one actual publication.
+        """
+        w = self._arrow_witness
+        if w is None or w.key != "DOWN" or not self.arrival_fresh(
+                generation=generation, sequence=sequence, at=at, after=after):
+            return
+        if w.latest is not None:
+            if (sequence, at) == w.latest:
+                return
+            guard(sequence > w.latest[0] and at > w.latest[1],
+                  "passive acquisition identity/time regressed")
+        w.latest = sequence, at
+        w.passive_state = "unverified"
+        if ob.kind != "song" or ob.sig is None or ob.geometry != w.source.geometry:
+            return
+        source = w.source
+        selected = getattr(source.sig, "row", None)
+        current = getattr(ob.sig, "row", None)
+        upper = getattr(ob, "adjacent_above", None)
+        rows = self._down_rows(source, current, upper, tracked=True)
+        # Positive same-frame skip evidence is never discarded, even when
+        # one of the ordinary row comparisons is inconclusive.
+        if rows["two_below"] == rows["skip_above"] == "match":
+            w.skip = {"skip_frame": sequence, **rows}
+            w.passive_state = "skip"
+            return
+        same_art = getattr(selected, "same_art", None)
+        lower = getattr(source.adjacent_below, "same_position", None)
+        same_source_layout = (ob.slot == source.slot and tuple(ob.levels) == source.levels
+                              and same_art and same_art(current)
+                              and lower and lower(getattr(ob, "adjacent_below", None)))
+        source_match = (ob.slot == source.slot and tuple(ob.levels) == source.levels
+                        and self._compare_row(selected, current, tracked=True) == "match")
+        if (same_source_layout or source_match) and not w.arrived:
+            # Scrolling changes the selected title while the known adjacent
+            # row remains in place. This is a wait, not a positive identity.
+            w.passive_state = "source_echo"
+            return
+        independent_departure = (ob.slot != source.slot or tuple(ob.levels) != source.levels
+                                 or self._compare_row(selected, current, tracked=True) == "contradiction")
+        if (rows["expected"] == rows["above"] == "match"
+                or independent_departure and "match" in (rows["expected"], rows["above"])):
+            w.arrived = True
+            w.passive_state = "destination"
+        # A positive departure observation (or a prior observed arrival)
+        # is required before contradictions can be attributed to movement.
+        if w.arrived or independent_departure:
+            if w.conflict is None and "contradiction" in (rows["expected"], rows["above"]):
+                w.conflict = sequence
+                w.passive_state = "contradiction"
+            if w.rows is None:
+                w.rows = rows
 
     def observe_arrival(self, ob, *, generation, sequence, at, after, identity=None, origin=False):
         """Only the first arrival can authorize a link. Any fresh pair can veto."""
