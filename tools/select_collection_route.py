@@ -360,20 +360,35 @@ class Route:
         self._arrow_witness = _ArrowWitness(key,source,generation,sequence,at,
                                             valid=bool(temporal))
 
+    def break_horizontal_echo_history(self):
+        w = self._arrow_witness
+        if w is not None and w.horizontal_intervals is not None:
+            w.horizontal_intervals.break_echo_history()
+
     def arrival_fresh(self, *, generation, sequence, at, after):
         """Verify a post-completion token without consuming a cached probe."""
         w = self._arrow_witness
         if w is None:
             return False
-        guard(generation == w.generation and type(sequence) is int and isfinite(at),
-              "arrival source/generation changed")
+        valid = generation == w.generation and type(sequence) is int and isfinite(at)
+        if not valid:
+            self.break_horizontal_echo_history()
+        guard(valid, "arrival source/generation changed")
         if sequence == w.sequence:
+            # A pre-key replay is not a consecutive post-key sample.
+            self.break_horizontal_echo_history()
             guard(at == w.at,"cached pre-key acquisition identity changed")
             return False
-        guard(sequence > w.sequence and at > w.at,"arrival acquisition identity/time regressed")
+        valid = sequence > w.sequence and at > w.at
+        if not valid:
+            self.break_horizontal_echo_history()
+        guard(valid,"arrival acquisition identity/time regressed")
         # A sender can publish during key-down/hold/release. Those samples
         # are not post-completion evidence, even if still fresh when read.
-        return at > after
+        if at <= after:
+            self.break_horizontal_echo_history()
+            return False
+        return True
 
     def _down_rows(self, source, current, above, below=None, *, tracked):
         selected = getattr(source.sig, "row", None) if source.row_stable else None
@@ -519,8 +534,10 @@ class Route:
         if w.latest is not None:
             if (sequence, at) == w.latest:
                 return
-            guard(sequence > w.latest[0] and at > w.latest[1],
-                  "arrival acquisition identity/time regressed")
+            valid = sequence > w.latest[0] and at > w.latest[1]
+            if not valid:
+                self.break_horizontal_echo_history()
+            guard(valid, "arrival acquisition identity/time regressed")
         w.latest = sequence, at
         if w.key == "DOWN":
             status = self.prepare_down_arrival(ob, generation=generation, sequence=sequence,
@@ -545,6 +562,11 @@ class Route:
                 if w.horizontal_intervals is None:
                     w.horizontal_intervals = HorizontalIntervals(w.source, w.sequence, w.at)
                 intervals = w.horizontal_intervals
+                if not readable_echo:
+                    # A distinct publication of another slot, unavailable
+                    # picture or non-song ends consecutive source-echo
+                    # history. Never recover it by matching a later echo.
+                    intervals.break_echo_history()
                 if (ob.kind != "song" or ob.sig is None) and not w.arrived:
                     intervals.lose(sequence, at, "unreadable_intermediate")
                 elif readable_echo:
@@ -1246,6 +1268,7 @@ class Walk:
             return False
         self._identity = generation, sequence, timestamp
         if now - timestamp > .35:
+            self.route.break_horizontal_echo_history()
             self._stable.reset()
             return False
         self.last_frame = timestamp

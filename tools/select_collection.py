@@ -593,6 +593,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     raise Halt("Spout sender new-frame notification unavailable; no retry")
                 walk.check(now)
             if unconfirmed:
+                if (walk is not None and (sample is None
+                        or (sample.generation, sample.sequence) != last_token)):
+                    walk.route.break_horizontal_echo_history()
                 # Ignore fallback publications at *every* automatic gate.
                 # Retain the genuine-frame window until its normal gap limit
                 # expires; a slower sender can still provide positive evidence.
@@ -619,6 +622,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     log("[WAIT] Spout未接続。送信名を確認してください")
                     last_reason = "disconnected"
             elif not _sender_fresh(sample, now):
+                if walk is not None and (sample.generation, sample.sequence) != last_token:
+                    walk.route.break_horizontal_echo_history()
                 if arm_generation is not None:
                     guard(sample.generation == arm_generation, "capture generation changed")
                 if walk is None:

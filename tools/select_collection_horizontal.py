@@ -44,9 +44,32 @@ class HorizontalIntervals:
         # Separate negative evidence from mere inability to build a chain:
         # e.g. a missing frame or an unavailable optional neighboring row.
         self.echo_conflict = None
+        # Independent *negative-only* sampling history. Losing a positive
+        # interval never resurrects it, but two subsequent readable echoes
+        # can still demonstrate a reverse movement.
+        self.echo_previous = None
+        self.echo_token = None
         self.chained = False
 
+    def break_echo_history(self):
+        self.echo_previous = None
+        self.echo_token = None
+
+    def _readable_source(self, point):
+        return (point.geometry == self.source.geometry
+                and point.slot == self.source.slot
+                and point.levels == self.source.levels
+                and self._complete_levels(point.levels))
+
+    def _remember_source_echo(self, point, sequence, at):
+        if self._readable_source(point):
+            self.echo_previous = point
+            self.echo_token = sequence, at
+        else:
+            self.break_echo_history()
+
     def lose(self, sequence, at, reason):
+        self.break_echo_history()
         if self.failure is None:
             self.failure = reason
         self.latest = dict(source_sequence=self.token[0], source_at=self.token[1],
@@ -108,7 +131,7 @@ class HorizontalIntervals:
                                   row_conflicts=conflicts,
                                   level_changes=levels)
 
-    def _check_readable_echo(self, point, sequence, at, panes, token):
+    def _check_readable_echo(self, point, sequence, at, panes, token, *, reverse_only=False):
         # Separate the quality of the negative text evidence from the
         # positive chain's full non-text equality requirement. A recognized
         # old slot with unchanged geometry and semantic level list can
@@ -123,7 +146,7 @@ class HorizontalIntervals:
             dx = result["dx"]
             reverse = dx is not None and dx < 0
             unresolved = result["status"] in ("ambiguous", "unverified")
-            if not (reverse or unresolved):
+            if not reverse and (reverse_only or not unresolved):
                 continue
             # Unique reverse translation already proves broad prior-content
             # overlap in this pane. A readable but unmatched/ambiguous pane
@@ -148,6 +171,8 @@ class HorizontalIntervals:
             self.echo_conflict = dict(source_sequence=token[0], source_at=token[1],
                                       destination_sequence=sequence, destination_at=at,
                                       pane=name, failure=name + ":" + failure,
+                                      comparison=("pre_key" if token == self.source_token
+                                                  else "previous_source_echo"),
                                       panes=panes, nontext_match=nontext_match,
                                       corroborating_panes=corroborating, basis=basis)
             return
@@ -161,17 +186,36 @@ class HorizontalIntervals:
                     for name in ROWS}
             self._check_structural_echo(point, sequence, at, rows)
             if self.echo_conflict is None and not structural_only:
-                self._check_readable_echo(point, sequence, at,
-                                          compare_interval(self.source.sig, point.sig),
-                                          self.source_token)
+                if self._readable_source(point):
+                    # A consecutive actual observation provides negative
+                    # evidence even when the positive lineage was lost.
+                    # Do not combine across missing/other-slot frames,
+                    # stale acquisition gaps, repeated or reversed tokens.
+                    previous, token = self.echo_previous, self.echo_token
+                    if (previous is not None and token is not None
+                            and sequence > token[0] and 0 < at-token[1] <= .35):
+                        # After chain loss the adjacent sample cannot
+                        # supply R76's broad unreadable/unmatched veto.
+                        # Only a uniquely measured reverse is new evidence.
+                        self._check_readable_echo(point, sequence, at,
+                                                  compare_interval(previous.sig, point.sig),
+                                                  token, reverse_only=True)
+                # Keep the established direct pre-key veto independent of
+                # the adjacent comparison and its extra eligibility tests.
+                # Neither comparison can create a link.
+                if self.echo_conflict is None:
+                    self._check_readable_echo(point, sequence, at,
+                                              compare_interval(self.source.sig, point.sig),
+                                              self.source_token)
+                self._remember_source_echo(point, sequence, at)
 
     def observe(self, point, sequence, at, compare_row, *, destination):
+        if destination:
+            self.break_echo_history()
         if self.failure:
             if not destination and self.echo_conflict is None:
-                # An unavailable earlier frame breaks the positive chain.
-                # A separate, direct source-echo comparison may nevertheless
-                # expose a *new* readable contradiction; it cannot rebuild
-                # the chain or supply any positive authority.
+                # The failed positive interval is never reopened. Preserve
+                # direct and adjacent negative checks independently.
                 self.observe_echo_veto(point, sequence, at, compare_row)
             # Preserve the first loss and do not compare across a missing
             # or rejected frame. The current sample did not restore lineage.
@@ -191,6 +235,7 @@ class HorizontalIntervals:
         panes = compare_interval(previous.sig, point.sig)
         if not destination:
             self._check_readable_echo(point, sequence, at, panes, self.token)
+            self._remember_source_echo(point, sequence, at)
         reason = None
         if (point.geometry != source.geometry or point.levels != source.levels):
             reason = "geometry_or_levels_changed"
@@ -226,4 +271,6 @@ class HorizontalIntervals:
     def diagnostic(self):
         return dict(echoes=self.echoes, failure=self.failure,
                     chained=self.chained, interval=self.latest,
-                    failure_interval=self.failure_interval, echo_conflict=self.echo_conflict)
+                    failure_interval=self.failure_interval, echo_conflict=self.echo_conflict,
+                    echo_previous=(dict(sequence=self.echo_token[0], at=self.echo_token[1])
+                                   if self.echo_token is not None else None))
