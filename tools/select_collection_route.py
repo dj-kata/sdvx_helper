@@ -538,20 +538,26 @@ class Route:
                     w.valid = False
                     w.link_reason = name + "_contradiction"
                     raise Halt("neighboring row contradiction during difficulty movement")
-        if w.key != "DOWN" and not w.source.variant_anchor:
-            from tools.select_collection_horizontal import HorizontalIntervals
-            if w.horizontal_intervals is None:
-                w.horizontal_intervals = HorizontalIntervals(w.source, w.sequence, w.at)
-            intervals = w.horizontal_intervals
-            if (ob.kind != "song" or ob.sig is None) and not w.arrived:
-                intervals.lose(sequence, at, "unreadable_intermediate")
-            elif ob.kind == "song" and ob.sig is not None and ob.slot == w.source.slot:
-                echo = Point.from_observation(ob)
-                if w.arrived or at-w.at > .40:
-                    intervals.observe_echo_veto(echo, sequence, at)
-                else:
-                    intervals.observe(echo, sequence, at, self._compare_row,
-                                      destination=False)
+        if w.key != "DOWN":
+            readable_echo = ob.kind == "song" and ob.sig is not None and ob.slot == w.source.slot
+            if not w.source.variant_anchor or readable_echo:
+                from tools.select_collection_horizontal import HorizontalIntervals
+                if w.horizontal_intervals is None:
+                    w.horizontal_intervals = HorizontalIntervals(w.source, w.sequence, w.at)
+                intervals = w.horizontal_intervals
+                if (ob.kind != "song" or ob.sig is None) and not w.arrived:
+                    intervals.lose(sequence, at, "unreadable_intermediate")
+                elif readable_echo:
+                    echo = Point.from_observation(ob)
+                    if w.source.variant_anchor or w.arrived or at-w.at > .40:
+                        # Approved title variants do not establish a general
+                        # marquee link. They still cannot erase a recognized
+                        # level or surrounding-row contradiction.
+                        intervals.observe_echo_veto(echo, sequence, at, self._compare_row,
+                                                    structural_only=w.source.variant_anchor)
+                    else:
+                        intervals.observe(echo, sequence, at, self._compare_row,
+                                          destination=False)
         if w.arrived:
             if w.static_reference is not None and w.static_failure is None:
                 from tools.select_collection_start import stationary_arrival_failure

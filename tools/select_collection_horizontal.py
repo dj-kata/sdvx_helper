@@ -1,5 +1,5 @@
 """Local, operation-scoped interval evidence for horizontal source echoes."""
-from tools.select_collection_capture import _pinned_text_position
+from tools.select_collection_capture import RowEvidence, _pinned_text_position
 from tools.select_collection_marquee import _ink_support, _mask, translation
 from tools.select_collection_start import _position_shift
 
@@ -55,6 +55,59 @@ class HorizontalIntervals:
         if self.failure_interval is None:
             self.failure_interval = self.latest
 
+    @staticmethod
+    def _complete_levels(levels):
+        # Detector's song classification accepts exactly three recognized
+        # levels and either a recognized fourth level or a corroborated
+        # blank fourth cell. Missing required levels are not differences.
+        def known(value):
+            return type(value) is int and 1 <= value <= 20
+
+        return (len(levels) == 4 and all(known(v) for v in levels[:3])
+                and (levels[3] is None or known(levels[3])))
+
+    def _check_structural_echo(self, point, sequence, at, rows,
+                               *, segment_rows=None):
+        # Only song observations of the original semantic slot and geometry
+        # reach this helper. A compare failure or unobserved neighbor is not
+        # a contradiction. The source rows were retained at the actual send
+        # boundary; a segment row is authoritative only if that same row
+        # survived the entire previously positive chain.
+        if (self.echo_conflict is not None or point.geometry != self.source.geometry
+                or point.slot != self.source.slot):
+            return
+        conflicts = {}
+        for name in ROWS:
+            if rows[name] == "contradiction":
+                reference, token = self.source, self.source_token
+            elif (segment_rows is not None and name in self.rows
+                  and segment_rows[name] == "contradiction"):
+                reference, token = self.previous, self.token
+            else:
+                continue
+            old, current = getattr(reference, name), getattr(point, name)
+            details = {}
+            if isinstance(old, RowEvidence) and isinstance(current, RowEvidence):
+                old.compare_row(current, details=details)
+            conflicts[name] = dict(reference_sequence=token[0], reference_at=token[1],
+                                   result="contradiction", **details)
+
+        levels = []
+        if (self._complete_levels(self.source.levels)
+                and self._complete_levels(point.levels)):
+            levels = [dict(slot=i, source=a, observed=b)
+                      for i, (a, b) in enumerate(zip(self.source.levels, point.levels, strict=True))
+                      if a != b]
+        if not conflicts and not levels:
+            return
+        failure = ("neighbor_contradiction" if conflicts else "levels_contradiction")
+        self.echo_conflict = dict(source_sequence=self.source_token[0],
+                                  source_at=self.source_token[1],
+                                  destination_sequence=sequence, destination_at=at,
+                                  slot=point.slot, failure=failure,
+                                  row_conflicts=conflicts,
+                                  level_changes=levels)
+
     def _check_readable_echo(self, point, sequence, at, panes, token):
         # A recognized source slot with the same geometry, levels and
         # non-text evidence is a real intermediate selection, not an
@@ -74,14 +127,18 @@ class HorizontalIntervals:
                                           panes=panes)
                 return
 
-    def observe_echo_veto(self, point, sequence, at):
+    def observe_echo_veto(self, point, sequence, at, compare_row, *, structural_only=False):
         # Even outside the link window, a readable source echo can expose
         # negative evidence. Never advance the chain, its timestamp, or the
         # arrival deadline using this observation.
         if self.echo_conflict is None:
-            self._check_readable_echo(point, sequence, at,
-                                      compare_interval(self.source.sig, point.sig),
-                                      self.source_token)
+            rows = {name: compare_row(getattr(self.source, name), getattr(point, name))
+                    for name in ROWS}
+            self._check_structural_echo(point, sequence, at, rows)
+            if self.echo_conflict is None and not structural_only:
+                self._check_readable_echo(point, sequence, at,
+                                          compare_interval(self.source.sig, point.sig),
+                                          self.source_token)
 
     def observe(self, point, sequence, at, compare_row, *, destination):
         if self.failure:
@@ -90,7 +147,7 @@ class HorizontalIntervals:
                 # A separate, direct source-echo comparison may nevertheless
                 # expose a *new* readable contradiction; it cannot rebuild
                 # the chain or supply any positive authority.
-                self.observe_echo_veto(point, sequence, at)
+                self.observe_echo_veto(point, sequence, at, compare_row)
             # Preserve the first loss and do not compare across a missing
             # or rejected frame. The current sample did not restore lineage.
             self.latest = dict(destination_sequence=sequence, destination_at=at,
@@ -102,6 +159,9 @@ class HorizontalIntervals:
                 for name in ROWS}
         segment_rows = {name: compare_row(getattr(previous, name), getattr(point, name))
                         for name in ROWS}
+        if not destination:
+            self._check_structural_echo(point, sequence, at, rows,
+                                        segment_rows=segment_rows)
         self.rows = tuple(n for n in self.rows if rows[n] == segment_rows[n] == "match")
         panes = compare_interval(previous.sig, point.sig)
         if not destination:
