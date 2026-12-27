@@ -91,9 +91,62 @@ def inspect(path, *, portal_required=False):
           f"CRC and private-path checks passed (including nested ZIPs). ZIP SHA-256={digest}")
 
 
+def create_account_smoke_fixture(work):
+    """Synthetic SQLite stores, never a user's data or a package input."""
+    from src.accounts import Accounts
+    from src.classes import clear_lamp, detect_mode, difficulty
+    from src.database_sqlite import SQLiteDatabase
+
+    accounts = Accounts(work / "accounts.json")
+    fixture = accounts.add("Synthetic account B")
+    accounts.select(fixture.id)
+    accounts.save()
+    default_path = accounts.paths("default").score_db
+    active_path = accounts.paths().score_db
+    active_path.parent.mkdir(parents=True)
+    for path, title, score in (
+        (default_path, "synthetic default only", 7100000),
+        (active_path, "synthetic active only", 9200000),
+    ):
+        db = SQLiteDatabase(str(path))
+        try:
+            db.insert_personal_result({
+                "title": title, "difficulty": difficulty.exhaust.value,
+                "lamp": clear_lamp.clear.value, "score": score,
+                "exscore": 100, "level": 17, "timestamp": int(time.time()),
+                "detect_mode": detect_mode.result.value,
+            })
+            db.commit()
+        finally:
+            db.close()
+    return default_path, active_path
+
+
+def check_account_overlay(port):
+    """Read the public overlay WS from the actual disposable executable."""
+    from websockets.sync.client import connect
+
+    deadline = time.monotonic() + 12
+    with connect(f"ws://127.0.0.1:{port}", open_timeout=2, proxy=None) as peer:
+        while time.monotonic() < deadline:
+            event = json.loads(peer.recv(timeout=max(.1, deadline - time.monotonic())))
+            if event.get("type") != "today_results":
+                continue
+            items = event["data"]["items"]
+            if not items:
+                # An explicit empty snapshot can precede the first real one.
+                continue
+            assert [(item["title"], item["score"]) for item in items] == [
+                ("synthetic active only", 9200000)
+            ], "Account overlay published the wrong score store"
+            return
+    raise AssertionError("Account overlay did not publish active score history")
+
+
 def smoke(zip_path, unrelated=False, cleanup_case=None):
     from websockets.sync.client import connect
 
+    account_fixture = unrelated and cleanup_case is None
     with tempfile.TemporaryDirectory(prefix="sdvx-standard-") as tmp:
         root = Path(tmp)
         install = root / "配布 版"
@@ -134,12 +187,18 @@ def smoke(zip_path, unrelated=False, cleanup_case=None):
             if unrelated:
                 cwd_legacy = work / legacy.name
                 cwd_legacy.write_bytes(old)
-        with socket.socket() as probe:
+        with socket.socket() as probe, socket.socket() as overlay_probe:
             probe.bind(("127.0.0.1", 0))
+            overlay_probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
+            overlay_port = overlay_probe.getsockname()[1]
+        if account_fixture:
+            default_db, active_db = create_account_smoke_fixture(work)
+            untouched_default = default_db.read_bytes()
         # Only the disposable copy has this configuration; never modify the ZIP.
         (work / "config.json").write_text(json.dumps({
             "developer_api_enabled": True, "developer_api_port": port,
+            "websocket_data_port": overlay_port,
             "capture_method": "direct_window", "obs_control_enabled": False,
             "game_overlay_enabled": False, "autosave_image": False,
             "portal_token": "", "rivals": [],
@@ -173,6 +232,11 @@ def smoke(zip_path, unrelated=False, cleanup_case=None):
             text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
             assert connected, f"normal executable did not expose play endpoint (unrelated_cwd={unrelated}, exit={proc.poll()})"
             assert f"[bundled] loaded SHA-256={BUNDLED_PROFILE_SHA256}" in text
+            if account_fixture:
+                check_account_overlay(overlay_port)
+                assert default_db.read_bytes() == untouched_default, "Unused default database changed"
+                assert active_db.is_file(), "Active score store absent"
+                print("Frozen account fixture: independent active score history and unchanged default database verified")
             if cleanup_case is not None:
                 if expected_legacy is None:
                     assert not legacy.exists(), "duplicate legacy file remains"
@@ -231,6 +295,11 @@ def check_update_copy(zip_path):
             (dest / CLIENT_FILE).write_bytes(encode_client("synthetic-old-resource"))
             personal = dest / "custom calibration.json"
             personal.write_bytes(b"dummy-user-calibration")
+            registry = dest / "accounts.json"
+            registry.write_bytes(b"synthetic registry")
+            account_db = dest / "accounts" / "synthetic" / "sdvx_helper.db"
+            account_db.parent.mkdir(parents=True)
+            account_db.write_bytes(b"synthetic account database")
             # Same replacement options as src/update.py on #58. version.txt
             # is copied separately by the existing restart script.
             copied = subprocess.run(["robocopy", str(source), str(dest), "/E",
@@ -239,10 +308,12 @@ def check_update_copy(zip_path):
             assert copied.returncode < 8, f"robocopy failure: {copied.returncode}"
             assert (dest / BUNDLED_PROFILE_NAME).read_bytes() == profile
             assert personal.read_bytes() == b"dummy-user-calibration"
+            assert registry.read_bytes() == b"synthetic registry"
+            assert account_db.read_bytes() == b"synthetic account database"
             assert (dest / CLIENT_FILE).read_bytes() == client
             assert legacy.read_bytes() == b"synthetic-old-local-file"
             assert (dest / "version.txt").read_text() == "old"
-    print("Updater copy flags: standard and Portal resource replaced; external profile and legacy Portal file preserved")
+    print("Updater copy flags: standard and Portal resource replaced; external profile, legacy Portal file and account stores preserved")
 
 
 def main():

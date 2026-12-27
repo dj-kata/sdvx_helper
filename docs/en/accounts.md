@@ -86,3 +86,5 @@ The common `out/` presentation files (OBS receipt and selection images) are rege
 - When upgrading from an older version, keep the existing `config.json` and `sdvx_helper.db`. Existing users are treated as default; there is no need to manually move files or configure settings again.
 
 If settings or a database cannot be read, stop the app and preserve the original files before checking a known-good backup. Do not delete the existing data to start over.
+
+If shutdown or saving the switch fails, the prior selection remains. If a new failure (such as external database corruption) occurs after a successful switch and before the next launch, startup stops rather than silently writing to default. Fully close the application, preserve the current registry and databases, and restore the matching known-good registry/database backup from before the switch. Aborted plays without a confirmed result may conservatively keep switching disabled; verify any unsaved data, exit normally, and launch the original account again. Reconnect or reload external clients such as the mobile viewer to verify the current account data.

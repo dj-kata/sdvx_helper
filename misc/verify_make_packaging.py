@@ -38,6 +38,11 @@ class MakePackaging(unittest.TestCase):
         (self.runtime / "log" / "local.log").write_bytes(b"old-dummy-log")
         (self.dest / "sdvx_helper.db").write_bytes(b"sync-dummy-db")
         (self.dest / "jacket_webhooks.env").write_bytes(b"dummy-runtime-sidecar")
+        for folder in (self.runtime, self.dest):
+            (folder / "accounts.json").write_bytes(b"synthetic registry")
+            account_db = folder / "accounts" / "synthetic" / "sdvx_helper.db"
+            account_db.parent.mkdir(parents=True)
+            account_db.write_bytes(b"synthetic account DB")
         self.stubs = self.root / "stubs"
         self.stubs.mkdir()
         self.stub("uv", """import os, sys, hashlib, shutil
@@ -104,6 +109,9 @@ else:
         self.assertEqual((self.runtime / "log" / "local.log").read_bytes(), b"old-dummy-log")
         self.assertEqual((self.dest / "sdvx_helper.db").read_bytes(), b"sync-dummy-db")
         self.assertEqual((self.dest / "jacket_webhooks.env").read_bytes(), b"dummy-runtime-sidecar")
+        for folder in (self.runtime, self.dest):
+            self.assertEqual((folder / "accounts.json").read_bytes(), b"synthetic registry")
+            self.assertEqual((folder / "accounts" / "synthetic" / "sdvx_helper.db").read_bytes(), b"synthetic account DB")
         self.assertEqual(list(self.root.glob(".sdvx-package.*")), [])
         return result
 
