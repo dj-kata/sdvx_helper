@@ -609,6 +609,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             unconfirmed = _unconfirmed_sender(source, sample)
             pending_witness = walk.route._arrow_witness if walk is not None else None
             echo_wait = (not intermediate and not unconfirmed and _sender_fresh(sample, now)
+                         and isinstance(sample.image, Image.Image)
                          and _SourceEcho.pending(pending_witness, now))
             if (source_echo is not None and
                     (not echo_wait or source_echo.witness is not pending_witness
