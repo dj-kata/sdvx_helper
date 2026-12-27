@@ -16,7 +16,7 @@ from zipfile import ZipFile
 from src.portal_distribution import CLIENT_FILE, MAX_SIZE, decode_client, encode_client
 from src.play_calibration_resource import BUNDLED_PROFILE_NAME, BUNDLED_PROFILE_SHA256
 
-DENIED = re.compile(r"^\.env($|\.)|^(?:portal_secret|params_secret|credentials|credentials_encrypted|jacket_webhooks)\.|^config\.json$|\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$|\.(?:log|jsonl)$", re.I)
+DENIED = re.compile(r"^\.env($|\.)|^(?:portal_secret|params_secret|credentials|credentials_encrypted|jacket_webhooks)\.|^(?:config|accounts)\.json$|^accounts$|\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$|\.(?:log|jsonl)$", re.I)
 
 
 def portal_patterns(z, required):

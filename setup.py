@@ -24,7 +24,7 @@ ICON_FILE = Path("src/icon.ico")
 # cx_Freeze follows their imports in source-mode fallback code.
 LOCAL_SECRET_MODULES = ("src.portal_secret", "src.credentials", "src.credentials_encrypted")
 PRIVATE_OUTPUT_NAMES = frozenset({
-    ".env", "portal_secret.txt", "portal-client.dat", "jacket_webhooks.env", "config.json", "params_secret.py",
+    ".env", "portal_secret.txt", "portal-client.dat", "jacket_webhooks.env", "config.json", "accounts.json", "accounts", "params_secret.py",
     "sdvx_helper.db", "sdvx_helper.db-wal", "sdvx_helper.db-shm",
     *(module.rsplit(".", 1)[-1] + extension
       for module in LOCAL_SECRET_MODULES for extension in (".py", ".pyc")),

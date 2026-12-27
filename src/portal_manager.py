@@ -152,8 +152,9 @@ class PortalManager:
 
     MASTER_CACHE_PATH = os.path.join('out', 'portal_master.sdvxh')
 
-    def __init__(self, token: str = ''):
+    def __init__(self, token: str = '', *, history_path: str | Path | None = None):
         self.token = token
+        self._history_path = Path(history_path).absolute() if history_path is not None else None
         self.master_db: list = []
         self._uploaded_scores_mng: Optional[ManageUploadedScores] = None
         self._history_init_lock = Lock()
@@ -190,7 +191,7 @@ class PortalManager:
         """ManageUploadedScores のキャッシュインスタンスを返す（初回のみロード）。"""
         with self._history_init_lock:
             if self._uploaded_scores_mng is None:
-                self._uploaded_scores_mng = ManageUploadedScores()
+                self._uploaded_scores_mng = ManageUploadedScores(self._history_path)
             return self._uploaded_scores_mng
 
     def update_token(self, token: str):

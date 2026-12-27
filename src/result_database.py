@@ -33,6 +33,7 @@ from src.logger import get_logger
 from PIL import Image
 from src.result_image import expand_result_info_area
 from src.database_sqlite import SQLiteDatabase
+from src.accounts import AccountPaths, DEFAULT_ID
 
 logger = get_logger(__name__)
 
@@ -76,9 +77,15 @@ def _ws_broadcast(ws_method_name: str):
 class ResultDatabase:
     """全リザルトを保存・検索するクラス。SQLite3 をバックエンドに使用。"""
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, account_paths: AccountPaths | None = None, start_services=True):
         self.song_database = SongDatabase()
-        self.db = SQLiteDatabase(_DB_PATH)
+        self.account_paths = account_paths
+        self._legacy_store = account_paths is None or account_paths.account.store_id == DEFAULT_ID
+        self._strict_load = account_paths is not None
+        db_path = account_paths.score_db if account_paths else _DB_PATH
+        if account_paths:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = SQLiteDatabase(str(db_path))
         self.results: List[OneResult] = []  # メモリ上のキャッシュ
         self._bests_cache: Dict[Tuple[str, difficulty], OneBestData] = {}
         self._display_bests_cache: dict = {}
@@ -108,9 +115,17 @@ class ResultDatabase:
         self.jacket_dir.mkdir(exist_ok=True)
         self._jacket_status_path = self.jacket_dir / "_status.json"
         self._result_jacket_chart_ids = self._load_jacket_status()
-        self.load()
+        try:
+            self.load()
+        except Exception:
+            self.db.close()
+            raise
 
-        if config is not None:
+        if config is not None and start_services:
+            self.start_services()
+
+    def start_services(self):
+        if self.config is not None:
             self._init_websocket_server()
             self._write_websocket_config()
             self._init_mobile_http_server()
@@ -419,7 +434,7 @@ class ResultDatabase:
     def load(self):
         """SQLite からリザルトをロードする。初回は playlog.sdvxh からの移行。"""
         # 1. 移行チェック
-        if os.path.exists(_PLAYLOG_PATH):
+        if self._legacy_store and os.path.exists(_PLAYLOG_PATH):
             self._migrate_from_bz2pkl()
         self._normalize_v1_titles_in_sqlite()
 
@@ -457,6 +472,8 @@ class ResultDatabase:
             )
         except Exception as e:
             logger.error(f"DBロード失敗: {e}\n{traceback.format_exc()}")
+            if self._strict_load:
+                raise
 
     def _migrate_from_bz2pkl(self):
         """旧 playlog.sdvxh (bz2pkl) から SQLite へデータを移行する"""
@@ -493,7 +510,10 @@ class ResultDatabase:
                 f"移行完了: {len(old_results)} 件をSQLiteへ。旧ファイルは .bak に退避しました。"
             )
         except Exception as e:
+            self.db.rollback()
             logger.error(f"移行失敗: {e}\n{traceback.format_exc()}")
+            if self._strict_load:
+                raise
 
     def _normalize_v1_titles_in_sqlite(self):
         """v1表記で残っている曲名をv2/portal表記へ寄せる。"""
@@ -1894,10 +1914,10 @@ class ResultDatabase:
             "VF",
             "Last Played",
         ]
-        os.makedirs("out", exist_ok=True)
-        output_file = Path(csv_path or "out") / "sdvx_score.csv"
-        if csv_path:
-            os.makedirs(csv_path, exist_ok=True)
+        destination = Path(csv_path) if csv_path else (
+            self.account_paths.out_dir if self.account_paths else Path("out"))
+        destination.mkdir(parents=True, exist_ok=True)
+        output_file = destination / "sdvx_score.csv"
 
         bests = self.get_all_best_results()
 
@@ -1925,10 +1945,10 @@ class ResultDatabase:
     def write_daily_play_count_csv(self, csv_path: str = None):
         """日ごとのプレイ曲数を CSV で出力する。"""
         header = ["Date", "PlayCount"]
-        os.makedirs("out", exist_ok=True)
-        output_file = Path(csv_path or "out") / "sdvx_playcount.csv"
-        if csv_path:
-            os.makedirs(csv_path, exist_ok=True)
+        destination = Path(csv_path) if csv_path else (
+            self.account_paths.out_dir if self.account_paths else Path("out"))
+        destination.mkdir(parents=True, exist_ok=True)
+        output_file = destination / "sdvx_playcount.csv"
 
         counts: dict[str, int] = {}
         for result in self.results:

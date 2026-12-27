@@ -215,7 +215,7 @@ def generate_summary(
     def _run():
         _generate_summary_sync(results, bg_alpha, min_rows)
 
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=_run, daemon=True, name="SDVXSummary").start()
     return True
 
 
@@ -340,7 +340,7 @@ def generate_summary_from_screenshots(
     def _run():
         _generate_from_screenshots_sync(image_dir, start_time, bg_alpha)
 
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=_run, daemon=True, name="SDVXSummary").start()
     return True
 
 
@@ -386,7 +386,7 @@ def generate_summary_from_items(
     def _run():
         _generate_from_items_sync(snapshot, bg_alpha, min_rows)
 
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=_run, daemon=True, name="SDVXSummary").start()
     return True
 
 

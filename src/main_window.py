@@ -49,7 +49,8 @@ class MainWindowUI(QMainWindow):
 
     def init_ui(self):
         """UI初期化"""
-        self.setWindowTitle(self.ui.window.main_title)
+        account = getattr(getattr(self, "accounts", None), "active", None)
+        self.setWindowTitle(self.ui.window.main_title + (f" — {account.name}" if account else ""))
         self.create_menu_bar()
 
         # 中央ウィジェット
@@ -57,6 +58,11 @@ class MainWindowUI(QMainWindow):
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout()
         central_widget.setLayout(main_layout)
+        if account is not None:
+            label = QLabel(account.name)
+            label.setTextFormat(Qt.PlainText)
+            label.setStyleSheet(f"color: {account.color}; font-weight: bold;")
+            main_layout.addWidget(label)
 
         # OBS接続状態グループ
         obs_group = QGroupBox(self.ui.obs.connection_state)
@@ -172,6 +178,10 @@ class MainWindowUI(QMainWindow):
         self.overlay_action.setEnabled(self.game_overlay.user32 is not None)
         self.overlay_action.triggered.connect(self.set_game_overlay_enabled)
 
+        if getattr(self, "accounts", None) is not None:
+            self.account_menu = menubar.addMenu("アカウント" if self.config.language == "ja" else "Account")
+            self.refresh_account_menu()
+
         # 言語メニュー
         language_menu = menubar.addMenu(self.ui.menu.language)
 
@@ -198,6 +208,19 @@ class MainWindowUI(QMainWindow):
         about_action = QAction(self.ui.menu.about, self)
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
+
+    def refresh_account_menu(self):
+        self.account_menu.clear()
+        for profile in self.accounts.profiles.values():
+            action = QAction(profile.name.replace("&", "&&"), self.account_menu)
+            action.setCheckable(True)
+            action.setChecked(profile.id == self.accounts.active_id)
+            action.triggered.connect(lambda _checked=False, account_id=profile.id: self.switch_account(account_id))
+            self.account_menu.addAction(action)
+        self.account_menu.addSeparator()
+        action = self.account_menu.addAction(
+            "アカウント管理…" if self.config.language == "ja" else "Manage accounts…")
+        action.triggered.connect(self.open_account_dialog)
 
     def restore_window_geometry(self):
         """ウィンドウ位置とサイズを復元"""

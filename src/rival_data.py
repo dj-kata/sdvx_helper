@@ -360,9 +360,20 @@ class RivalManager(QObject):
 
     rivals_loaded = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, db_path=None, legacy_cache_path=None):
         super().__init__(parent)
-        self.db = SQLiteDatabase()  # デフォルトパス sdvx_helper.db
+        # Rival names/URLs and cached scores belong to the account, not its
+        # shared personal-score DB. Only the legacy default implicitly migrates.
+        self._legacy_cache_path = os.path.abspath(legacy_cache_path if legacy_cache_path is not None
+            else self.CACHE_PATH) if (db_path is None or legacy_cache_path is not None) else None
+        if db_path is None:
+            self.db = SQLiteDatabase()
+        else:
+            db_path = os.path.abspath(db_path)
+            os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            self.db = SQLiteDatabase(db_path)
+        self._closing = False
+        self._closed = False
         self.rivals:            List[RivalData]         = []
         self._worker:           Optional[RivalFetchWorker] = None
         self.last_fetch_time:   Optional[str]           = None
@@ -371,11 +382,18 @@ class RivalManager(QObject):
         self._include_portal_cache: bool                 = True
 
     def shutdown(self):
-        """アプリ終了時のクリーンアップ"""
+        """Stop accepting old callbacks; close the bound DB after the worker exits."""
+        if self._closed:
+            return True
+        self._closing = True
         if self._worker and self._worker.isRunning():
             logger.info("ライバル取得スレッドをキャンセル中...")
             self._worker.cancel()
-            self._worker.wait(1000) # 1秒だけ待つ
+            if not self._worker.wait(1000):
+                return False
+        self.db.close()
+        self._closed = True
+        return True
 
     # ── キャッシュ ────────────────────────────────────────────────────────
 
@@ -445,7 +463,7 @@ class RivalManager(QObject):
         """SQLite からライバルデータを読み込む。初回は旧キャッシュからの移行。"""
         self._set_active_rivals(rival_configs, include_portal)
         # 1. 移行チェック
-        if os.path.exists(self.CACHE_PATH):
+        if self._legacy_cache_path is not None and os.path.exists(self._legacy_cache_path):
             self._migrate_from_bz2pkl()
         self._delete_stale_cache_rows()
 
@@ -474,9 +492,9 @@ class RivalManager(QObject):
 
     def _migrate_from_bz2pkl(self):
         """旧 rival_scores.sdvxh (bz2pkl) から SQLite へデータを移行する"""
-        logger.info(f"ライバルキャッシュの移行を開始します: {self.CACHE_PATH}")
+        logger.info(f"ライバルキャッシュの移行を開始します: {self._legacy_cache_path}")
         try:
-            with bz2.BZ2File(self.CACHE_PATH, 'rb') as f:
+            with bz2.BZ2File(self._legacy_cache_path, 'rb') as f:
                 old_rivals = pickle.load(f)
             
             for rd in old_rivals:
@@ -488,10 +506,10 @@ class RivalManager(QObject):
                     )
             self.db.commit()
             
-            backup_path = self.CACHE_PATH + '.bak'
+            backup_path = self._legacy_cache_path + '.bak'
             if os.path.exists(backup_path):
                 os.remove(backup_path)
-            os.rename(self.CACHE_PATH, backup_path)
+            os.rename(self._legacy_cache_path, backup_path)
             logger.info(f"ライバルキャッシュ移行完了: {len(old_rivals)} 人分。")
         except Exception as e:
             logger.error(f"ライバルキャッシュ移行失敗: {e}\n{traceback.format_exc()}")
@@ -543,6 +561,8 @@ class RivalManager(QObject):
             portal_fetch_fn: ポータル API からライバルリストを返す callable。
                              None の場合はポータル取得をスキップ。
         """
+        if self._closing:
+            return
         self._set_active_rivals(rival_configs, portal_fetch_fn is not None)
         active_configs = self._active_rival_configs(rival_configs)
         if not active_configs and portal_fetch_fn is None:
@@ -565,6 +585,8 @@ class RivalManager(QObject):
         self._worker.start()
 
     def _on_fetch_finished(self, results: List[RivalData]):
+        if self._closing:
+            return
         self.rivals          = [rd for rd in results if self._is_active_rival(rd)]
         self.last_fetch_time = datetime.datetime.now().strftime('%H:%M')
         self._save_cache()

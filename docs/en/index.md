@@ -8,6 +8,7 @@ Start with [Installation](install.md) and [Game capture](capture.md). You can re
 
 | I want to… | Guide |
 | --- | --- |
+| Separate or share scores between accounts | [Accounts and shared score data](accounts.md) |
 | Save a screenshot after each play | [Result images and play history](results.md) |
 | Show scores on stream or over the game | [OBS templates and game overlay](obs.md) |
 | Review scores on my phone, combine screenshots or share a result on X | [Mobile score viewer](mobile.md) |

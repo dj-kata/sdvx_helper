@@ -1,6 +1,9 @@
 """SDVX向け設定クラス。config.json と相互変換する。"""
 import json
 import traceback
+from copy import deepcopy
+from pathlib import Path
+from src.accounts import DEFAULT_ID, AccountError, AccountPaths, write_json_atomic
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -8,13 +11,22 @@ logger = get_logger(__name__)
 _CONFIG_FILE = 'config.json'
 DEVELOPER_API_DEFAULT_PORT = 8770
 DEVELOPER_API_CONFIG_KEYS = frozenset(('developer_api_enabled', 'developer_api_port'))
+# All other public Config attributes remain app-wide. Private destinations
+# must be explicitly initialized for a new account, never inherited.
+ACCOUNT_CONFIG_KEYS = frozenset((
+    'portal_token', 'player_name', 'rivals', 'csv_export_path', 'autoload_offset',
+    'discord_webhook_url', 'discord_updated_results_only', 'discord_level_filter_enabled',
+    'discord_levels', 'discord_lamp_filter_enabled', 'discord_lamps', 'discord_rules',
+))
+ACCOUNT_SETTINGS_KEY = '_account_settings'
 
 
 class Config:
     """全設定を保持するクラス。"""
 
-    def __init__(self, config_file: str = _CONFIG_FILE):
+    def __init__(self, config_file: str = _CONFIG_FILE, *, account_paths: AccountPaths | None = None):
         self._config_file = config_file
+        self._account_paths = account_paths
 
         # ─── OBS WebSocket ────────────────────────────────────────────────
         self.websocket_host:     str  = 'localhost'
@@ -138,18 +150,55 @@ class Config:
         self.score_viewer_sort_order:  int = 1
         """スコアテーブルのソート方向（0 = 昇順, 1 = 降順）"""
 
+        self._defaults = deepcopy({k: v for k, v in self.__dict__.items()
+                                   if not k.startswith('_')})
+        self._common_image_save_path = self.image_save_path
         self.load_config()
+
+    @property
+    def account_paths(self):
+        return self._account_paths
+
+    @property
+    def account_id(self):
+        return self._account_paths.account.id if self._account_paths else DEFAULT_ID
+
+    @property
+    def image_path_overridden(self):
+        return bool(self._account_paths and self._account_paths.account.image_path)
+
+    def _read_config(self):
+        try:
+            with open(self._config_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise AccountError("Invalid config.json")
+        profiles = data.get(ACCOUNT_SETTINGS_KEY, {})
+        if not isinstance(profiles, dict) or any(not isinstance(x, dict) for x in profiles.values()):
+            raise AccountError("Invalid account settings")
+        return data
 
     # ─── 永続化 ───────────────────────────────────────────────────────────
 
     def load_config(self):
         """config.json から設定をロードする。"""
         try:
-            with open(self._config_file, 'r', encoding='utf-8') as f:
-                data: dict = json.load(f)
-            for key, val in data.items():
-                if hasattr(self, key):
-                    setattr(self, key, val)
+            data = self._read_config()
+            # Bound Config objects never follow a newly selected account.
+            # Reload all settings from the original account while shutting down.
+            effective = deepcopy(self._defaults)
+            effective.update({k: v for k, v in data.items() if k in effective})
+            self._common_image_save_path = effective['image_save_path']
+            if self.account_id != DEFAULT_ID:
+                profile = data.get(ACCOUNT_SETTINGS_KEY, {}).get(self.account_id, {})
+                for key in ACCOUNT_CONFIG_KEYS:
+                    effective[key] = deepcopy(profile.get(key, self._defaults[key]))
+            if self.image_path_overridden:
+                effective['image_save_path'] = self._account_paths.account.image_path
+            for key, val in effective.items():
+                setattr(self, key, val)
             self.developer_api_enabled = data.get('developer_api_enabled') is True
             api_port = data.get('developer_api_port')
             self.developer_api_port = (
@@ -171,22 +220,37 @@ class Config:
             self._normalize_discord_rules()
             self._normalize_rival_config()
             logger.info(f"config.json ロード完了")
-        except FileNotFoundError:
-            self.developer_api_enabled = False
-            self.developer_api_port = DEVELOPER_API_DEFAULT_PORT
-            logger.info("config.json が見つかりません。デフォルト設定を使用します。")
         except Exception:
-            logger.error(f"config.json ロード失敗:\n{traceback.format_exc()}")
+            logger.error("config.json ロード失敗")
+            if self._account_paths is not None:
+                raise
 
     def save_config(self):
-        """設定を config.json に保存する。"""
+        """Atomically update common settings and only the bound profile's private keys.
+
+        Keep existing unknown/default/other profile keys. A failed write never
+        truncates the previous file; return False and restore disk values.
+        """
         try:
-            data = {k: v for k, v in self.__dict__.items()
-                    if not k.startswith('_')}
-            with open(self._config_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            data = self._read_config()
+            values = {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
+            if self.image_path_overridden:
+                values['image_save_path'] = self._common_image_save_path
+            if self.account_id != DEFAULT_ID:
+                profiles = data.setdefault(ACCOUNT_SETTINGS_KEY, {})
+                profile = profiles.setdefault(self.account_id, {})
+                for key in ACCOUNT_CONFIG_KEYS:
+                    profile[key] = values.pop(key)
+            data.update(values)
+            write_json_atomic(Path(self._config_file), data)
+            return True
         except Exception:
-            logger.error(f"config.json 保存失敗:\n{traceback.format_exc()}")
+            logger.error("config.json 保存失敗")
+            try:
+                self.load_config()
+            except Exception:
+                pass
+            return False
 
     def _normalize_rival_config(self):
         """旧形式のライバル設定に enabled を補完する。"""

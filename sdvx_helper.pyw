@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
-from PySide6.QtCore import QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QTimer, Qt, Signal, Slot, QLockFile
 
 try:
     import keyboard
@@ -26,6 +26,9 @@ except ImportError:
 from src.capture_identity import capture_input_key
 from src.chart_detect_diagnostics import ChartDetectDiagnostics
 from src.config import Config, DEVELOPER_API_CONFIG_KEYS
+from src.accounts import Accounts, AccountError, DEFAULT_ID
+from src.account_runtime import can_change_account, check_target, clear_active_outputs
+from src.account_dialog import AccountDialog
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
 from src.obs_websocket_manager import OBSWebSocketManager
@@ -96,12 +99,26 @@ class MainWindow(MainWindowUI):
     musiclist_update_finished = Signal(bool)
     select_score_register_requested = Signal()
 
-    def __init__(self):
-        self.config = Config()
+    def __init__(self, accounts=None):
+        self.accounts = accounts if accounts is not None else Accounts()
+        self._account_closing = False
+        self._account_unfinished = False
+        self._account_config_dialog = None
+        self._account_pending_registry = None
+        self._account_paths = self.accounts.paths()
+        self.config = Config(account_paths=self._account_paths)
+        # Existing legacy startup still performs its historical migration.
+        # An account-aware session must reject corrupt DBs rather than fall back.
+        if self.accounts.path.exists():
+            check_target(self._account_paths)
         super().__init__(self.config)
 
         self.song_database = SongDatabase()
-        self.result_database = ResultDatabase(config=self.config)
+        self.result_database = ResultDatabase(config=self.config, account_paths=self._account_paths,
+                                              start_services=False)
+        if self.accounts.path.exists():
+            clear_active_outputs(self.accounts.root)
+        self.result_database.start_services()
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
             orientation=self._parse_orientation(self.config.screen_orientation_override),
@@ -117,7 +134,8 @@ class MainWindow(MainWindowUI):
         )
 
         # Portal連携マネージャー
-        self.portal_manager = PortalManager(token=self.config.portal_token)
+        self.portal_manager = PortalManager(token=self.config.portal_token,
+                                           history_path=self._account_paths.portal_history)
         self.portal_manager.load_cache()   # 前回キャッシュを即時反映
         self.result_database.portal_manager = self.portal_manager # ResultDatabaseにPortalManagerを連携
         self.result_database.broadcast_vf_data()   # マスタ反映後のデータを配信
@@ -134,7 +152,10 @@ class MainWindow(MainWindowUI):
         QTimer.singleShot(100, self._update_musiclist_async)
 
         # ライバルマネージャー（Portal取得も同時に行う）
-        self.rival_manager = RivalManager(parent=self)
+        self.rival_manager = RivalManager(
+            parent=self, db_path=self._account_paths.rival_db,
+            legacy_cache_path=RivalManager.CACHE_PATH if self.config.account_id == DEFAULT_ID else None,
+        )
         self.rival_manager.load_cache(
             self.config.rivals,
             include_portal=bool(self.config.portal_token),
@@ -332,6 +353,13 @@ class MainWindow(MainWindowUI):
                     key=lambda p: p.stat().st_mtime,
                     reverse=True,
                 )
+
+            if self.accounts.path.exists():
+                # Common image folder is allowed, but never scan another score
+                # store's pictures merely because they live in that directory.
+                linked = {Path(r.image_path).resolve() for r in self.result_database.results
+                          if detect_mode.is_result(r.detect_mode) and r.image_path}
+                candidates = [p for p in candidates if p.resolve() in linked]
 
             from PIL import Image
 
@@ -534,6 +562,8 @@ class MainWindow(MainWindowUI):
     @Slot()
     def register_select_score_from_hotkey(self):
         """F7: 選曲画面から現在曲の自己ベストを登録する。"""
+        if self.__dict__.get("_account_closing", False):
+            return
         if self.current_mode != detect_mode.select:
             logger.info(f"F7選曲登録スキップ: 選曲画面ではありません mode={self.current_mode}")
             self.statusBar().showMessage("選曲画面ではないのでスキップします", 3000)
@@ -640,6 +670,8 @@ class MainWindow(MainWindowUI):
 
     def _portal_fetch_musiclist(self):
         """バックグラウンドで楽曲マスタを取得する"""
+        if self.__dict__.get("_account_closing", False):
+            return
         import threading
         def _fetch():
             ok = self.portal_manager.get_musiclist()
@@ -650,17 +682,19 @@ class MainWindow(MainWindowUI):
                 self.result_database.broadcast_stats_data()
             else:
                 logger.warning('Portal楽曲マスタ取得失敗')
-        threading.Thread(target=_fetch, daemon=True).start()
+        threading.Thread(target=_fetch, daemon=True, name="SDVXAccountJob").start()
 
     def _update_musiclist_async(self):
         """楽曲DB更新フック。v2では旧musiclist.pkl更新を行わない。"""
+        if self.__dict__.get("_account_closing", False):
+            return
         import threading
 
         def _fetch():
             ok = update_musiclist_from_remote()
             self.musiclist_update_finished.emit(ok)
 
-        threading.Thread(target=_fetch, daemon=True, name="MusiclistRefreshThread").start()
+        threading.Thread(target=_fetch, daemon=True, name="SDVXAccountJob").start()
 
     @Slot(bool)
     def _on_musiclist_update_finished(self, ok: bool):
@@ -673,6 +707,94 @@ class MainWindow(MainWindowUI):
         self.result_database.broadcast_stats_data()
         logger.info(f"楽曲DB再読み込み完了: {len(self.song_database)} 曲")
 
+    def _account_busy(self):
+        import threading
+        if any(t.name in ("SDVXAccountJob", "SDVXSummary", "DiscordWebhookThread",
+                          "UnknownJacketWebhookThread", "DiscordUnknownResultWebhookThread") for t in threading.enumerate()):
+            return True
+        rival_worker = getattr(self.rival_manager, "_worker", None)
+        if rival_worker is not None and rival_worker.isRunning():
+            return True
+        dialog = self._account_config_dialog
+        if dialog is not None and any(
+            w is not None and w.isRunning()
+            for w in (getattr(dialog, n, None) for n in
+                      ("_alllog_worker", "_img_worker", "_portal_upload_worker"))
+        ):
+            return True
+        if self.score_viewer is not None and (
+            self.score_viewer.isVisible() or self.score_viewer._delete_worker is not None
+        ):
+            return True
+        return False
+
+    def _can_change_account(self):
+        if not can_change_account(self.current_mode, unfinished=self._account_unfinished,
+                                  busy=self._account_busy()):
+            return False
+        # Selection is rechecked after any nested modal event loop. Do not
+        # start recognizing a game while tearing down this account.
+        if self.obs_manager.is_capture_ready():
+            self.obs_manager.screenshot()
+            if self.obs_manager.screen is None:
+                return self.current_mode == detect_mode.init
+            self.screen_reader.update_screen(self.obs_manager.screen)
+            return self.screen_reader.detect_screen() == detect_mode.select
+        return self.current_mode == detect_mode.init
+
+    def _accept_account_registry(self, candidate):
+        jp = self.config.language == "ja"
+        try:
+            if not self._can_change_account():
+                raise AccountError("処理中またはプレー未確定です。" if jp else
+                                   "Wait until processing and the current play finish.")
+            candidate.validate()
+            changed = candidate.active != self.accounts.active
+            if changed:
+                paths = candidate.paths()
+                Config(account_paths=paths)
+                check_target(paths)
+                # Recheck after potentially slow DB preflight and before
+                # committing any registry change.
+                if not self._can_change_account():
+                    raise AccountError("プレー中は切り替えできません。" if jp else "Cannot switch during play.")
+                # Commit the choice only after old-account shutdown. The
+                # current Config/DB remains bound to its original account.
+                self._account_pending_registry = candidate
+                self.close()
+            else:
+                candidate.save()
+                self.accounts = candidate
+                self.refresh_account_menu()
+        except Exception as exc:
+            logger.warning("Account operation failed: %s", type(exc).__name__)
+            QMessageBox.warning(self, "アカウント" if jp else "Account", str(exc))
+            self.refresh_account_menu()
+
+    def open_account_dialog(self):
+        jp = self.config.language == "ja"
+        if not self._can_change_account():
+            QMessageBox.warning(self, "アカウント" if jp else "Account",
+                                "プレー・データ処理を終了してから操作してください。" if jp else
+                                "Finish the play and other data operations first.")
+            return
+        dialog = AccountDialog(self.accounts, japanese=jp, parent=self)
+        if dialog.exec():
+            self._accept_account_registry(dialog.accounts)
+
+    def switch_account(self, account_id):
+        if account_id == self.accounts.active_id:
+            return
+        jp = self.config.language == "ja"
+        prompt = ("切り替えるために終了します。完全に終了してから再起動してください。" if jp else
+                  "The application will close. Restart only after it has fully exited.")
+        if QMessageBox.question(self, "アカウント" if jp else "Account", prompt) != QMessageBox.Yes:
+            self.refresh_account_menu()
+            return
+        candidate = self.accounts.copy()
+        candidate.select(account_id)
+        self._accept_account_registry(candidate)
+
     def open_config_dialog(self):
         """設定ダイアログを開く"""
         previous_config = deepcopy(vars(self.config))
@@ -680,6 +802,7 @@ class MainWindow(MainWindowUI):
                               rival_manager=self.rival_manager,
                               portal_manager=self.portal_manager,
                               screen_reader=self.screen_reader, parent=self)
+        self._account_config_dialog = dialog
         dialog.result_images_import_requested.connect(self._on_result_images_imported)
         dialog.import_finished.connect(self._on_any_data_imported)
         if dialog.exec():
@@ -1007,6 +1130,8 @@ class MainWindow(MainWindowUI):
 
     def main_loop(self):
         """メインループ - 100ms毎に呼ばれる"""
+        if self.__dict__.get("_account_closing", False):
+            return
         api = self.__dict__.get("_developer_api_state")
         try:
             # OBS controls can change the shared capture config in a modal
@@ -1114,6 +1239,10 @@ class MainWindow(MainWindowUI):
         """モード変更時の処理"""
         import time
         logger.info(f"モード変更: {old.name} → {new.name}")
+        if new == detect_mode.play or new.is_result_screen():
+            self._account_unfinished = True
+        elif new == detect_mode.select and self.__dict__.get("_result_registered", False):
+            self._account_unfinished = False
         if old == detect_mode.detect and new != detect_mode.detect and not self.detect_read_done:
             elapsed = time.time() - self.detect_enter_time if self.detect_enter_time else 0.0
             logger.warning(
@@ -1842,6 +1971,8 @@ class MainWindow(MainWindowUI):
 
     def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None):
         """現在の画面キャプチャを保存する"""
+        if self.__dict__.get("_account_closing", False):
+            return False
         try:
             image_format = getattr(self.config, 'image_save_format', 'png')
             if image_format not in ('png', 'jpg'):
@@ -1868,6 +1999,8 @@ class MainWindow(MainWindowUI):
             filename = escape_for_filename(filename)
             os.makedirs(self.config.image_save_path, exist_ok=True)
             full_path = Path(self.config.image_save_path) / filename
+            if getattr(self.config, "account_id", DEFAULT_ID) != DEFAULT_ID:
+                full_path = full_path.with_stem(full_path.stem + "_" + self.config.account_id)
 
             if screen is None and self.obs_manager.is_capture_ready():
                 self.obs_manager.screenshot()
@@ -1932,6 +2065,8 @@ class MainWindow(MainWindowUI):
                 prefix = now.strftime('%Y%m%d_%H%M')
 
             filename = f"{prefix}_sdvx_summary.jpg"
+            if getattr(self.config, "account_id", DEFAULT_ID) != DEFAULT_ID:
+                filename = f"{prefix}_sdvx_summary_{self.config.account_id}.jpg"
             dst_dir = Path(self.config.image_save_path)
             dst_dir.mkdir(parents=True, exist_ok=True)
             dst = dst_dir / filename
@@ -1954,6 +2089,10 @@ class MainWindow(MainWindowUI):
         if discovery is not None:
             discovery.close()
         logger.info("アプリ終了処理開始")
+        self._account_closing = True
+        self.main_timer.stop()
+        self.display_timer.stop()
+        self.remove_global_hotkeys()
         self._stop_developer_api()
         if self._developer_play_diagnostics is not None:
             self._developer_play_diagnostics.close()
@@ -1963,12 +2102,13 @@ class MainWindow(MainWindowUI):
         except Exception:
             logger.error(f"終了時config再読み込みエラー:\n{traceback.format_exc()}")
         self._execute_obs_triggers('app_end')
-        QApplication.processEvents()
-        self.remove_global_hotkeys()
+        if self.__dict__.get("_account_pending_registry") is None:
+            QApplication.processEvents()
         self.game_overlay.set_enabled(False)
         self.obs_manager.spout_capture.stop()
         self.obs_manager.disconnect()
-        self.rival_manager.shutdown()
+        rival_closed = self.rival_manager.shutdown()
+        self._account_shutdown_ok = rival_closed is not False
         self.result_database.shutdown()
         self.save_window_geometry()
 
@@ -2006,6 +2146,16 @@ class MainWindow(MainWindowUI):
         if self._developer_api_server is not None:
             logger.warning("Developer API listener did not finish during application shutdown")
 
+        pending = self.__dict__.get("_account_pending_registry")
+        if pending is not None:
+            try:
+                if not self._account_shutdown_ok or self._developer_api_server is not None:
+                    raise AccountError("Old account services did not finish")
+                pending.save()
+            except Exception as exc:
+                logger.warning("Account switch not saved: %s", type(exc).__name__)
+                QMessageBox.warning(self, "アカウント / Account",
+                                    "切替を保存できませんでした。再起動時は元のアカウントです。 / Switch failed; the original account remains selected.")
         logger.info("アプリケーション終了")
         event.accept()
 
@@ -2017,7 +2167,21 @@ def main():
 
     if cleanup_legacy_portal_file():
         logger.info("同梱値と一致する旧Portalファイルを削除しました")
-    window = MainWindow()
+    # Prevent two app sessions from caching/writing the same SQLite store.
+    # Keep the lock until the process exits; a new account must not run in
+    # parallel with a closing session.
+    global _account_session_lock
+    _account_session_lock = QLockFile(str(Path(".sdvx-account-session.lock").resolve()))
+    _account_session_lock.setStaleLockTime(0)
+    if not _account_session_lock.tryLock(0):
+        QMessageBox.warning(None, "SDVX Helper", "アプリの別プロセスを終了してください。 / Close the other application instance.")
+        return
+    try:
+        window = MainWindow()
+    except Exception as exc:
+        logger.error("Account startup failed: %s", type(exc).__name__)
+        QMessageBox.critical(None, "SDVX Helper", "設定またはDBを読み込めません。書き込み先は変更していません。 / Could not load the account settings or database.")
+        return
     icon_path = Path('src/icon.ico')
     if icon_path.exists():
         window.setWindowIcon(QIcon(str(icon_path)))

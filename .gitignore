@@ -33,3 +33,9 @@ to_bin
 
 /.venv-docs/
 /site/
+
+/accounts.json
+/accounts/
+/.sdvx-account-session.lock
+/.accounts.json.*.tmp
+/.config.json.*.tmp

@@ -1118,7 +1118,7 @@ class ConfigDialog(QDialog):
 
         try:
             imported = load_uploaded_scores_from_path(uploaded_path)
-            mng = ManageUploadedScores()
+            mng = self.portal_manager._get_mng() if self.portal_manager else ManageUploadedScores()
             added = mng.merge_and_save(imported)
             QMessageBox.information(
                 self,
@@ -1145,6 +1145,14 @@ class ConfigDialog(QDialog):
             QMessageBox.warning(self, self.ui.message.warning_title,
                                 self.ui.portal.upload_no_token)
             return
+        paths = getattr(self.config, "account_paths", None)
+        if paths is not None and (paths.root / "accounts.json").exists():
+            jp = self.config.language == "ja"
+            message = ("現在のスコア保存先の全履歴（共有アカウントの記録を含む）を、"
+                       "現在入力したPortalアカウントへ送信します。よろしいですか？" if jp else
+                       "Upload the entire current score store (including shared account records) to the Portal account entered here?")
+            if QMessageBox.question(self, self.ui.message.confirm_title, message) != QMessageBox.Yes:
+                return
         # トークンをワーカー実行前に反映（ダイアログを開いたまま変更した場合のため）
         self.portal_manager.update_token(token)
 
@@ -1367,6 +1375,11 @@ class ConfigDialog(QDialog):
         self.developer_api_port_spin.setValue(self.config.developer_api_port)
 
         self.image_save_path_edit.setText(self.config.image_save_path)
+        if getattr(self.config, 'image_path_overridden', False):
+            self.image_save_path_edit.setReadOnly(True)
+            self.image_save_path_edit.setToolTip(
+                'アカウント管理で設定された保存先です。' if self.config.language == 'ja'
+                else 'This path is overridden by the account manager.')
         self.autosave_image_check.setChecked(self.config.autosave_image)
         self.autosave_result_info_area_only_check.setChecked(
             getattr(self.config, 'autosave_result_info_area_only', False)
@@ -1472,7 +1485,8 @@ class ConfigDialog(QDialog):
         except ValueError:
             pass
 
-        self.config.image_save_path = self.image_save_path_edit.text()
+        if not getattr(self.config, 'image_path_overridden', False):
+            self.config.image_save_path = self.image_save_path_edit.text()
         self.config.autosave_image = self.autosave_image_check.isChecked()
         self.config.autosave_result_info_area_only = (
             self.autosave_result_info_area_only_check.isChecked()
@@ -1519,9 +1533,12 @@ class ConfigDialog(QDialog):
 
         self.config.portal_token = self._portal_token_edit.text().strip()
         self.config.player_name  = self._portal_player_name_edit.text().strip()
+        if self.config.save_config() is False:
+            QMessageBox.warning(self, self.ui.message.warning_title,
+                                "設定の保存に失敗しました。" if self.config.language == "ja"
+                                else "Could not save settings.")
+            return
         if self.portal_manager is not None:
             self.portal_manager.update_token(self.config.portal_token)
-
-        self.config.save_config()
         logger.info("設定を保存しました")
         super().accept()
