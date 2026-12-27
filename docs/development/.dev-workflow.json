@@ -1,0 +1,19 @@
+{
+  "files": {
+    "README.md": "95fa93d1c55ab3a86161d18e1835c1ee27e5aef6166ab7c5bcf75ecb491c36ca",
+    "handoff.md": "a8073c975cffa94c4f4d996cc106a141d0c17f2f4b14ff49360e8a309514e4db",
+    "issue-workflow.md": "8c31b16857b8a8f83afc1ba6a650ae73ba319a54777ad7568970cc9429226581",
+    "templates/final-report.md": "dc1cbce5b8084f54335fda898f7eac04143e421d61f9314bc6a5601f7508eca0",
+    "templates/handoff.md": "fe103e1f938b9ee5e78cfdff5e94305b6152ee1d915258433b26c1b3157d1779",
+    "templates/parent-issue.md": "03e9c31baa8a2f81b1cc18a8742d1dc825986f8f5e55efba7a9448f7f6789d34",
+    "templates/progress-report.md": "6a0d7c396d28e632ccbee3912be492ea337c3aed21e7a4a0f301306679971803",
+    "templates/pull-request.md": "db4f01742a860bf4e6d207cdb93d62505a50bbc82c9f36f55591cccd64b515c6",
+    "templates/review.md": "12dc507fc263c7d28a7567eedbc4eb135bddcd475818815b6b7fd33dd7322d3c",
+    "templates/task-issue.md": "7d27ddc982416d0f71fce0c55ae712c097ca08249b68070dbfd2b9342e4f169c"
+  },
+  "schema_version": 1,
+  "source_commit": "aec00b74ae4f4b4f6592b88f1af5e330ef363b79",
+  "source_repository": "dj-kata/dev-workflow",
+  "status": "development",
+  "version": "1.0.0-dev.1"
+}
