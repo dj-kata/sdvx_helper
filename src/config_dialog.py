@@ -8,6 +8,8 @@ import json
 import pickle
 import traceback
 import os
+import threading
+from pathlib import Path
 
 from PySide6.QtCore import Signal, QThread, QTimer, QUrl, Qt
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
@@ -26,6 +28,10 @@ from src.funcs import load_ui_text, convert_difficulty, convert_lamp
 from src.result import OneResult
 from src.classes import detect_mode
 from src.result_image import expand_result_info_area
+from src.image_import_scope import (
+    ImageImportScope, scan_image_import, confirmed_entries, file_identity, FileIdentity,
+)
+from src.accounts import AccountError
 from src.portal_uploaded_scores import (
     ManageUploadedScores,
     load_uploaded_scores_from_path,
@@ -189,43 +195,92 @@ class ImageImportWorker(QThread):
     progress = Signal(int, int)   # (current, total)
     finished = Signal(int, int)   # (registered, total)
     error    = Signal(str)
+    selection_required = Signal(object)
 
-    def __init__(self, folder_path: str, result_database, screen_reader):
+    def __init__(self, folder_path: str, result_database, screen_reader, *,
+                 prompt_for_unverified=False):
         super().__init__()
         self.folder_path     = folder_path
         self.result_database = result_database
         self.screen_reader   = screen_reader
         self._cancelled      = False
+        self._prompt_for_unverified = prompt_for_unverified
+        self._selection_ready = threading.Event()
+        self._selection_plan = None
+        self._approved_paths = ()
 
     def cancel(self):
         self._cancelled = True
+        self._selection_ready.set()
+
+    def approve_selection(self, plan, selected_paths):
+        # The UI approves specific entries from this exact immutable plan.
+        # A stale prompt or additional arbitrary pathname cannot expand it.
+        if (self._cancelled or self._selection_ready.is_set()
+                or plan is not self._selection_plan):
+            return False
+        selected = frozenset(Path(p) for p in selected_paths)
+        if not selected <= {e.path for e in plan.review}:
+            self.cancel()
+            return False
+        self._approved_paths = tuple(selected)
+        self._selection_ready.set()
+        return True
 
     def run(self):
         try:
-            from pathlib import Path
             from PIL import Image
-            import os
 
-            p = Path(self.folder_path)
-            files = sorted(
-                f
-                for pattern in ("*.png", "*.jpg", "*.jpeg")
-                for f in p.glob(pattern)
-            )
+            if self._cancelled:
+                self.finished.emit(0, 0)
+                return
+            scope = ImageImportScope.for_database(self.result_database)
+            plan = scan_image_import(scope, self.folder_path, cancelled=lambda: self._cancelled)
+            if self._cancelled:
+                self.finished.emit(0, 0)
+                return
+            if self._prompt_for_unverified and plan.review:
+                self._selection_plan = plan
+                self.selection_required.emit(plan)
+                self._selection_ready.wait()
+                self._selection_plan = None
+                if self._cancelled:
+                    self.finished.emit(0, 0)
+                    return
+            # Re-read the exact original paths before OCR, even if no
+            # review dialog was needed. New files and changed ownership
+            # cannot piggyback on an approved or automatic selection.
+            scope.check_binding(self.result_database)
+            fresh = scan_image_import(scope, plan.folder,
+                                      exact_paths=[e.path for e in plan.entries],
+                                      cancelled=lambda: self._cancelled)
+            if self._cancelled:
+                self.finished.emit(0, 0)
+                return
+            files = confirmed_entries(plan, fresh, self._approved_paths)
             total = len(files)
             registered = 0
+            binding_error = None
 
-            for i, f in enumerate(files):
+            for i, entry in enumerate(files):
                 if self._cancelled:
                     break
-                
+                f = entry.path
                 self.progress.emit(i + 1, total)
 
                 try:
-                    with Image.open(f) as img:
+                    scope.check_binding(self.result_database)
+                    if file_identity(f) != entry.identity:
+                        continue
+                    # Bind the pixels actually read to the reviewed file.
+                    with f.open("rb") as stream, Image.open(stream) as img:
+                        opened = FileIdentity.from_stat(
+                            entry.identity.resolved, os.fstat(stream.fileno()))
+                        if opened != entry.identity:
+                            continue
                         self.screen_reader.update_screen(expand_result_info_area(img))
                         mode = self.screen_reader.detect_screen()
-                        
+
                         if mode.is_result_screen():
                             data = self.screen_reader.read_from_result()
                             if not data:
@@ -239,9 +294,15 @@ class ImageImportWorker(QThread):
 
                             if score is None or lamp is None:
                                 continue
-
-                            # ファイルの更新日時をタイムスタンプとして使用
-                            ts = int(os.path.getmtime(f))
+                            if self._cancelled or file_identity(f) != entry.identity:
+                                continue
+                            if FileIdentity.from_stat(
+                                entry.identity.resolved, os.fstat(stream.fileno())
+                            ) != entry.identity:
+                                continue
+                            scope.check_binding(self.result_database)
+                            # Preserve the existing mtime-based import rule.
+                            ts = entry.identity.mtime_ns // 1_000_000_000
 
                             result = OneResult(
                                 title=title or "UNKNOWN",
@@ -251,9 +312,13 @@ class ImageImportWorker(QThread):
                                 exscore=exscore,
                                 timestamp=ts,
                                 detect_mode=data.get('detect_mode') or detect_mode.result,
+                                image_path=entry.identity.resolved,
                             )
                             if self.result_database.add(result, commit=False):
                                 registered += 1
+                except AccountError as exc:
+                    binding_error = str(exc)
+                    break
                 except Exception as e:
                     logger.debug(f"Image import skip ({f.name}): {e}")
                     continue
@@ -261,11 +326,94 @@ class ImageImportWorker(QThread):
             if registered > 0:
                 self.result_database.commit()
 
-            self.finished.emit(registered, total)
+            if binding_error is not None:
+                self.error.emit(binding_error)
+            else:
+                self.finished.emit(registered, total)
 
         except Exception as e:
             logger.error(f"ImageImportWorker error: {traceback.format_exc()}")
             self.error.emit(str(e))
+
+
+class _ImageImportSelectionDialog(QDialog):
+    """The default action imports only entries already linked to this store."""
+
+    def __init__(self, plan, japanese, parent=None):
+        super().__init__(parent)
+        self.plan = plan
+        self.japanese = japanese
+        self.setWindowTitle("リザルト画像の取り込み確認" if japanese else "Review result images")
+        self.resize(680, 420)
+        layout = QVBoxLayout(self)
+        account, store = plan.scope.account_name, plan.scope.store_name
+        message = (
+            f"対象アカウント: {account} / スコア保存先: {store}\n"
+            f"DB参照で確認済み: {len(plan.automatic)}件。\n"
+            "下の未確認画像は既定では取り込みません。"
+            "旧画像、別アカウントや外部画像のうち、この保存先に登録するものだけ選択してください。"
+            if japanese else
+            f"Account: {account} / Score store: {store}\n"
+            f"Confirmed by DB references: {len(plan.automatic)}.\n"
+            "Unverified images below are excluded by default. Select only old, "
+            "other-account or external images you intend to register to this store."
+        )
+        if not plan.complete:
+            message += ("\n一部DBを確認できなかったため自動選択は行いません。" if japanese else
+                        "\nSome DB references could not be checked; automatic selection is disabled.")
+        label = QLabel(message)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        self.files = QListWidget()
+        self._items = []
+        reasons = {
+            "multiple_stores": ("複数保存先に紐付く", "multiple score stores"),
+            "foreign_store": ("別の保存先に紐付く", "other score store"),
+            "unverified": ("参照またはファイルの確認不能", "unverified references or file"),
+            "legacy_or_external": ("旧形式・外部画像", "legacy or external"),
+            "same_group_unlinked": ("同じ共有グループのID・DB参照なし", "same-group ID, not DB-linked"),
+            "other_or_unknown_account": ("別・不明アカウントのID", "other or unknown account ID"),
+        }
+        for entry in plan.review:
+            reason = reasons[entry.reason][0 if japanese else 1]
+            item = QListWidgetItem(f"{entry.path.name}  [{reason}]")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.files.addItem(item)
+            self._items.append((entry, item))
+        layout.addWidget(self.files)
+        legacy = QPushButton("旧形式・外部画像をすべて選択" if japanese else "Select all legacy/external images")
+        legacy.clicked.connect(self._select_legacy)
+        layout.addWidget(legacy)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._confirm)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _select_legacy(self):
+        for entry, item in self._items:
+            if entry.reason == "legacy_or_external":
+                item.setCheckState(Qt.CheckState.Checked)
+
+    def selected_paths(self):
+        return tuple(entry.path for entry, item in self._items
+                     if item.checkState() == Qt.CheckState.Checked)
+
+    def _confirm(self):
+        chosen = self.selected_paths()
+        if chosen:
+            message = (
+                f"選択した未確認画像 {len(chosen)}件をこのスコア保存先に取り込みます。"
+                "別アカウントのスコアが混ざらないことを確認しましたか？"
+                if self.japanese else
+                f"Import {len(chosen)} selected unverified images into this score store? "
+                "Make sure these are the scores you intend to add."
+            )
+            if QMessageBox.question(self, self.windowTitle(), message,
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        self.accept()
 
 
 class _PortalUploadAllWorker(QThread):
@@ -1258,11 +1406,33 @@ class ConfigDialog(QDialog):
         self._img_status_label.setText("解析中...")
         self._img_cancel_btn.setVisible(True)
 
-        self._img_worker = ImageImportWorker(path, self.result_database, self.screen_reader)
+        self._img_worker = ImageImportWorker(
+            path, self.result_database, self.screen_reader, prompt_for_unverified=True
+        )
+        self._img_worker.selection_required.connect(self._on_img_import_selection, Qt.QueuedConnection)
         self._img_worker.progress.connect(self._on_img_import_progress)
         self._img_worker.finished.connect(self._on_img_import_finished)
         self._img_worker.error.connect(self._on_img_import_error)
         self._img_worker.start()
+
+    def _on_img_import_selection(self, plan):
+        worker = self.sender()
+        if worker is not self._img_worker or worker._cancelled:
+            if worker is not None:
+                worker.cancel()
+            return
+        approved = False
+        try:
+            dialog = _ImageImportSelectionDialog(plan, self.config.language == "ja", self)
+            if dialog.exec() == QDialog.Accepted:
+                approved = worker.approve_selection(plan, dialog.selected_paths())
+        except Exception:
+            logger.exception("Image import selection failed")
+        finally:
+            # An exception, stale request or rejected dialog must wake the
+            # waiting worker. It cannot be left blocked during shutdown.
+            if not approved:
+                worker.cancel()
 
     def _on_img_import_progress(self, current, total):
         self._img_progress.setMaximum(total)

@@ -76,6 +76,8 @@ These paths are relative to the application folder. `<account_id>` and `<store_i
 
 If you set a custom CSV export destination or image folder, some files are stored outside these locations. Image storage is independent of score DB sharing.
 
+When importing a result-image folder, only images linked exclusively to the current score store by database references are selected by default. An internal ID in a filename identifies the capturing account, not its score store after sharing changes. Legacy or external images, images linked to another store and unlinked images are initially unchecked in the review dialog. Select only the images you intend to import, and confirm the displayed account and score store. Importing unverified images may add scores from another store.
+
 The common `out/` presentation files (OBS receipt and selection images) are regenerated for the active score store. With account management enabled, only DB-linked result images contribute to receipts, including linked images in different folders. New account image filenames include their internal ID to avoid collisions in a common folder.
 
 ## Backup, restore and upgrade
