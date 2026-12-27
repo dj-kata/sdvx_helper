@@ -137,6 +137,38 @@ def _detached_right_badge(image):
     return boxes[0] if len(boxes) == 1 else None
 
 
+def _green_status_fringe(unexpected, chromatic, rgb, contrast, *, top, bottom):
+    """Corroborate attenuated, green-tinted edges of existing strong glyphs.
+
+    This is negative (mixed-title veto) evidence only. Do not propagate
+    support from one weak pixel to another or allow a bright intrusion just
+    because its component is small. The interior of a white suffix, a
+    neutral highlight, or a detached weak green mark cannot be erased.
+    """
+    ys, xs = np.nonzero(unexpected)
+    if not len(xs):
+        return True
+    # The measured band already has complete shape/edge evidence. A mark
+    # outside that vertical band is not an edge witness for this field.
+    if ys.min() < top or ys.max() >= bottom:
+        return False
+    colors = rgb[ys, xs]
+    # A muted green fringe may cross the strong threshold under a small
+    # photometric change. Retain the same absolute contrast floor used for
+    # the field's backing, rather than accepting achromatic white pixels.
+    if np.any(colors[:, 1] - np.maximum(colors[:, 0], colors[:, 2]) < 5):
+        return False
+    height, width = chromatic.shape
+    for y, x in zip(ys, xs):
+        near = (slice(max(0, y-1), min(height, y+2)),
+                slice(max(0, x-1), min(width, x+2)))
+        # Only a directly neighboring strong green glyph with substantially
+        # higher local luminance contrast can support this weak edge.
+        if not np.any(chromatic[near] & (contrast[near] >= 1.25*contrast[y, x])):
+            return False
+    return True
+
+
 def _clipped_green_status_evidence(image, *, collect_veto=False):
     """Find a partially cropped, detached green UI field on the outer edge.
 
@@ -180,9 +212,18 @@ def _clipped_green_status_evidence(image, *, collect_veto=False):
     dark = background-gray >= np.maximum(5, background*.15)
     bright = (gray >= 75) & (gray-background >= 28)
     pane_top, pane_bottom = TITLE_BOXES[2][1][1], TITLE_BOXES[2][1][3]
-    if (bright[pane_top:pane_bottom, left-gap:left].any()
-            or (bright & ~chromatic)[pane_top:pane_bottom, left:right].any()):
+    if bright[pane_top:pane_bottom, left-gap:left].any():
         return None, None
+    intrusion = (bright & ~chromatic)[pane_top:pane_bottom, left:right]
+    fringe = intrusion.any()
+    if fringe:
+        if not collect_veto:
+            return None, None
+        unexpected = np.zeros_like(chromatic)
+        unexpected[pane_top:pane_bottom, left:right] = intrusion
+        if not _green_status_fringe(unexpected, chromatic, rgb, gray-background,
+                                    top=top, bottom=bottom):
+            return None, None
     main_y, main_x = np.nonzero(bright[pane_top:pane_bottom, :left-gap])
     if len(main_x) < 24 or int(np.ptp(main_y))+1 < max(8, h/.82):
         return None, None
@@ -219,7 +260,9 @@ def _clipped_green_status_evidence(image, *, collect_veto=False):
             return None, None
         return None, box
 
-    return box, None
+    # Even with strict backing, attenuated fringe evidence belongs only to
+    # the auxiliary view. It cannot change ordinary recognition masks.
+    return (None, box) if fringe else (box, None)
 
 
 def _clipped_green_status(image, *, veto_only=False):
