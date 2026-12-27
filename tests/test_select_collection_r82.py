@@ -180,8 +180,9 @@ class ConsecutiveEchoVeto(unittest.TestCase):
         self.assertEqual(self.decide(route,dest,identity),(True,"RIGHT"))
 
     def test_actual_auto_entry_stops_before_second_arrow_only_on_reverse(self):
-        for reverse in (False,True):
-            with self.subTest(reverse=reverse):
+        for scenario in ("forward","reverse","unconfirmed","stale","cached"):
+            with self.subTest(scenario=scenario):
+                reverse=scenario!="forward"
                 clock=live.FakeClock()
                 owner=self
 
@@ -190,6 +191,8 @@ class ConsecutiveEchoVeto(unittest.TestCase):
                     folder=False
                     sent=None
                     start_offset=0
+                    previous=None
+                    injected=False
 
                     def poll(self):
                         now=clock.now
@@ -210,9 +213,19 @@ class ConsecutiveEchoVeto(unittest.TestCase):
                                 dx=self.start_offset+51
                                 if reverse:
                                     kwargs["offsets"]=(dx,self.start_offset+29,dx+4)
+                                if dt<=.225 and scenario=="cached":
+                                    self.injected=True
+                                    return replace(self.previous,sender_new=False)
+                                if dt<=.225 and scenario=="unconfirmed":
+                                    self.injected=True
+                                    return live.app.Sample(owner.frame(slot,dx,**kwargs),1,n,now,sender_new=False)
+                                if dt<=.225 and scenario=="stale":
+                                    self.injected=True
+                                    return live.app.Sample(owner.frame(slot,dx,**kwargs),1,n,now-.4,sender_new=True)
                         else:
                             dx,slot=self.start_offset+62+4*(self.slot-1),self.slot
-                        return live.app.Sample(owner.frame(slot,dx,**kwargs),1,n,now,sender_new=True)
+                        self.previous=live.app.Sample(owner.frame(slot,dx,**kwargs),1,n,now,sender_new=True)
+                        return self.previous
 
                 source=Source()
 
@@ -232,7 +245,9 @@ class ConsecutiveEchoVeto(unittest.TestCase):
                                            clock=clock,sleep=clock.sleep,log=lambda _:None)
                     except Halt:
                         pass
-                    if reverse:
+                    if scenario in ("unconfirmed","stale","cached"):
+                        self.assertTrue(source.injected)
+                    if scenario in ("reverse","cached"):
                         self.assertEqual((recorder.saved,keys.taps),(1,["RIGHT"]))
                         self.assertIn("artist:reverse_movement",catalog.progress["stop_reason"])
                     else:
