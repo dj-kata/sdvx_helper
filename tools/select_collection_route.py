@@ -375,13 +375,16 @@ class Route:
         # are not post-completion evidence, even if still fresh when read.
         return at > after
 
-    def _down_rows(self, source, current, above, *, tracked):
+    def _down_rows(self, source, current, above, below=None, *, tracked):
         selected = getattr(source.sig, "row", None) if source.row_stable else None
         return {
             "expected": self._compare_row(source.adjacent_below, current, tracked=tracked),
             "above": self._compare_row(selected, above, tracked=tracked),
             "two_below": self._compare_row(source.adjacent_two_below, current, tracked=tracked),
             "skip_above": self._compare_row(source.adjacent_below, above),
+            # C was retained before the key, and should now be the lower
+            # nonselected row. Missing or clipped text is not a conflict.
+            "below": self._compare_row(source.adjacent_two_below, below),
         }
 
     def prepare_down_arrival(self, ob, *, generation, sequence, at, after, passive=False):
@@ -416,7 +419,8 @@ class Route:
         if not source.row_stable:
             source_rows["selected"] = None
         current, upper = getattr(ob.sig, "row", None), getattr(ob, "adjacent_above", None)
-        rows = self._down_rows(source, current, upper, tracked=True)
+        rows = self._down_rows(source, current, upper,
+                               getattr(ob, "adjacent_below", None), tracked=True)
         w.jackets = j = evaluate_rows(source_rows, observation_rows(ob), text_results=rows)
         selected = getattr(source.sig, "row", None)
         source_match = (source.slot == ob.slot and source.levels == tuple(ob.levels)
@@ -468,8 +472,16 @@ class Route:
             destination = (candidate if not passive else
                            j.outcome == "one_row"
                            or rows["expected"] == rows["above"] == "match")
-            if (w.arrived or changed or destination) and "contradiction" in (
-                    rows["expected"], rows["above"]):
+            # Positive partial departure evidence can be enough to veto,
+            # even when the contradictory C→below prevents one_row and
+            # scrolling makes both matching title pairs unverified. It
+            # never promotes this frame to a destination by itself.
+            corroborated_departure = (j.distinct
+                and j.pairs["above"]["art_state"] == "match"
+                and j.pairs["expected"]["art_state"] == "match"
+                and j.pairs["selected"]["art_state"] == "distinct")
+            if (w.arrived or changed or destination or corroborated_departure) and "contradiction" in (
+                    rows["expected"], rows["above"], rows["below"]):
                 if w.conflict is None:
                     w.conflict = sequence
                 w.down_status = "contradiction"
@@ -684,7 +696,8 @@ class Route:
         witness = self._arrow_witness
         old = witness.source if witness and witness.key == "DOWN" else self.last
         current = getattr(point.sig, "row", None) if point.row_stable else None
-        late_rows = self._down_rows(old, current, point.adjacent_above, tracked=tracked)
+        late_rows = self._down_rows(old, current, point.adjacent_above,
+                                    getattr(point, "adjacent_below", None), tracked=tracked)
         link = self._arrival_link(point)
         early_rows = witness.rows if witness and witness.rows else {}
         if witness and witness.skip:
@@ -696,9 +709,10 @@ class Route:
             self.adjacency_outcome = "verified_skip" if verified else "suspected_skip"
             return
         expected, above = late_rows["expected"], late_rows["above"]
+        below = late_rows["below"]
         two_below, skip_above = late_rows["two_below"], late_rows["skip_above"]
         self._arrival_conflict = (
-            early_rows.get("expected") == "contradiction" or early_rows.get("above") == "contradiction"
+            any(early_rows.get(name) == "contradiction" for name in ("expected", "above", "below"))
             or any({early_rows.get(name),late}=={"match","contradiction"}
                    for name,late in late_rows.items()))
         # Only corroborate one-row evidence. Never join skip halves across frames.
@@ -710,7 +724,7 @@ class Route:
                 return "match" if early=="match" or late=="match" else "unverified"
             expected = corroborate(expected,"expected")
             above = corroborate(above,"above")
-        self.adjacency_detail = {"expected": expected, "above": above,
+        self.adjacency_detail = {"expected": expected, "above": above, "below": below,
                                  "two_below": two_below, "skip_above": skip_above}
         if two_below == skip_above == "match":
             # Two independently observed row matches are positive skip
@@ -721,7 +735,7 @@ class Route:
                 self.adjacency_outcome = "verified_skip"
             else:
                 self.adjacency_outcome = "suspected_skip"
-        elif expected == "contradiction" or above == "contradiction":
+        elif "contradiction" in (expected, above, below):
             self.adjacency_outcome = "contradiction"
         elif expected == above == "match":
             self.adjacency_outcome = "verified_one_row"
