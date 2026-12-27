@@ -16,7 +16,7 @@ import time
 
 SLOTS = ("nov", "adv", "exh", "APPEND")
 ARROWS = {"DOWN": 0x50, "LEFT": 0x4B, "RIGHT": 0x4D}
-HOLD_MS = {"DOWN": 12, "LEFT": 48, "RIGHT": 48}
+HOLD_MS = {key: 12 for key in ARROWS}
 
 
 class Halt(RuntimeError):

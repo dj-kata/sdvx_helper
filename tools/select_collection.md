@@ -181,7 +181,8 @@ function Invoke-SelectStartDiagnostic {
 ### 1操作の観測（通常巡回は保留）
 
 ↓1回で2行進む原因の切り分け中は、通常の Down / All を再開しない。
-保持要求は DOWN 12ms、LEFT / RIGHT 48ms。手動の短い押下でも2行進む報告があり、
+保持要求は DOWN・LEFT・RIGHT すべて12ms。Windows単発試験でDOWN 20/20、左右各5/5が1段移動
+（自動巡回の成功率とは別）。手動の短い押下でも2行進む報告があり、
 単独送信での成功だけでは自動収集での解消を判断できない。
 `requested_hold_ms` と `hold_ms`（押下受理から解放受理までを
 `time.perf_counter_ns()` で測った `hold_ns` のミリ秒換算）を区別する。

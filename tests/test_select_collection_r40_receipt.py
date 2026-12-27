@@ -50,7 +50,7 @@ class ArrowReceipt(unittest.TestCase):
         self.assertLess(r["press"]["completed_ms"], r["release_attempts"][0]["at_ms"])
 
     def test_directional_hold_and_independent_high_resolution_duration(self):
-        for key, requested in (("DOWN", 12), ("LEFT", 48), ("RIGHT", 48)):
+        for key, requested in (("DOWN", 12), ("LEFT", 12), ("RIGHT", 12)):
             with self.subTest(key=key):
                 self.win.u.SendInput.reset_mock()
                 elapsed = requested * 1_000_000 + 823_417
@@ -66,6 +66,8 @@ class ArrowReceipt(unittest.TestCase):
                 self.assertEqual(receipt["hold_ms"], elapsed / 1_000_000)
                 self.assertEqual([call.args[1].data.ki.flags
                                   for call in self.win.u.SendInput.call_args_list], [9, 11])
+                self.assertEqual([call.args[1].data.ki.scan
+                                  for call in self.win.u.SendInput.call_args_list], [route.ARROWS[key]]*2)
 
     def test_rejected_press_always_releases_no_retry(self):
         self.send = lambda *args: (self.events.append(args[1].data.ki.flags) or
@@ -80,32 +82,46 @@ class ArrowReceipt(unittest.TestCase):
         self.assertIsNone(r["hold_ms"])
 
     def test_release_only_retry_records_both_attempts(self):
-        def send(*args):
-            self.events.append(args[1].data.ki.flags)
-            self.now += .002
-            return int(len(self.events) != 2)
-        self.send = send
-        self.run_tap()
-        r = self.receipt()
-        self.assertEqual(self.events, [9, 11, 11])
-        self.assertEqual([x["status"] for x in r["release_attempts"]],
-                         ["rejected", "accepted"])
-        self.assertAlmostEqual(r["hold_ms"], 16)
-        self.assertEqual(r["status"], "completed")
+        for key in route.ARROWS:
+            with self.subTest(key=key):
+                self.events.clear()
+                self.win.u.SendInput.reset_mock()
+                def send(*args):
+                    self.events.append(args[1].data.ki.flags)
+                    self.now += .002
+                    return int(len(self.events) != 2)
+                self.send = send
+                self.run_tap(key)
+                r = self.receipt()
+                self.assertEqual(self.events, [9, 11, 11])
+                self.assertEqual([call.args[1].data.ki.scan
+                                  for call in self.win.u.SendInput.call_args_list], [route.ARROWS[key]]*3)
+                self.assertEqual([x["status"] for x in r["release_attempts"]],
+                                 ["rejected", "accepted"])
+                self.assertEqual(r["requested_hold_ms"], 12)
+                self.assertAlmostEqual(r["hold_ms"], 16)
+                self.assertEqual(r["status"], "completed")
 
     def test_two_rejected_releases_stop_with_unknown_hold(self):
-        def send(*args):
-            self.events.append(args[1].data.ki.flags)
-            return int(len(self.events) == 1)
-        self.send = send
-        with self.assertRaisesRegex(Halt, "key release failed"):
-            self.run_tap()
-        r = self.receipt()
-        self.assertEqual(self.events, [9, 11, 11])
-        self.assertEqual([x["status"] for x in r["release_attempts"]],
-                         ["rejected", "rejected"])
-        self.assertEqual(r["status"], "stopped")
-        self.assertIsNone(r["hold_ms"])
+        for key in route.ARROWS:
+            with self.subTest(key=key):
+                self.events.clear()
+                self.win.u.SendInput.reset_mock()
+                def send(*args):
+                    self.events.append(args[1].data.ki.flags)
+                    return int(len(self.events) == 1)
+                self.send = send
+                with self.assertRaisesRegex(Halt, "key release failed"):
+                    self.run_tap(key)
+                r = self.receipt()
+                self.assertEqual(self.events, [9, 11, 11])
+                self.assertEqual([call.args[1].data.ki.scan
+                                  for call in self.win.u.SendInput.call_args_list], [route.ARROWS[key]]*3)
+                self.assertEqual([x["status"] for x in r["release_attempts"]],
+                                 ["rejected", "rejected"])
+                self.assertEqual(r["requested_hold_ms"], 12)
+                self.assertEqual(r["status"], "stopped")
+                self.assertIsNone(r["hold_ms"])
 
     def test_interrupted_press_outcome_unknown_release_attested(self):
         def send(*args):
@@ -141,7 +157,7 @@ class ArrowReceipt(unittest.TestCase):
         self.assertEqual(r["status"], "stopped")
         self.assertAlmostEqual(r["hold_ms"], 16)
 
-    def test_interrupted_hold_releases_measures_elapsed_not_48ms(self):
+    def test_interrupted_hold_releases_measures_elapsed_not_requested(self):
         def sleep(_delay):
             self.now += .011
             raise KeyboardInterrupt()
