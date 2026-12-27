@@ -126,6 +126,12 @@ class Accounts:
                     raise AccountError("Unsupported account format")
                 if not isinstance(data["profiles"], list):
                     raise AccountError("Invalid profile list")
+                # Account's constructor supplies a default for a newly-created
+                # default profile only. Persisted records must always identify
+                # their direct store explicitly; never infer default.
+                if any(type(record) is not dict or "store_id" not in record
+                       for record in data["profiles"]):
+                    raise AccountError("Persisted account is missing store_id")
                 records = [Account(**r) for r in data["profiles"]]
                 self.profiles = {r.id: r for r in records}
                 if len(records) != len(self.profiles):
