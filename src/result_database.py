@@ -298,6 +298,46 @@ class ResultDatabase:
         if self._result_batch_owner is not None or self.db.in_transaction:
             raise sqlite3.OperationalError("Another result transaction is active")
 
+    def _rollback_owned_write(self):
+        """Recover only a transaction started after the idle-storage guard."""
+        try:
+            self.db.rollback()
+            if self.db.in_transaction:
+                raise RuntimeError("SQLite transaction remains after rollback")
+        except BaseException as exc:
+            self._storage_unsafe = True
+            logger.exception("Result transaction rollback failed; writes are disabled")
+            raise BatchRecoveryError(
+                "スコアDBの復旧に失敗しました。再起動してください。 / "
+                "Score DB rollback failed. Do not retry; restart the app."
+            ) from exc
+
+    def _commit_owned_write(self, write):
+        """Run SQL and COMMIT while the caller owns the idle connection lock."""
+        try:
+            value = write()
+            self.db.commit()
+            return value
+        except BaseException:
+            self._rollback_owned_write()
+            raise
+
+    def _repair_committed_cache(self, *, committed=True):
+        """A successful COMMIT cannot be undone by a cache update failure."""
+        logger.exception("Result cache update failed; rebuilding from SQLite")
+        try:
+            self._reload_result_cache()
+        except BaseException as exc:
+            self._storage_unsafe = True
+            logger.exception("Result cache recovery failed; writes are disabled")
+            message = (
+                "DBへの書込みは確定しましたが表示の復旧に失敗しました。再試行せず再起動してください。 / "
+                "Database write committed, but cache recovery failed. Do not retry; restart the app."
+                if committed else
+                "表示の復旧に失敗しました。再起動してください。 / Cache recovery failed. Restart the app."
+            )
+            raise BatchRecoveryError(message) from exc
+
     def _begin_result_batch(self, *, explicit):
         self._require_idle_storage()
         self._result_batch_owner = threading.current_thread()
@@ -491,38 +531,29 @@ class ResultDatabase:
                 # A batch import owns its uncommitted rows. Do not commit or
                 # roll back that transaction from an unrelated live result.
                 raise sqlite3.OperationalError("Another result transaction is active")
-            try:
+            def insert():
                 self.db.insert_personal_result(data)
-                # Get the inserted ID before commit, so failure here can
-                # roll back the row as well as a failed commit.
-                last_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
-                if commit:
-                    self.db.commit()
-            except Exception:
-                if commit:
-                    # SQLite may retain a pending INSERT after COMMIT
-                    # returns SQLITE_BUSY. Never let the next result retry
-                    # implicitly commit both attempts. Batch callers retain
-                    # ownership of their transaction and rollback policy.
-                    try:
-                        self.db.rollback()
-                    except Exception:
-                        logger.exception("Result transaction rollback failed")
-                        self._storage_unsafe = True
-                raise
-            result.id = last_id
+                # Get the inserted ID before commit so a lookup failure rolls back.
+                return self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
 
-            # メモリキャッシュ更新
-            self.results.append(result)
-            self._add_to_result_index(result)
-            self._invalidate_best_caches()
+            last_id = self._commit_owned_write(insert) if commit else insert()
+            try:
+                result.id = last_id
+                self.results.append(result)
+                self._add_to_result_index(result)
+                self._invalidate_best_caches()
 
-            # ベストキャッシュ更新
-            if self._is_master_chart_result(result):
-                key = (result.title, result.difficulty)
-                if key not in self._bests_cache:
-                    self._bests_cache[key] = OneBestData()
-                self._bests_cache[key].update(result)
+                if self._is_master_chart_result(result):
+                    key = (result.title, result.difficulty)
+                    if key not in self._bests_cache:
+                        self._bests_cache[key] = OneBestData()
+                    self._bests_cache[key].update(result)
+            except BaseException as exc:
+                if not commit:
+                    raise
+                self._repair_committed_cache()
+                if not isinstance(exc, Exception):
+                    raise
 
         logger.debug(f"result added! len:{len(self.results)} {result}")
         return True
@@ -533,23 +564,47 @@ class ResultDatabase:
             return sum(self.add(result, commit=False) for result in results)
 
     def delete(self, result: OneResult) -> bool:
-        """リザルトを DB とメモリキャッシュから削除する。"""
+        """Delete a stored result; never roll back another caller's transaction."""
         with self._mobile_api_lock:
             try:
                 self._require_idle_storage()
-                row_id = getattr(result, "id", None)
-                if row_id is not None:
-                    self.db.delete_personal_result(row_id)
-                    self.db.commit()
-                if result in self.results:
-                    self.results.remove(result)
-                self._remove_from_result_index(result)
-                self._invalidate_best_caches()
-                self._refresh_best_cache(result.title, result.difficulty)
-                return True
-            except Exception as e:
-                logger.error(f"削除失敗: {e}")
+            except Exception as exc:
+                logger.error(f"削除失敗: {exc}")
                 return False
+            row_id = getattr(result, "id", None)
+            if row_id is not None:
+                try:
+                    self._commit_owned_write(lambda: self.db.delete_personal_result(row_id))
+                except Exception as exc:
+                    logger.error(f"削除失敗: {exc}")
+                    return False
+            try:
+                # Equality intentionally ignores the DB row ID. Remove the
+                # exact persisted row even when two legacy rows compare equal.
+                cached = result
+                for index, row in enumerate(self.results):
+                    matches = (getattr(row, "id", None) == row_id if row_id is not None
+                               else row == result)
+                    if matches:
+                        cached = self.results.pop(index)
+                        break
+                self._remove_from_result_index(cached)
+                if row_id is not None:
+                    # Match strict cache reconstruction: a deleted stored
+                    # row no longer owns a live receipt mapping. Preserve
+                    # independent session-only images and the image files.
+                    self._session_images = {
+                        key: row for key, row in self._session_images.items()
+                        if getattr(row, "id", None) != row_id
+                    }
+                self._invalidate_best_caches()
+                self._refresh_best_cache(cached.title, cached.difficulty)
+            except BaseException as exc:
+                self._repair_committed_cache(committed=row_id is not None)
+                if not isinstance(exc, Exception):
+                    raise
+                return row_id is not None
+            return True
 
     def _refresh_best_cache(self, title: str, diff: difficulty):
         """特定の譜面のベスト情報を再集計してキャッシュを更新する。"""
@@ -588,7 +643,7 @@ class ResultDatabase:
                 self._finish_result_batch()
             else:
                 self._require_idle_storage()
-                self.db.commit()
+                self._commit_owned_write(lambda: None)
 
     # ─── 永続化 ────────────────────────────────────────────────────────────────
 
@@ -662,6 +717,7 @@ class ResultDatabase:
     def _migrate_from_bz2pkl(self):
         """旧 playlog.sdvxh (bz2pkl) から SQLite へデータを移行する"""
         logger.info(f"旧データ形式からの移行を開始します: {_PLAYLOG_PATH}")
+        committed = False
         try:
             with bz2.BZ2File(_PLAYLOG_PATH, "rb") as f:
                 old_results = pickle.load(f)
@@ -684,6 +740,7 @@ class ResultDatabase:
                 }
                 self.db.insert_personal_result(data)
             self.db.commit()
+            committed = True
 
             # 移行済みファイルをリネーム
             backup_path = _PLAYLOG_PATH.with_suffix(".sdvxh.bak")
@@ -693,10 +750,13 @@ class ResultDatabase:
             logger.info(
                 f"移行完了: {len(old_results)} 件をSQLiteへ。旧ファイルは .bak に退避しました。"
             )
-        except Exception as e:
-            self.db.rollback()
+        except BaseException as e:
+            if not committed:
+                self._rollback_owned_write()
+            else:
+                logger.error("Legacy migration committed; backup rename failed")
             logger.error(f"移行失敗: {e}\n{traceback.format_exc()}")
-            if self._strict_load:
+            if self._strict_load or not isinstance(e, Exception):
                 raise
 
     def _normalize_v1_titles_in_sqlite(self):
@@ -716,10 +776,10 @@ class ResultDatabase:
             if updated:
                 self.db.commit()
                 logger.info(f"v1曲名表記をv2/portal表記へ更新: {updated} 件")
-        except Exception:
-            self.db.rollback()
+        except BaseException as exc:
+            self._rollback_owned_write()
             logger.warning(f"v1曲名表記の正規化に失敗:\n{traceback.format_exc()}")
-            if self._strict_load:
+            if self._strict_load or not isinstance(exc, Exception):
                 raise
 
     def _is_master_chart_result(self, result: OneResult) -> bool:
@@ -784,23 +844,49 @@ class ResultDatabase:
         """全リザルトを保存（SQLite化後は逐次保存のため、互換性のために維持）。"""
         with self._mobile_api_lock:
             self._require_idle_storage()
-            self.db.commit()
+            self._commit_owned_write(lambda: None)
+
+    def _update_result_image_path_cache(self, result, row_id, image_path):
+        # A successful cache reconstruction may have replaced a caller's row
+        # object. Update the canonical same-ID row as well as the reference.
+        rows = self._results_by_chart.get(result.chart_id, ())
+        cached = next((row for row in rows if getattr(row, "id", None) == row_id), None)
+        if cached is None:
+            cached = next((row for row in self.results if getattr(row, "id", None) == row_id), None)
+        if cached is not None:
+            cached.image_path = image_path
+        result.image_path = image_path
 
     def update_result_image_path(self, result: OneResult, image_path: str) -> bool:
-        """登録済みリザルトへ保存済みリザルト画像のパスを書き込む。"""
+        """Update image path only after SQL COMMIT succeeds."""
         row_id = getattr(result, "id", None)
         if row_id is None:
             return False
         with self._mobile_api_lock:
             try:
                 self._require_idle_storage()
-                self.db.update_personal_result_image_path(row_id, image_path)
-                self.db.commit()
-                result.image_path = image_path
-                return True
             except Exception:
                 logger.error(f"リザルト画像パス更新失敗:\n{traceback.format_exc()}")
                 return False
+            try:
+                self._commit_owned_write(
+                    lambda: self.db.update_personal_result_image_path(row_id, image_path))
+            except Exception:
+                logger.error(f"リザルト画像パス更新失敗:\n{traceback.format_exc()}")
+                return False
+            try:
+                self._update_result_image_path_cache(result, row_id, image_path)
+            except BaseException as exc:
+                self._repair_committed_cache()
+                # The rebuilt cache is authoritative. Synchronize the
+                # ordinary caller object too, even if it was superseded.
+                try:
+                    result.image_path = image_path
+                except Exception:
+                    logger.exception("Committed image path could not be copied to old caller object")
+                if not isinstance(exc, Exception):
+                    raise
+            return True
 
     def load_rivals(self):
         """以前のライバルデータロードロジックを統合 (SQLite化に伴い不要だが互換性のため維持)"""
@@ -1000,10 +1086,12 @@ class ResultDatabase:
         indexed = self._results_by_chart.get(chart_id)
         if not indexed:
             return
-        try:
-            indexed.remove(result)
-        except ValueError:
-            return
+        row_id = getattr(result, "id", None)
+        for index, row in enumerate(indexed):
+            matches = getattr(row, "id", None) == row_id if row_id is not None else row == result
+            if matches:
+                indexed.pop(index)
+                break
         if not indexed:
             self._results_by_chart.pop(chart_id, None)
 

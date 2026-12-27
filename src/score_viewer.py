@@ -26,7 +26,7 @@ from PySide6.QtCore import Qt, QByteArray, QObject, Signal, QTimer, QUrl
 from PySide6.QtGui import QColor, QBrush, QPainter, QDesktopServices
 
 from src.result import OneBestData, OneResult
-from src.result_database import ResultDatabase
+from src.result_database import BatchRecoveryError, ResultDatabase
 from src.rival_data import RivalManager, RivalScoreEntry
 from src.classes import difficulty, clear_lamp, detect_mode
 from src.funcs import convert_difficulty, convert_lamp
@@ -1725,7 +1725,11 @@ class ScoreViewer(QMainWindow):
             ):
                 post_missing_hash_from_edit(diff, jacket_img, version=self.app_version)
 
-        added = self.result_database.add(result)
+        try:
+            added = self.result_database.add(result)
+        except BatchRecoveryError as exc:
+            QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+            return False
         if added:
             self._refresh_song_row(title, diff)
             prefix = "自動登録" if auto else "登録"
@@ -1750,7 +1754,23 @@ class ScoreViewer(QMainWindow):
             QMessageBox.Yes | QMessageBox.No
         )
         if reply == QMessageBox.Yes:
-            if self.result_database.delete(result):
+            try:
+                deleted = self.result_database.delete(result)
+            except BatchRecoveryError as exc:
+                # Durable DELETE succeeded but the cache is unsafe; do not
+                # present the operation as an ordinary failed deletion.
+                QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+                return
+            if not deleted:
+                if self.result_database.storage_is_unsafe is True:
+                    QMessageBox.critical(self, "DBエラー / Database error",
+                        "DBの復旧に失敗しました。再試行せず再起動してください。 / "
+                        "Database recovery failed. Do not retry; restart the app.")
+                else:
+                    QMessageBox.warning(self, "DBエラー / Database error",
+                        "削除できませんでした。 / Could not delete the result.")
+                return
+            if deleted:
                 # 削除後のベスト情報を取得
                 title_to_restore    = self._selected_title
                 diff_to_restore     = self._selected_diff

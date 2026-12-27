@@ -35,7 +35,7 @@ from src.obs_websocket_manager import OBSWebSocketManager
 from src.songinfo import SongDatabase, update_musiclist_from_remote
 from src.screen_reader import ScreenReader
 from src.result import OneResult
-from src.result_database import ResultDatabase
+from src.result_database import BatchRecoveryError, ResultDatabase
 from src.define import DETECT_CAPTURE_DELAY
 from src.logger import get_logger
 
@@ -1258,8 +1258,12 @@ class MainWindow(MainWindowUI):
                     self._result_spout_token = token
                     self._process_result()
 
-        except Exception:
+        except Exception as exc:
             logger.error(f"メインループエラー:\n{traceback.format_exc()}")
+            if self.result_database.storage_is_unsafe is True:
+                # Do not retry a potentially durable write after a failed
+                # recovery. main_loop is gated on this flag on later ticks.
+                self.statusBar().showMessage(str(exc), 10000)
 
     def _on_mode_changed(self, old: detect_mode, new: detect_mode):
         """モード変更時の処理"""
@@ -1822,7 +1826,20 @@ class MainWindow(MainWindowUI):
                         logger.info(f"画像保存スキップ(更新なし): {result}")
 
             if self._result_image_path is not None:
-                self.result_database.update_result_image_path(result, str(self._result_image_path))
+                try:
+                    updated_path = self.result_database.update_result_image_path(result, str(self._result_image_path))
+                except BatchRecoveryError as exc:
+                    QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+                    return
+                if updated_path is False:
+                    message = ("リザルトは登録済みですが画像パスの保存に失敗しました。"
+                               if self.config.language == "ja" else
+                               "Result saved, but its image path could not be linked.")
+                    self.statusBar().showMessage(message, 10000)
+                    if self.result_database.storage_is_unsafe is True:
+                        QMessageBox.critical(self, "DBエラー / Database error",
+                            message + "\n再起動してください。 / Restart the app.")
+                    return
 
             logger.info(f"リザルト登録: {result}")
             self.statusBar().showMessage(f"リザルト登録: {get_title_with_chart(title, diff)}", 10000)
