@@ -124,64 +124,63 @@ class AlllogImportWorker(QThread):
             total      = len(data)
             registered = 0
 
-            for i, item in enumerate(data):
-                if self._cancelled:
-                    break
+            with self.result_database.result_batch():
+                for i, item in enumerate(data):
+                    if self._cancelled:
+                        break
                 
-                # 100件ごと、または最初と最後のみ進捗を更新してUIへの負荷を下げる
-                if i == 0 or (i + 1) % 100 == 0 or (i + 1) == total:
-                    self.progress.emit(i + 1, total)
+                    # 100件ごと、または最初と最後のみ進捗を更新してUIへの負荷を下げる
+                    if i == 0 or (i + 1) % 100 == 0 or (i + 1) == total:
+                        self.progress.emit(i + 1, total)
 
-                try:
-                    # 難易度変換（フルネーム・短縮形の両方に対応）
-                    diff_raw = str(getattr(item, 'difficulty', '')).upper()
-                    diff_raw = _V1_DIFF.get(diff_raw, diff_raw)
-                    diff = convert_difficulty(diff_raw)
-                    if diff is None:
-                        continue
-
-                    # ランプ変換
-                    lamp_v1 = str(getattr(item, 'lamp', '')).lower()
-                    lamp = convert_lamp(_V1_LAMP.get(lamp_v1, 'PLAYED'))
-
-                    # スコア・EXスコア
-                    score   = int(getattr(item, 'cur_score',   0) or 0)
-                    exscore = int(getattr(item, 'cur_exscore', 0) or 0) or None
-
-                    # 日時 → UNIX タイムスタンプ
-                    date_str = str(getattr(item, 'date', ''))
-                    ts = None
-                    for fmt in ('%Y-%m-%d %H:%M', '%Y/%m/%d %H:%M',
-                                '%Y-%m-%d %H:%M:%S', '%Y/%m/%d %H:%M:%S',
-                                '%Y%m%d_%H%M%S', '%Y%m%d_%H%M'):
-                        try:
-                            ts = int(datetime.datetime.strptime(date_str, fmt).timestamp())
-                            break
-                        except ValueError:
+                    try:
+                        # 難易度変換（フルネーム・短縮形の両方に対応）
+                        diff_raw = str(getattr(item, 'difficulty', '')).upper()
+                        diff_raw = _V1_DIFF.get(diff_raw, diff_raw)
+                        diff = convert_difficulty(diff_raw)
+                        if diff is None:
                             continue
 
-                    title = str(getattr(item, 'title', ''))
-                    title = self.result_database.song_database.convert_v1_title(title)
+                        # ランプ変換
+                        lamp_v1 = str(getattr(item, 'lamp', '')).lower()
+                        lamp = convert_lamp(_V1_LAMP.get(lamp_v1, 'PLAYED'))
 
-                    result = OneResult(
-                        title       = title,
-                        difficulty  = diff,
-                        lamp        = lamp,
-                        score       = score,
-                        exscore     = exscore,
-                        timestamp   = ts,
-                        detect_mode = detect_mode.result,
-                    )
+                        # スコア・EXスコア
+                        score   = int(getattr(item, 'cur_score',   0) or 0)
+                        exscore = int(getattr(item, 'cur_exscore', 0) or 0) or None
+
+                        # 日時 → UNIX タイムスタンプ
+                        date_str = str(getattr(item, 'date', ''))
+                        ts = None
+                        for fmt in ('%Y-%m-%d %H:%M', '%Y/%m/%d %H:%M',
+                                    '%Y-%m-%d %H:%M:%S', '%Y/%m/%d %H:%M:%S',
+                                    '%Y%m%d_%H%M%S', '%Y%m%d_%H%M'):
+                            try:
+                                ts = int(datetime.datetime.strptime(date_str, fmt).timestamp())
+                                break
+                            except ValueError:
+                                continue
+
+                        title = str(getattr(item, 'title', ''))
+                        title = self.result_database.song_database.convert_v1_title(title)
+
+                        result = OneResult(
+                            title       = title,
+                            difficulty  = diff,
+                            lamp        = lamp,
+                            score       = score,
+                            exscore     = exscore,
+                            timestamp   = ts,
+                            detect_mode = detect_mode.result,
+                        )
+                    except Exception:
+                        # ログ出力を制限（大量に失敗するとここも負荷になるため）
+                        if registered % 100 == 0:
+                            logger.debug(f"alllog item skip: {traceback.format_exc()}")
+                        continue
+
                     if self.result_database.add(result, commit=False):
                         registered += 1
-                except Exception:
-                    # ログ出力を制限（大量に失敗するとここも負荷になるため）
-                    if registered % 100 == 0:
-                        logger.debug(f"alllog item skip: {traceback.format_exc()}")
-                    continue
-
-            if registered > 0:
-                self.result_database.commit()
 
             self.finished.emit(registered, total)
 
@@ -262,63 +261,63 @@ class ImageImportWorker(QThread):
             registered = 0
             binding_error = None
 
-            for i, entry in enumerate(files):
-                if self._cancelled:
-                    break
-                f = entry.path
-                self.progress.emit(i + 1, total)
+            with self.result_database.result_batch():
+                for i, entry in enumerate(files):
+                    if self._cancelled:
+                        break
+                    f = entry.path
+                    self.progress.emit(i + 1, total)
 
-                try:
-                    scope.check_binding(self.result_database)
-                    # Decode the verified bytes, not a newly opened path.
-                    with verified_image_stream(
-                        f, entry.identity, cancelled=lambda: self._cancelled
-                    ) as stream, Image.open(stream) as img:
-                        self.screen_reader.update_screen(expand_result_info_area(img))
-                        mode = self.screen_reader.detect_screen()
+                    result = None
+                    try:
+                        scope.check_binding(self.result_database)
+                        # Decode the verified bytes, not a newly opened path.
+                        with verified_image_stream(
+                            f, entry.identity, cancelled=lambda: self._cancelled
+                        ) as stream, Image.open(stream) as img:
+                            self.screen_reader.update_screen(expand_result_info_area(img))
+                            mode = self.screen_reader.detect_screen()
 
-                        if mode.is_result_screen():
-                            data = self.screen_reader.read_from_result()
-                            if not data:
-                                continue
+                            if mode.is_result_screen():
+                                data = self.screen_reader.read_from_result()
+                                if not data:
+                                    continue
 
-                            score   = data.get('score')
-                            lamp    = data.get('lamp')
-                            exscore = data.get('exscore')
-                            title   = data.get('title')
-                            diff    = data.get('difficulty')
+                                score   = data.get('score')
+                                lamp    = data.get('lamp')
+                                exscore = data.get('exscore')
+                                title   = data.get('title')
+                                diff    = data.get('difficulty')
 
-                            if score is None or lamp is None:
-                                continue
-                            if self._cancelled or file_identity(
-                                f, cancelled=lambda: self._cancelled
-                            ) != entry.identity:
-                                continue
-                            scope.check_binding(self.result_database)
-                            # Preserve the existing mtime-based import rule.
-                            ts = entry.identity.mtime_ns // 1_000_000_000
+                                if score is None or lamp is None:
+                                    continue
+                                if self._cancelled or file_identity(
+                                    f, cancelled=lambda: self._cancelled
+                                ) != entry.identity:
+                                    continue
+                                scope.check_binding(self.result_database)
+                                # Preserve the existing mtime-based import rule.
+                                ts = entry.identity.mtime_ns // 1_000_000_000
 
-                            result = OneResult(
-                                title=title or "UNKNOWN",
-                                difficulty=diff,
-                                lamp=lamp,
-                                score=score,
-                                exscore=exscore,
-                                timestamp=ts,
-                                detect_mode=data.get('detect_mode') or detect_mode.result,
-                                image_path=entry.identity.resolved,
-                            )
-                            if self.result_database.add(result, commit=False):
-                                registered += 1
-                except AccountError as exc:
-                    binding_error = str(exc)
-                    break
-                except Exception as e:
-                    logger.debug(f"Image import skip ({f.name}): {e}")
-                    continue
+                                result = OneResult(
+                                    title=title or "UNKNOWN",
+                                    difficulty=diff,
+                                    lamp=lamp,
+                                    score=score,
+                                    exscore=exscore,
+                                    timestamp=ts,
+                                    detect_mode=data.get('detect_mode') or detect_mode.result,
+                                    image_path=entry.identity.resolved,
+                                )
+                    except AccountError as exc:
+                        binding_error = str(exc)
+                        break
+                    except Exception as e:
+                        logger.debug(f"Image import skip ({f.name}): {e}")
+                        continue
 
-            if registered > 0:
-                self.result_database.commit()
+                    if result is not None and self.result_database.add(result, commit=False):
+                        registered += 1
 
             if binding_error is not None:
                 self.error.emit(binding_error)
@@ -1278,11 +1277,29 @@ class ConfigDialog(QDialog):
         self.import_finished.emit()
         self._release_worker("_alllog_worker")
 
+    def _report_import_failure(self, message):
+        jp = self.config.language == "ja"
+        unsafe = getattr(self.result_database, "storage_is_unsafe", False) is True
+        if unsafe:
+            explanation = ("データベースの復旧に失敗しました。アプリを再起動するまで"
+                           "登録・出力・アカウント切替を続行しないでください。"
+                           if jp else
+                           "Database recovery failed. Do not continue saving results, "
+                           "exporting data or switching accounts until the app is restarted.")
+        else:
+            # The transactional result cache was restored, or an earlier
+            # valid partial import completed before an account-binding stop.
+            self.import_finished.emit()
+            explanation = ("インポートに失敗しました。保存済みデータを確認してください。"
+                           if jp else
+                           "Import failed. Check the saved results.")
+        QMessageBox.critical(self, "エラー" if jp else "Error", f"{explanation}\n{message}")
+
     def _on_alllog_error(self, msg: str):
         self._alllog_cancel_btn.setVisible(False)
         self._alllog_progress.setVisible(False)
         self._alllog_status_label.setText(f"エラー: {msg}")
-        QMessageBox.critical(self, "エラー", f"alllog.pkl の読み込みに失敗しました:\n{msg}")
+        self._report_import_failure(msg)
         self._release_worker("_alllog_worker")
 
     def _on_alllog_import_cancel(self):
@@ -1446,6 +1463,7 @@ class ConfigDialog(QDialog):
         self._img_progress.setVisible(False)
         self._img_cancel_btn.setVisible(False)
         self._img_status_label.setText(f"エラー: {message}")
+        self._report_import_failure(message)
         self._release_worker("_img_worker")
 
     def _on_result_images_import_cancel(self):

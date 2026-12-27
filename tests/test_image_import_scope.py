@@ -1,5 +1,5 @@
 """Generated images, temporary SQLite stores, offscreen widgets. No game IO."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -42,6 +42,17 @@ class Fixture:
 
     def commit(self):
         self.db.commit()
+
+    @contextmanager
+    def result_batch(self):
+        before = len(self.added)
+        try:
+            yield
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            del self.added[before:]
+            raise
 
 
 class ImageImportScopeTests(unittest.TestCase):
