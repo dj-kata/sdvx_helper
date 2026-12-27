@@ -519,6 +519,20 @@ class ConfigDialog(QDialog):
         return any(getattr(self, attr, None) is not None
                    for attr in self._WORKER_BUTTONS)
 
+    def _can_start_data_job(self):
+        jp = self.config.language == "ja"
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            warning = ("データベースを復旧できません。アプリを再起動してください。" if jp else
+                       "Database recovery failed. Restart the app before continuing.")
+        elif (self.has_active_workers() or
+                getattr(self.result_database, "storage_is_busy", False) is True):
+            warning = ("別のデータ処理が実行中です。完了するまで待ってください。" if jp else
+                       "Another data operation is in progress. Wait for it to finish.")
+        else:
+            return True
+        QMessageBox.warning(self, self.ui.message.warning_title, warning)
+        return False
+
     def _wait_for_workers(self):
         if not self.has_active_workers():
             return False
@@ -1243,6 +1257,8 @@ class ConfigDialog(QDialog):
     def _on_alllog_import(self):
         if self._alllog_worker is not None:
             return
+        if not self._can_start_data_job():
+            return
         path = self.alllog_path_edit.text().strip()
         if not path or not os.path.isfile(path):
             QMessageBox.warning(self, self.ui.message.warning_title, "有効なファイルを指定してください")
@@ -1252,6 +1268,8 @@ class ConfigDialog(QDialog):
             return
 
         self._confirm_and_import_uploaded_scores(path)
+        if not self._can_start_data_job():
+            return
 
         self._alllog_import_btn.setEnabled(False)
         self._alllog_cancel_btn.setVisible(True)
@@ -1280,12 +1298,17 @@ class ConfigDialog(QDialog):
     def _report_import_failure(self, message):
         jp = self.config.language == "ja"
         unsafe = getattr(self.result_database, "storage_is_unsafe", False) is True
+        busy = getattr(self.result_database, "storage_is_busy", False) is True
         if unsafe:
             explanation = ("データベースの復旧に失敗しました。アプリを再起動するまで"
                            "登録・出力・アカウント切替を続行しないでください。"
                            if jp else
                            "Database recovery failed. Do not continue saving results, "
                            "exporting data or switching accounts until the app is restarted.")
+        elif busy:
+            explanation = ("別のデータベース処理が実行中です。完了してから再試行してください。"
+                           if jp else
+                           "Another database operation is in progress. Wait for it to finish before retrying.")
         else:
             # The transactional result cache was restored, or an earlier
             # valid partial import completed before an account-binding stop.
@@ -1322,7 +1345,7 @@ class ConfigDialog(QDialog):
             'sdvx_helper portal 送信済み履歴も取り込みますか？',
             QMessageBox.Yes | QMessageBox.No,
         )
-        if reply != QMessageBox.Yes:
+        if reply != QMessageBox.Yes or not self._can_start_data_job():
             return
 
         try:
@@ -1347,6 +1370,8 @@ class ConfigDialog(QDialog):
         """全プレーログをPortalに送信"""
         if self._portal_upload_worker is not None:
             return
+        if not self._can_start_data_job():
+            return
         if self.portal_manager is None or self.result_database is None:
             QMessageBox.warning(self, self.ui.message.warning_title,
                                 self.ui.portal.upload_no_token)
@@ -1364,6 +1389,8 @@ class ConfigDialog(QDialog):
                        "Upload the entire current score store (including shared account records) to the Portal account entered here?")
             if QMessageBox.question(self, self.ui.message.confirm_title, message) != QMessageBox.Yes:
                 return
+        if not self._can_start_data_job():
+            return
         # トークンをワーカー実行前に反映（ダイアログを開いたまま変更した場合のため）
         self.portal_manager.update_token(token)
 
@@ -1401,6 +1428,8 @@ class ConfigDialog(QDialog):
 
     def _on_result_images_import(self):
         if self._img_worker is not None:
+            return
+        if not self._can_start_data_job():
             return
         path = self.result_image_path_edit.text().strip()
         if not path or not os.path.isdir(path):

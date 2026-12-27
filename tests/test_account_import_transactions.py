@@ -5,18 +5,19 @@ from pathlib import Path
 import pickle
 import sqlite3
 import tempfile
-from types import SimpleNamespace
+from types import SimpleNamespace, MethodType
 import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PIL import Image
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.accounts import Accounts, DEFAULT_ID
 from src.classes import clear_lamp, detect_mode, difficulty
-from src.config_dialog import AlllogImportWorker, ImageImportWorker
+from src.config import Config
+from src.config_dialog import AlllogImportWorker, ImageImportWorker, ConfigDialog
 from src.result import OneResult
 from src.result_database import ResultDatabase
 
@@ -223,6 +224,70 @@ class WorkerBatchTest(unittest.TestCase):
         self.assertEqual(finished, [(1, 2)])
         self.assertEqual([r.score for r in self.db.results], [9100000, 9700000])
 
+
+    def test_import_errors_refresh_only_safe_db_and_modal_on_poison(self):
+        config = Config(str(self.root / "config.json"))
+        config.language = "en"
+        for unsafe, busy in ((False, False), (False, True), (True, False), (True, True)):
+            dialog = SimpleNamespace(
+                config=config, result_database=SimpleNamespace(storage_is_unsafe=unsafe,
+                                                                storage_is_busy=busy),
+                import_finished=Mock(), _release_worker=Mock(),
+                _alllog_cancel_btn=Mock(), _alllog_progress=Mock(), _alllog_status_label=Mock(),
+                _img_cancel_btn=Mock(), _img_progress=Mock(), _img_status_label=Mock(),
+            )
+            dialog._report_import_failure = MethodType(ConfigDialog._report_import_failure, dialog)
+            for method in (ConfigDialog._on_alllog_error, ConfigDialog._on_img_import_error):
+                with self.subTest(unsafe=unsafe, busy=busy, method=method.__name__), patch.object(
+                        QMessageBox, "critical") as modal:
+                    dialog.import_finished.reset_mock()
+                    method(dialog, "synthetic database failure")
+                    modal.assert_called_once()
+                    message = modal.call_args.args[2]
+                    self.assertIn("synthetic database failure", message)
+                    if unsafe:
+                        self.assertIn("restarted", message)
+                        dialog.import_finished.emit.assert_not_called()
+                    elif busy:
+                        self.assertIn("in progress", message)
+                        dialog.import_finished.emit.assert_not_called()
+                    else:
+                        dialog.import_finished.emit.assert_called_once_with()
+
+    def test_cross_job_starts_and_poisoned_manual_portal_blocked(self):
+        config = Config(str(self.root / "config.json"))
+        config.language = "en"
+        methods = {
+            "_alllog_worker": ConfigDialog._on_alllog_import,
+            "_img_worker": ConfigDialog._on_result_images_import,
+            "_portal_upload_worker": ConfigDialog._on_portal_upload_all,
+        }
+        for active in (*methods, None):
+            for poison, busy in ((False, False), (False, True), (True, False)):
+                if active is None and not (poison or busy):
+                    continue
+                dialog = SimpleNamespace(
+                    **{name: object() if name == active else None for name in methods},
+                    config=config, result_database=SimpleNamespace(storage_is_unsafe=poison,
+                                                                    storage_is_busy=busy),
+                    portal_manager=Mock(), ui=Mock(),
+                    _WORKER_BUTTONS=ConfigDialog._WORKER_BUTTONS,
+                )
+                dialog.has_active_workers = MethodType(ConfigDialog.has_active_workers, dialog)
+                dialog._can_start_data_job = MethodType(ConfigDialog._can_start_data_job, dialog)
+                for target, method in methods.items():
+                    with self.subTest(active=active, target=target, poison=poison, busy=busy), patch.object(
+                            QMessageBox, "warning") as warning, patch(
+                            "src.config_dialog.AlllogImportWorker") as alllog, patch(
+                            "src.config_dialog.ImageImportWorker") as image, patch(
+                            "src.config_dialog._PortalUploadAllWorker") as portal:
+                        method(dialog)
+                        alllog.assert_not_called()
+                        image.assert_not_called()
+                        portal.assert_not_called()
+                        dialog.portal_manager.update_token.assert_not_called()
+                        if target != active:
+                            warning.assert_called_once()
 
 
 if __name__ == "__main__":

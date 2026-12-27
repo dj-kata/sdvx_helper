@@ -919,7 +919,8 @@ class MainWindow(MainWindowUI):
 
     def _on_any_data_imported(self):
         """インポート完了または復旧後、確定したDBの表示を再配信する。"""
-        if self.result_database.storage_is_unsafe is True:
+        if (self.result_database.storage_is_unsafe is True
+                or self.result_database.storage_is_busy is True):
             return
         if self.score_viewer is not None and self.score_viewer.isVisible():
             self.score_viewer.refresh_data()
