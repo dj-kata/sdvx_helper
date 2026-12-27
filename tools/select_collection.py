@@ -638,22 +638,29 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             echo_wait = (not intermediate and not unconfirmed and _sender_fresh(sample, now)
                          and isinstance(sample.image, Image.Image)
                          and _SourceEcho.pending(pending_witness, now))
+            if (source_echo is not None and sample is not None and not unconfirmed
+                    and source_echo.witness is pending_witness
+                    and sample.generation == source_echo.generation
+                    and sample.sequence == source_echo.sequence):
+                cached = apply_region(sample.image, region)
+                # A declared immutable sender acquisition cannot change
+                # under its token. Ignoring changed pixels here could hide
+                # a skip or contradictory frame before the next fresh one.
+                guard(sample.at == source_echo.at and cached.mode == "RGB"
+                      and cached.size == source_echo.size
+                      and cached.tobytes() == source_echo.full_pixels,
+                      "cached source acquisition changed")
             if (source_echo is not None and
                     (not echo_wait or source_echo.witness is not pending_witness
-                     or sample.generation != source_echo.generation
-                     or (sample.sequence == source_echo.sequence and sample.at != source_echo.at))):
+                     or sample.generation != source_echo.generation)):
                 source_echo = None
-            if source_echo is not None and sample.sequence == source_echo.sequence:
-                cached = apply_region(sample.image, region)
-                if (cached.mode != "RGB" or cached.size != source_echo.size
-                        or cached.tobytes() != source_echo.full_pixels):
-                    source_echo = None
             if not timing.closed or measure_poll:
                 status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
                           else "cached" if (sample.generation, sample.sequence) == last_token
                           else "new" if _sender_fresh(sample, now) else "stale")
             poll_pending = measure_poll
             recognition_ms = arrival_ms = None
+            exact_echo = False
             if not timing.closed:
                 stage = ("post_save" if timing.saved else "settling" if started else
                          "armed" if arm_point is not None else "candidate")
@@ -1346,7 +1353,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # retry acquisition without another recognition wait.
                     # If the next poll is cached, use a bounded backoff
                     # rather than busy-waiting for the producer.
-                    delay = 0.
+                    # A zero-cost comparison must not immediately repoll
+                    # at the same acquisition clock tick; yield minimally
+                    # when processing has not consumed a millisecond.
+                    delay = max(0., .001-(clock()-poll_end))
                 elif sample.sequence == source_echo.sequence and not switching:
                     delay = min(delay, .016, .4-(clock()-source_echo.witness.at))
             if delay > 0:

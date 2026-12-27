@@ -23,7 +23,7 @@ class DownPolling(unittest.TestCase):
         cls.detector = live.ContinuousCollector.detector
 
     def drive(self, first_destination, *, processing=.17, poll_cost=.02,
-              period=.01, phase=0., disturbances=()):
+              period=.01, phase=0., disturbances=(), mutate_cached=False):
         # All frames are generated here. Their publication times after the
         # final validated pre-key acquisition are fixed, regardless of poll
         # count or consumer processing speed.
@@ -97,6 +97,11 @@ class DownPolling(unittest.TestCase):
                     at = round(self.sent+off, 6)
                 # Keep identity monotonic across pre- and post-key frames.
                 seq = round(at*1000000)
+                if (mutate_cached and self.sent is not None and self.last is not None
+                        and seq == self.last.sequence and kind == "source"):
+                    # Sender claims the same acquisition but changes its
+                    # pixels to a skip. This must stop, not be ignored.
+                    image,kind = skip,"skip"
                 self.reads.append((now, at, image is target_image))
                 self.last_kind = kind
                 self.last = app.Sample(image, 1, seq, at, sender_new=kind != "unconfirmed")
@@ -322,6 +327,13 @@ class DownPolling(unittest.TestCase):
     def test_horizontal_conflict_still_stops_after_one_input(self):
         result = self.horizontal_drive(.34, .09, contradiction=True)
         self.assertEqual(result[:2], (1, ["RIGHT"]))
+
+    def test_mutated_cached_source_stops_instead_of_discarding_skip(self):
+        result = self.drive(.35, processing=0., period=.10, phase=.0,
+                            poll_cost=.003, mutate_cached=True)
+        self.assertEqual(result[:2],(1,["DOWN"]),result[:5])
+        self.assertIn("cached source acquisition changed",result[2])
+        self.assertTrue(any(r[2]=="skip" for r in self.read_evidence))
 
     def test_cached_publications_are_not_observed_again(self):
         result = self.drive(.34, processing=.09, period=.035, phase=.007, poll_cost=.003)
