@@ -12,8 +12,8 @@
     "templates/task-issue.md": "7d27ddc982416d0f71fce0c55ae712c097ca08249b68070dbfd2b9342e4f169c"
   },
   "schema_version": 1,
-  "source_commit": "aec00b74ae4f4b4f6592b88f1af5e330ef363b79",
+  "source_commit": "2efd7e5d073436296b3ddc96cafee1a22d56e10d",
   "source_repository": "dj-kata/dev-workflow",
-  "status": "development",
-  "version": "1.0.0-dev.1"
+  "status": "stable",
+  "version": "1.0.0"
 }
