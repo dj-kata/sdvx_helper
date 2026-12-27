@@ -474,7 +474,11 @@ class Route:
                     w.conflict = sequence
                 w.down_status = "contradiction"
             elif destination:
-                w.down_status = "destination"
+                # Correct list displacement is not a coherent five-crop
+                # chart. Do not bind the mixed frame as the new selection;
+                # keep the original arrival and operation deadlines.
+                mixed = self._mixed_down_titles(source.sig, ob.sig)
+                w.down_status = "mixed_titles" if mixed else "destination"
             elif passive and candidate:
                 w.down_status = "candidate"
             if w.rows is None and w.down_status in ("destination", "contradiction"):
@@ -726,6 +730,13 @@ class Route:
         else:
             self.adjacency_outcome = "unverified"
 
+    def _mixed_down_titles(self, source, current):
+        check = getattr(source, "mixed_fixed_titles", None)
+        w = self._arrow_witness
+        result = check(current, source_panes=w.source_panes if w else None) if check else ()
+        return result if isinstance(result, tuple) and result in (
+            ("same", "different"), ("different", "same")) else ()
+
     def _art_arrival_ready(self, point, candidate_identity, stationary):
         w = self._arrow_witness
         if (w is None or w.key != "DOWN" or w.first is None or w.identity is None
@@ -846,6 +857,16 @@ class Route:
                           "suspected_skip": "; suspected two-row skip or competing rows",
                           "contradiction": "; observed row contradiction"}.get(
                               self.adjacency_outcome, "")))
+                source_sig = w.source.sig if w is not None and w.key == "DOWN" else self.last.sig
+                mixed_titles = self._mixed_down_titles(source_sig, point.sig)
+                if mixed_titles:
+                    self.adjacency_outcome = "mixed_titles"
+                    self.adjacency_detail.update(left_title=mixed_titles[0],
+                                                 right_title=mixed_titles[1])
+                    # A transient split between left/right display may
+                    # resolve. No save, new input, arrival re-arming or
+                    # timeout extension while the old title is still visible.
+                    return None
                 if art_ready:
                     # Same-frame three-row displacement, independent fresh
                     # candidate, stable chart and no known text veto.

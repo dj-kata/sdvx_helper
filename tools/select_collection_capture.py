@@ -574,6 +574,34 @@ class Signature:
         return (not self.folder and not other.folder
                 and all(_different_text(self.titles[i], other.titles[i]) for i in (0, 2)))
 
+    def mixed_fixed_titles(self, other, *, source_panes=None):
+        """One complete title still shows the old text while the other changed.
+
+        Used only as a veto/wait cue, never to establish a destination.
+        A possible marquee, missing glyphs or an unverified comparison must
+        remain unknown. Artist equality is irrelevant to this inconsistency.
+        The committed source already passed independent selection stability;
+        retain known scrolling history even when it happens to pause.
+        """
+        if self.folder or other.folder:
+            return ()
+        from tools.select_collection_start import _complete
+        relations = []
+        states = getattr(source_panes, "panes", ())
+        for i in (0, 2):
+            a, b = self.titles[i], other.titles[i]
+            scroll = len(states) == 3 and states[i].scroll_history
+            if (scroll or a.shape != b.shape or not _complete(a) or not _complete(b)
+                    or _may_scroll(a) or _may_scroll(b)):
+                relations.append("unknown")
+            elif _pinned_text_position(a, b):
+                relations.append("same")
+            elif _different_text(a, b):
+                relations.append("different")
+            else:
+                relations.append("unknown")
+        return tuple(relations) if set(relations) == {"same", "different"} else ()
+
     def different_song_reason(self, other):
         if self.folder or other.folder:
             return "song title not established"

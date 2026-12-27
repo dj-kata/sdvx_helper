@@ -1003,7 +1003,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # Unverified moving frames do not accumulate stability.
                     # Positively continuous frames can accumulate a fresh
                     # selection window; only ready per-pane proof permits saving.
-                    suppress_echo = (down_status in ("source_echo", "unverified")
+                    suppress_echo = (down_status in ("source_echo", "unverified", "mixed_titles")
                                      and selection_track is None and ob.kind == "song")
                     initial_frame = (ob if not suppress_echo and (original_position or (evidence and evidence.continuous))
                                      else replace(ob, kind="unknown",
