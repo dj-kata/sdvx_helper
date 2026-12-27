@@ -491,6 +491,39 @@ def _raw_stationary_support(reference, current, *, locations=None):
         return ["raw image evidence unavailable"]
 
 
+def stationary_arrival_failure(reference, current, rows, *, validated_reference=False):
+    """Strict position and independent non-text proof for one new slot.
+
+    A capture/tracker identity is not proof of stationary continuity.
+    This deliberately checks all three raw panes and the same retained
+    neighboring rows, including the artist, without translation.
+    """
+    if (current.kind != "song" or current.sig is None
+            or reference.geometry != current.geometry or reference.slot != current.slot
+            or reference.levels != current.levels
+            or reference.parts is None or current.parts is None):
+        return "destination_geometry_or_selection_lost"
+    for name in rows:
+        row = getattr(reference, name, None)
+        check = getattr(row, "same_position", None)
+        if check is None or not check(getattr(current, name, None)):
+            return name + "_lost"
+    if not InitialSelection._row_support(reference, current, require_retained=True):
+        return "destination_row_lost"
+    if validated_reference and reference.sig.exact_key == current.sig.exact_key:
+        return None  # the original full crop digest and all row witnesses still match
+    a = cap._collection_text_masks(reference.parts, clipped_status=False)
+    b = a if reference.sig.exact_key == current.sig.exact_key else cap._collection_text_masks(
+        current.parts, clipped_status=False)
+    if not all(_same_position(x, y) for x, y in zip(a, b, strict=True)):
+        return "destination_title_position_lost"
+    if reference.sig.exact_key != current.sig.exact_key:
+        failures = _raw_stationary_support(reference, current)
+        if failures:
+            return "; ".join(failures)
+    return None
+
+
 def _difference_details(a, b, shifts=()):
     """Separate failed old signature comparisons into named evidence."""
     result = []
@@ -543,6 +576,7 @@ class InitialSelection:
         self.tracked_authorized = False
         self._had_provisional = False
         self.restored_static = False
+        self.static_arrival_rows = None
         self.evaluated_trace = None
         self._cached_trace = None
         self._trace_token = None
@@ -574,6 +608,8 @@ class InitialSelection:
             guard(sample.sequence >= self.seq
                   and (sample.at == self.at if sample.sequence == self.seq else sample.at > self.at),
                   "capture sequence/time regressed during arm")
+            if self.static_arrival_rows is not None:
+                guard(sample.at-self.at <= .40, "stationary arrival acquisition gap; no arrow")
             self.seq, self.at = sample.sequence, sample.at
         guard(now-self.at <= 1.2,
               "initial capture stalled or sender notification unavailable; explicit restart required")
@@ -652,9 +688,16 @@ class InitialSelection:
     def observe(self, ob, now, *, log):
         """True = original position or current positive text proof; False = wait."""
         a, b = self.reference, ob
+        if self.static_arrival_rows is not None:
+            failure = stationary_arrival_failure(a, b, self.static_arrival_rows, validated_reference=True)
+            if failure:
+                raise SelectionRejected("stationary arrival proof lost: " + failure, "title_unverified")
         self.evaluated_trace = None
         self.tracking = None
         self.restored_static = False
+        if self.static_arrival_rows is not None:
+            self.last_observation = b
+            return True
         if b.kind != "song" or b.sig is None:
             raise SelectionRejected("song screen unavailable during arm", "song_unavailable")
         if a.geometry != b.geometry:

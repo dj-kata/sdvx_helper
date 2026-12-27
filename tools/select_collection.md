@@ -224,6 +224,10 @@ Get-Content -LiteralPath "$out.log" | Select-String '^\[(MOVE|OP|ROW|START_EVIDE
   `first_valid` は目的枠・レベルが読めた最初の時刻で、同一曲の確定とは別。
   `pin` が候補固定、`settled_at` が安定判定時の取得時刻。`comparison` は直接・追跡・
   移動直後の照合結果（未評価は null）。NOV→ADV は表示差承認の対象外。
+  到着時に文字が静止した場合も、送信前の3欄と新しい候補IDを結び付け、
+  非文字領域・レベル・隣接行・3欄の原位置がすべて連続して一致するときだけ
+  `stationary_bridge` を成立させる。候補固定後の欠落や位置変化は保持し、
+  `stationary_frames` と `stationary_failure` で確認する。保存後も再照合する。
 - 拒否時の `changes` は候補固定時との領域別の変更画素数、最大階調差、各切出し内の
   外接矩形（右・下端を含まない）。`center` はジャケット中央の比較範囲が基準。
   差の原因は別途確認し、候補の差し替えや許容値の拡大はしない。

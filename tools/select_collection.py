@@ -715,8 +715,16 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             ready_announced = True
                 else:
                     guard(sample.generation == arm_generation, "capture generation changed")
+                    def retain_static_arrival():
+                        point = walk.route.last
+                        if point is not None and point.static_arrival_identity is not None:
+                            guard(active_track is not None and active_track.identity == point.static_arrival_identity,
+                                  "stationary arrival candidate lost")
+                            active_track.static_arrival_rows = point.static_arrival_rows
+
                     def save(current):
                         nonlocal worker, in_flight
+                        retain_static_arrival()
                         win.check()
                         if active_track is not None:
                             active_track.check_deadline(clock())
@@ -788,7 +796,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             latest = observe(detector, current, region)
                             if active_track is not None:
                                 stable = (active_track.observe_fresh(latest,current,clock(),log=log)
-                                          if active_track.tracked_authorized else
+                                          if active_track.tracked_authorized or active_track.static_arrival_rows is not None else
                                           active_track.observe(latest,clock(),log=log))
                                 guard(stable,"initial reference moved after save; no arrow")
                             evidence = active_track.tracking if active_track is not None else None
@@ -813,7 +821,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             last_ob = observe(detector, final, region)
                             if active_track is not None:
                                 stable = (active_track.observe_fresh(last_ob,final,clock(),log=log)
-                                          if active_track.tracked_authorized else
+                                          if active_track.tracked_authorized or active_track.static_arrival_rows is not None else
                                           active_track.observe(last_ob,clock(),log=log))
                                 guard(stable,"initial reference moved at final verification; no arrow")
                             evidence = active_track.tracking if active_track is not None else None
@@ -898,7 +906,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     timing.mark("walk_start")
                     walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
                                timestamp=sample.at, save=save, tap=tap, now=now,
-                               tracking=evidence, checkpoint=intermediate)
+                               tracking=evidence, checkpoint=intermediate,
+                               candidate_identity=selection_track.identity if selection_track is not None else None)
+                    if (operations.number == op_before and not walk.done and active_track is not None
+                            and walk.route.last is not None
+                            and active_track.identity == walk.route.last.static_arrival_identity):
+                        retain_static_arrival()
                     timing.mark("walk_end")
                     if in_flight is not None:
                         in_flight.confirm(timing, active_track, walk, log)

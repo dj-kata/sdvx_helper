@@ -90,10 +90,12 @@ class MovementTrace:
                   tracking=trace.status if trace else None,
                   panes=[dict(status=p.status, dx=p.motion, positive=p.latest_positive)
                          for p in trace.panes] if trace else None,
-                  link=w.link_reason, valid=w.valid, conflict=w.conflict, skip=w.skip)
+                  link=w.link_reason, valid=w.valid, conflict=w.conflict, skip=w.skip,
+                  stationary_frames=w.static_frames, stationary_failure=w.static_failure)
 
     def finish(self):
         w = self.w
         self.emit("end", first_valid=self.first_valid, pin=self.pin, settled_at=w.settled_at,
                   settled_ms=round((w.settled_at-w.at)*1000) if w.settled_at is not None else None,
-                  comparison=w.decision, link=w.link_reason, conflict=w.conflict, skip=w.skip)
+                  comparison=w.decision, link=w.link_reason, conflict=w.conflict, skip=w.skip,
+                  stationary_frames=w.static_frames, stationary_failure=w.static_failure)

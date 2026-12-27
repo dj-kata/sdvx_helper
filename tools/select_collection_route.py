@@ -64,6 +64,9 @@ class Point:
     adjacent_two_below: object | None = None
     row_stable: bool = False
     tracking_identity: object | None = None
+    # Separate operation-scoped stationary proof; never a ready marquee ID.
+    static_arrival_identity: object | None = None
+    static_arrival_rows: tuple = ()
 
     @classmethod
     def from_observation(cls, ob, variant_anchor=False):
@@ -170,6 +173,9 @@ class _ArrowWitness:
     link_reason: str = "awaiting_destination"
     decision: dict | None = None
     settled_at: float | None = None
+    static_reference: object | None = None
+    static_failure: str | None = None
+    static_frames: int = 0
 
 @dataclass(frozen=True)
 class Confirmed:
@@ -378,13 +384,14 @@ class Route:
         if w is None or not self.arrival_fresh(generation=generation,sequence=sequence,
                                                at=at,after=after):
             return
+        previous_at = w.latest[1] if w.latest is not None else None
+        if w.latest is not None:
+            if (sequence, at) == w.latest:
+                return
+            guard(sequence > w.latest[0] and at > w.latest[1],
+                  "arrival acquisition identity/time regressed")
+        w.latest = sequence, at
         if w.key == "DOWN":
-            if w.latest is not None:
-                if (sequence, at) == w.latest:
-                    return
-                guard(sequence > w.latest[0] and at > w.latest[1],
-                      "arrival acquisition identity/time regressed")
-            w.latest = sequence, at
             if ob.kind == "song" and ob.sig is not None:
                 if self._observe_down(w, ob, sequence) and not w.arrived and at - w.at <= .40:
                     return
@@ -397,6 +404,17 @@ class Route:
                     w.link_reason = name + "_contradiction"
                     raise Halt("neighboring row contradiction during difficulty movement")
         if w.arrived:
+            if w.static_reference is not None and w.static_failure is None:
+                from tools.select_collection_start import stationary_arrival_failure
+                if previous_at is None or at-previous_at > .40:
+                    w.static_failure = "destination_acquisition_gap"
+                elif identity is None or identity != w.identity or not w.valid:
+                    w.static_failure = "destination_identity_or_continuity_lost"
+                else:
+                    w.static_failure = stationary_arrival_failure(
+                        w.static_reference, ob, w.horizontal_rows, validated_reference=True)
+                if w.static_failure is None:
+                    w.static_frames += 1
             if w.first is None or not w.valid:
                 return
             first = w.first
@@ -468,11 +486,19 @@ class Route:
             w.link_reason = ("non_temporal_source" if not w.valid else
                              "transition_text_unverified" if not text_match else
                              "no_matching_neighbor" if not w.horizontal_rows else "linked")
+            if w.valid and w.horizontal and ob.parts is not None:
+                from tools.select_collection_start import stationary_arrival_failure
+                w.static_reference = ob
+                w.static_failure = stationary_arrival_failure(ob, ob, w.horizontal_rows)
+                w.static_frames = int(w.static_failure is None)
 
     def _arrival_link(self, point):
         w = self._arrow_witness
         if (w is None or not w.valid or not w.arrived or w.first is None or w.identity is None
-                or point.tracking_identity != w.identity
+                or not (point.tracking_identity == w.identity
+                        or w.key != "DOWN" and point.static_arrival_identity == w.identity
+                        and w.static_reference is not None and w.static_failure is None
+                        and w.static_frames >= 3)
                 or point.variant_anchor or w.source.variant_anchor
                 or point.geometry != w.first.geometry or point.slot != w.first.slot
                 or point.levels != w.first.levels
@@ -553,7 +579,7 @@ class Route:
         else:
             self.adjacency_outcome = "unverified"
 
-    def step(self, ob, *, tracking=None):
+    def step(self, ob, *, tracking=None, candidate_identity=None):
         guard(self.finished_reason is None, "route already finished")
         self.variant_authorized = False
         self.adjacency_unverified = False
@@ -589,6 +615,14 @@ class Route:
             point = replace(point, adjacent_below=None, adjacent_two_below=None)
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
+        w = self._arrow_witness
+        if (action not in (None, "DOWN") and w is not None and w.horizontal
+                and w.static_reference is not None and candidate_identity is not None
+                and candidate_identity == w.identity and point.tracking_identity is None
+                and w.static_failure is None and w.static_frames >= 3 and stationary
+                and not point.variant_anchor and not w.source.variant_anchor):
+            point = replace(point, static_arrival_identity=candidate_identity,
+                            static_arrival_rows=w.horizontal_rows)
         link = self._arrival_link(point)
         # Reuse of an old track after an arrow is never a new selection.
         # The old pixels may remain during animation, but metadata must not
@@ -707,6 +741,14 @@ class Route:
                   f"unexpected difficulty after {action}: expected {expected}, got {point.slot}")
             guard(self.last.levels == point.levels,
                   "song or level list changed during difficulty movement; level list differs")
+            if (w is not None and w.horizontal and w.static_reference is not None
+                    and candidate_identity is not None and candidate_identity == w.identity
+                    and (w.static_failure is not None or not w.valid)):
+                moving_proof = (point.tracking_identity == w.identity and w.valid
+                                and (w.static_frames < 2 or w.source.sig.same_song(w.first.sig)))
+                if not moving_proof:
+                    w.link_reason = "stationary_arrival_lost"
+                    raise Halt("stationary arrival proof lost: " + (w.static_failure or "destination continuity lost"))
             direct = same_song = self.last.sig.same_song(point.sig)
             tracked = (self.last.tracking_identity != point.tracking_identity
                        and (self.last.tracking_identity is not None or
@@ -722,7 +764,9 @@ class Route:
                     self._arrow_witness.link_reason = "final_track_or_rows_unverified"
                 self._arrow_witness.decision = dict(
                     direct=bool(direct), tracked=bool(same_song) if tracked and not direct else None,
-                    tracked_eligible=bool(tracked), bridge=bridged)
+                    tracked_eligible=bool(tracked), bridge=bridged,
+                    stationary_bridge=bool(bridged and point.static_arrival_identity is not None),
+                    stationary_failure=w.static_failure if w else None)
             same_song = same_song or bridged
             self._lineage_complete &= bridged and not (self.last.variant_anchor or point.variant_anchor)
             crossing = self._crossing_anchors(point, action)
@@ -776,6 +820,8 @@ class Route:
         self._arrow_witness = None
         if point.tracking_identity is not None:
             self._used_tracking_identities.append(point.tracking_identity)
+        if point.static_arrival_identity is not None:
+            self._used_tracking_identities.append(point.static_arrival_identity)
         self._last_titles_stationary = stationary
         if key is None:
             self.finished_reason = "count_limit"
@@ -1014,7 +1060,7 @@ class Walk:
             self._initial_continuity = False
 
     def frame(self, ob, *, generation, sequence, timestamp, save, tap, now=None, tracking=None,
-              checkpoint=False):
+              checkpoint=False, candidate_identity=None):
         now = self.clock() if now is None else now
         if not self.check(now):
             return
@@ -1139,7 +1185,8 @@ class Walk:
             try:
                 if self.route._arrow_witness is not None:
                     self.route._arrow_witness.settled_at = timestamp
-                result = self.route.step(ob, tracking=tracking if ob.kind == "song" else None)
+                result = self.route.step(ob, tracking=tracking if ob.kind == "song" else None,
+                                         candidate_identity=candidate_identity)
             finally:
                 outcome = self.route.adjacency_outcome
                 if outcome != "not_applicable" and outcome != self._row_logged:
