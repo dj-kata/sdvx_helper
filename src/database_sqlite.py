@@ -71,6 +71,10 @@ class SQLiteDatabase:
             logger.error(f"SQL実行エラー: {sql} | {e}")
             raise
 
+    @property
+    def in_transaction(self) -> bool:
+        return self._conn.in_transaction
+
     def commit(self):
         self._conn.commit()
 

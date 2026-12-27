@@ -10,6 +10,7 @@ import json
 import math
 import os
 import pickle
+import sqlite3
 import threading
 import traceback
 from io import BytesIO
@@ -345,15 +346,31 @@ class ResultDatabase:
             "bestexscore": result.bestexscore,
             "image_path": getattr(result, "image_path", None),
         }
-        self.db.insert_personal_result(data)
-        if commit:
-            self.db.commit()
-
-        # 追加した行の ID を取得してセット
-        last_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
-        result.id = last_id
-
         with self._mobile_api_lock:
+            if commit and self.db.in_transaction:
+                # A batch import owns its uncommitted rows. Do not commit or
+                # roll back that transaction from an unrelated live result.
+                raise sqlite3.OperationalError("Another result transaction is active")
+            try:
+                self.db.insert_personal_result(data)
+                # Get the inserted ID before commit, so failure here can
+                # roll back the row as well as a failed commit.
+                last_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                if commit:
+                    self.db.commit()
+            except Exception:
+                if commit:
+                    # SQLite may retain a pending INSERT after COMMIT
+                    # returns SQLITE_BUSY. Never let the next result retry
+                    # implicitly commit both attempts. Batch callers retain
+                    # ownership of their transaction and rollback policy.
+                    try:
+                        self.db.rollback()
+                    except Exception:
+                        logger.exception("Result transaction rollback failed")
+                raise
+            result.id = last_id
+
             # メモリキャッシュ更新
             self.results.append(result)
             self._add_to_result_index(result)
@@ -432,7 +449,8 @@ class ResultDatabase:
 
     def commit(self):
         """SQLite の変更を確定する。"""
-        self.db.commit()
+        with self._mobile_api_lock:
+            self.db.commit()
 
     # ─── 永続化 ───────────────────────────────────────────────────────────────
 
