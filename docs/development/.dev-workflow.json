@@ -1,19 +1,29 @@
 {
   "files": {
-    "README.md": "95fa93d1c55ab3a86161d18e1835c1ee27e5aef6166ab7c5bcf75ecb491c36ca",
+    "README.md": "10796f857bcc673f3a44a53feba1c3a447e5af8debbd94119172b9501982cf48",
+    "documentation.md": "666da161fef8fc26a25f63da6c21b49af766281e94490feeca00a3851851d8e3",
     "handoff.md": "a8073c975cffa94c4f4d996cc106a141d0c17f2f4b14ff49360e8a309514e4db",
     "issue-workflow.md": "8c31b16857b8a8f83afc1ba6a650ae73ba319a54777ad7568970cc9429226581",
-    "templates/final-report.md": "dc1cbce5b8084f54335fda898f7eac04143e421d61f9314bc6a5601f7508eca0",
-    "templates/handoff.md": "fe103e1f938b9ee5e78cfdff5e94305b6152ee1d915258433b26c1b3157d1779",
+    "pitfalls.md": "0cb9799e8e40e9efa0072bd6297af2432b32a1d3a85f6ad96e27b35d39aab1bc",
+    "review.md": "afb85c8ea519c44baeb656cec6c54fd9f9915660494d1deaad3dfa5f461f46d8",
+    "templates/adr.md": "868e2c4070bf910d135513dab450522f2591eb3c1b2e45c0cd1e0368760fabc5",
+    "templates/final-report.md": "42ad91f318e9650002d80ca6e6fe7ee4fe6258447ad22decd885f636836d0f30",
+    "templates/handoff.md": "6540f8c95e48bfb668b56853bb4032b21a73a15ced6de7737567fbbd6f1069a3",
     "templates/parent-issue.md": "03e9c31baa8a2f81b1cc18a8742d1dc825986f8f5e55efba7a9448f7f6789d34",
-    "templates/progress-report.md": "6a0d7c396d28e632ccbee3912be492ea337c3aed21e7a4a0f301306679971803",
-    "templates/pull-request.md": "db4f01742a860bf4e6d207cdb93d62505a50bbc82c9f36f55591cccd64b515c6",
-    "templates/review.md": "12dc507fc263c7d28a7567eedbc4eb135bddcd475818815b6b7fd33dd7322d3c",
-    "templates/task-issue.md": "7d27ddc982416d0f71fce0c55ae712c097ca08249b68070dbfd2b9342e4f169c"
+    "templates/pitfalls.md": "1d38e2e6eb16381106c3b8779096ba985fa92e0d3e58473af41ad373e5a88b59",
+    "templates/playbook.md": "a2d2fc8eb30733e962b506587c62f2af1f1e74436fab7890dd448a739079d177",
+    "templates/progress-report.md": "c1e2302904466705df40dddec339736265717958d28fd44070c19d8bcb816cda",
+    "templates/pull-request.md": "db83bcbdb3c03f48f6df0eb9365e01ef319732d6542de90420e76c26d1769326",
+    "templates/review.md": "98f8277e44ee5c919f93ac93a415de59798ede9db6884e9f309da8337b55d25a",
+    "templates/runbook.md": "f651ffa964db52c194818d51f0a7fad3ad7c7f09452c1ce1c4fa98f3c7fa66d8",
+    "templates/specification.md": "f4b4af368962735c91c6791e116df939965f54bb2bbb94ecbc5ba5e77a0237ba",
+    "templates/task-issue.md": "7d27ddc982416d0f71fce0c55ae712c097ca08249b68070dbfd2b9342e4f169c",
+    "templates/verification-report.md": "afd63ff4ee1d369682b6ed1f0a3d98862cba8e76c4e0507cd91569884b3325ba",
+    "verification.md": "ee8d40bf3816f4a706b86ce65838463cc0e9adbb35c499a6dc01e29f5cde5bae"
   },
   "schema_version": 1,
-  "source_commit": "2efd7e5d073436296b3ddc96cafee1a22d56e10d",
+  "source_commit": "07751d4627079d96867e838e19c80081586284a7",
   "source_repository": "dj-kata/dev-workflow",
   "status": "stable",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

@@ -44,3 +44,12 @@ v1の機能は全て網羅したい。
 開始時に [同梱の入口](docs/development/README.md) を読み、必要な規約だけを参照する。
 正本は dj-kata/dev-workflow。適用版と元コミットは [管理情報](docs/development/.dev-workflow.json) で確認する。
 外部最新版を無断適用しない。改善は管理元へ提案し、固有の補足は本ファイルに置く。
+
+|作業|必要な参照先|
+|---|---|
+|Issue・PR管理 / 交代|[進捗](docs/development/issue-workflow.md) / [引き継ぎ](docs/development/handoff.md)|
+|検証報告 / 指摘対応|[根拠と結果](docs/development/verification.md) / [レビュー](docs/development/review.md)|
+|画像認識変更 / 失敗調査|[Playbook](engineering/playbooks/modify-recognition.md) / [固有事例](engineering/pitfalls.md)|
+|自動収集の実機試験（PR #75 限定）|[Runbook](engineering/runbooks/select-collection-test.md)|
+
+固有の詳細は[開発索引](engineering/README.md)から選ぶ。
