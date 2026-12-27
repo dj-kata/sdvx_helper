@@ -98,6 +98,35 @@ class MovementTrace:
     def _frame_token(self, sequence, at):
         return dict(sequence=sequence, at=at, ms=round((at-self.w.at)*1000))
 
+    def _token(self, token):
+        return (self._frame_token(*token)
+                if token is not None and None not in token else None)
+
+    def _quality(self):
+        w = self.w
+        return dict(state=getattr(w,"quality_state","not_evaluated"),
+                    first_arrival=self._token(getattr(w,"quality_arrival_time",None)),
+                    refined_candidate=self._token(getattr(w,"quality_refined_time",None)),
+                    ready_at=w.settled_at if getattr(w,"quality_point",None) is not None
+                             and w.decision is not None else None,
+                    stability_frames=w.static_frames)
+
+    def _final_pane_matches(self):
+        # Numeric booleans only. The already-saved/checked endpoint and the
+        # validated final pre-key frame are independent comparison origins.
+        w = self.w
+        current = getattr(self._last_ob,"sig",None)
+        if not isinstance(current,cap.Signature) or w.key == "DOWN":
+            return None
+        def compare(point):
+            sig = getattr(point,"sig",None)
+            if not isinstance(sig,cap.Signature):
+                return None
+            return {name: bool(cap.text_matches(x,y))
+                    for name,x,y in zip(("left_title","artist","right_title"),
+                                        sig.titles,current.titles,strict=True)}
+        return dict(pre_send=compare(w.source), saved_or_checked=compare(getattr(w,"endpoint_source",None)))
+
     def _note(self, stage, sample, ob):
         if self.archive is not None:
             self.archive.note(stage, sample, ob)
@@ -123,7 +152,9 @@ class MovementTrace:
         self.emit("source", sequence=w.sequence, at=w.at, slot=s.slot, levels=s.levels,
                   selected=s.row_stable, above=s.adjacent_above is not None,
                   below=s.adjacent_below is not None, two_below=s.adjacent_two_below is not None,
-                  pane_states=pane_summary(w.source_panes,w.generation))
+                  pane_states=pane_summary(w.source_panes,w.generation),
+                  saved_or_checked_frame=self._token(getattr(w,"endpoint_source_time",None)),
+                  last_confirmed_frame=self._token(getattr(w,"confirmed_time",None)))
 
     def observe(self, sample, ob, track, rejected, elapsed, *, rejection_code=None):
         w = self.w
@@ -249,6 +280,7 @@ class MovementTrace:
                          for p in trace.panes] if trace else None,
                   link=w.link_reason, valid=w.valid, conflict=w.conflict, skip=w.skip,
                   stationary_frames=w.static_frames, stationary_failure=w.static_failure,
+                  quality=self._quality(),
                   displacement=w.jackets.as_dict() if w.jackets is not None else None,
                   horizontal_intervals=w.horizontal_intervals.diagnostic() if w.horizontal_intervals else None,
                   stationary_failure_detail=detail if first_failure else None,
@@ -313,4 +345,7 @@ class MovementTrace:
                                         if w.horizontal_intervals is not None else None),
                   stationary_frames=w.static_frames, stationary_failure=w.static_failure,
                   stationary_failure_detail=w.static_failure_detail,
+                  quality=self._quality(), final_pane_matches=self._final_pane_matches(),
+                  saved_or_checked_frame=self._token(getattr(w,"endpoint_source_time",None)),
+                  last_confirmed_frame=self._token(getattr(w,"confirmed_time",None)),
                   pane_comparison=w.pane_comparison.diagnostic() if w.pane_comparison else None)

@@ -819,12 +819,22 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         # The first frame used by a new destination tracker binds
                         # to that tracker only, not a previously consumed ID.
                         arrival_identity = selection_track.identity if selection_track is not None else None
-                        walk.route.observe_arrival(ob,generation=sample.generation,
+                        quality_change = walk.route.observe_arrival(ob,generation=sample.generation,
                                                    sequence=sample.sequence,at=sample.at,
                                                    after=walk._after,identity=arrival_identity,
                                                    origin=selection_track is not None
                                                           and selection_track.reference is ob)
                         witness = walk.route._arrow_witness
+                        if quality_change == "quality_refined":
+                            # Only the operation's separately proved artwork
+                            # refinement opens a fresh quality stability window.
+                            guard(selection_track is not None and initial is None
+                                  and selection_track.identity == witness.identity,
+                                  "refined destination lost original arrival identity")
+                            selection_track = InitialSelection(ob,sample)
+                            selection_track.identity = witness.identity
+                            active_track = selection_track
+                            walk.restart_stationary_window(selection_track.identity)
                         switching = (witness is not None and not witness.arrived
                                      and (witness.key == "DOWN" or ob.kind != "song"))
                     if active_track is None:
@@ -1082,6 +1092,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             active_track.check_deadline(clock())
                         walk.route.before_arrow(key,last_ob,generation=final.generation,
                                                 sequence=final.sequence,at=final.at,temporal=temporal)
+                        if walk.last_confirmed is not None:
+                            walk.route._arrow_witness.confirmed_time = (
+                                walk.last_confirmed.sequence,walk.last_confirmed.at)
                         if active_track is not None:
                             snapshot = active_track.pane_snapshot
                             if (snapshot is not None and snapshot.sequence == final.sequence
@@ -1145,9 +1158,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     suppress_echo = (down_status in ("source_echo", "unverified", "mixed_titles",
                                                        "candidate", "arrival_expired")
                                      and selection_track is None and ob.kind == "song")
-                    initial_frame = (ob if not suppress_echo and (original_position or (evidence and evidence.continuous))
+                    quality_wait = bool(walk.route._arrow_witness is not None
+                                        and walk.route._arrow_witness.quality_state == "pending")
+                    initial_frame = (ob if not quality_wait and not suppress_echo and (original_position or (evidence and evidence.continuous))
                                      else replace(ob, kind="unknown",
-                                                  reason="waiting for verified destination" if suppress_echo else
+                                                  reason="unconfirmed destination image quality" if quality_wait else
+                                                  "waiting for verified destination" if suppress_echo else
                                                   "initial title motion; waiting for verified position"))
                     op_before = operations.number
                     timing.mark("walk_start")

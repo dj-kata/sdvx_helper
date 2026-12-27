@@ -182,6 +182,17 @@ class _ArrowWitness:
     passive_panes: object | None = None
     pane_comparison: object | None = None
     static_frames: int = 0
+    # The first arrival remains immutable. A separately proved refinement
+    # can replace only the *saving* reference within this arrow, once.
+    quality_source: object | None = None
+    quality_reference: object | None = None
+    quality_point: Point | None = None
+    quality_state: str = "not_evaluated"
+    quality_arrival_time: tuple | None = None
+    quality_refined_time: tuple | None = None
+    endpoint_source: Point | None = None
+    endpoint_source_time: tuple | None = None
+    confirmed_time: tuple | None = None
     passive_state: str | None = None
     down_token: tuple | None = None
     down_status: str | None = None
@@ -217,6 +228,8 @@ class Confirmed:
     levels: tuple
     status: str
     path: Path | None = None
+    sequence: int | None = None
+    at: float | None = None
 
     @property
     def name(self):
@@ -258,6 +271,7 @@ class Route:
         self._arrow_witness = None
         self._lineage_complete = False
         self._arrival_conflict = False
+        self.last_checked_frame = None
 
     def _point(self, ob):
         guard(ob.kind == "song" and ob.geometry is not None and ob.sig is not None
@@ -361,7 +375,12 @@ class Route:
                          row_stable=bool(old.row_stable and art and art(getattr(ob.sig,"row",None))),
                          tracking_identity=old.tracking_identity)
         self._arrow_witness = _ArrowWitness(key,source,generation,sequence,at,
-                                            valid=bool(temporal))
+                                            valid=bool(temporal),
+                                            endpoint_source=old,
+                                            endpoint_source_time=self.last_checked_frame)
+        if key != "DOWN" and not old.variant_anchor and ob.parts is not None:
+            from tools.select_collection_quality import center
+            self._arrow_witness.quality_source = center(ob)
 
     def break_horizontal_echo_history(self):
         w = self._arrow_witness
@@ -621,6 +640,46 @@ class Route:
                         intervals.observe(echo, sequence, at, self._compare_row,
                                           destination=False)
         if w.arrived:
+            if w.key != "DOWN" and w.quality_reference is not None and w.quality_point is None:
+                from tools.select_collection_quality import same_quality_pixels, refinement_proven
+                from tools.select_collection_start import stationary_arrival_failure
+                ref = w.quality_reference
+                current_origin = (previous_at is not None and 0 < at-previous_at <= .40
+                                  and identity is not None and identity == w.identity and w.valid
+                                  and w.static_failure is None
+                                  and (w.horizontal_intervals is None
+                                       or w.horizontal_intervals.echo_conflict is None))
+                if same_quality_pixels(ref, ob):
+                    if w.quality_state == "pending":
+                        reason = (stationary_arrival_failure(ref, ob, w.horizontal_rows,
+                                                            validated_reference=True)
+                                  if current_origin else "quality_continuity_lost")
+                        if reason:
+                            w.quality_state = "rejected"
+                            w.link_reason = "quality_continuity_lost"
+                            raise Halt("unconfirmed destination image quality: " + reason)
+                        # No credit from the coarse reference, even if held.
+                        return
+                else:
+                    # New detailed pixels may only replace the *saving*
+                    # reference when independently related to the timely
+                    # first arrival. No new movement link or time deadline.
+                    endpoint = w.endpoint_source
+                    direct = bool(endpoint is not None and endpoint.sig.same_song(ref.sig)
+                                  and ob.sig is not None and endpoint.sig.same_song(ob.sig))
+                    if (current_origin and w.horizontal_rows and (w.horizontal or direct)
+                            and refinement_proven(ref,ob,w.quality_source,w.horizontal_rows)):
+                        w.quality_point = Point.from_observation(ob)
+                        w.quality_state = "refined"
+                        w.quality_refined_time = (sequence,at)
+                        w.static_reference = ob
+                        w.static_reference_time = (sequence,at)
+                        w.static_frames = 1
+                        return "quality_refined"
+                    if w.quality_state == "pending":
+                        w.quality_state = "rejected"
+                        w.link_reason = "quality_refinement_unverified"
+                        raise Halt("unconfirmed destination image quality: refinement not proven")
             if w.static_reference is not None and w.static_failure is None:
                 from tools.select_collection_start import stationary_arrival_failure
                 if previous_at is None or at-previous_at > .40:
@@ -635,7 +694,7 @@ class Route:
                     w.static_frames += 1
             if w.first is None or not w.valid:
                 return
-            first = w.first
+            first = w.quality_point or w.first
             w.valid &= bool(identity is not None and identity == w.identity
                             and ob.kind=="song" and ob.sig is not None
                             and ob.geometry==first.geometry and ob.slot==first.slot
@@ -715,7 +774,14 @@ class Route:
                              "readable_source_echo_conflict" if echo_conflict else
                              "transition_text_unverified" if not text_match else
                              "no_matching_neighbor" if not w.horizontal_rows else "linked")
-            if w.valid and w.horizontal and ob.parts is not None:
+            if w.valid and ob.parts is not None and not w.source.variant_anchor:
+                from tools.select_collection_quality import center,detail_refinement
+                w.quality_reference = ob
+                w.quality_arrival_time = (sequence,at)
+                w.quality_state = ("pending" if detail_refinement(center(ob),w.quality_source)
+                                   else "ordinary")
+            if (w.valid and w.horizontal and ob.parts is not None
+                    and w.quality_state != "pending"):
                 from tools.select_collection_start import stationary_arrival_failure
                 w.static_reference = ob
                 w.static_reference_time = sequence, at
@@ -725,22 +791,23 @@ class Route:
 
     def _arrival_link(self, point):
         w = self._arrow_witness
-        if (w is None or not w.valid or not w.arrived or w.first is None or w.identity is None
+        basis = (w.quality_point or w.first) if w is not None else None
+        if (w is None or not w.valid or not w.arrived or basis is None or w.identity is None
                 or not (point.tracking_identity == w.identity
                         or w.key != "DOWN" and point.static_arrival_identity == w.identity
                         and w.static_reference is not None and w.static_failure is None
                         and w.static_frames >= 3)
                 or point.variant_anchor or w.source.variant_anchor
-                or point.geometry != w.first.geometry or point.slot != w.first.slot
-                or point.levels != w.first.levels
-                or not _nontext_support(w.first.sig,point.sig)):
+                or point.geometry != basis.geometry or point.slot != basis.slot
+                or point.levels != basis.levels
+                or not _nontext_support(basis.sig,point.sig)):
             return None
         # The same new track was independently ready at Route.step. A
         # selected row witness and its upper neighbor must also survive from
         # their first frame through the current actual crop for DOWN.
         if w.key != "DOWN":
             if not w.horizontal_rows or not all(
-                    getattr(w.first,name).same_position(getattr(point,name))
+                    getattr(basis,name).same_position(getattr(point,name))
                     for name in w.horizontal_rows):
                 return None
         if w.key == "DOWN":
@@ -871,7 +938,14 @@ class Route:
         if self.last is not None:
             guard(point.geometry == self.last.geometry, "input geometry changed")
         w = self._arrow_witness
-        if (action not in (None, "DOWN") and w is not None and w.horizontal
+        if action not in (None, "DOWN") and w is not None:
+            guard(w.quality_state not in ("pending","rejected"),
+                  "unconfirmed destination image quality")
+            if w.quality_point is not None:
+                guard(w.valid and w.static_failure is None and w.static_frames >= 3
+                      and stationary and candidate_identity == w.identity,
+                      "refined destination image quality not independently stable")
+        if (action not in (None, "DOWN") and w is not None and (w.horizontal or w.quality_point is not None)
                 and w.static_reference is not None and candidate_identity is not None
                 and candidate_identity == w.identity and point.tracking_identity is None
                 and w.static_failure is None and w.static_frames >= 3 and stationary
@@ -1492,6 +1566,7 @@ class Walk:
             if result is None:
                 return
             self._waiting_reference = False
+            self.route.last_checked_frame = (sequence,timestamp)
             saving, key = result
             if self.route.adjacency_unverified:
                 self.adjacency_warnings += 1
@@ -1507,7 +1582,7 @@ class Walk:
                 self.saved += int(status == "saved")
                 self.duplicates += int(status == "duplicate")
                 self.last_confirmed = Confirmed(len(self.route.starts), ob.slot,
-                                                tuple(ob.levels), status, path)
+                                                tuple(ob.levels), status, path, sequence, timestamp)
                 self.log(f"[{status.upper()}] song={self.songs}, slot={SLOTS[ob.slot]}")
             if self.done:  # Callback may explicitly request a stop.
                 return
