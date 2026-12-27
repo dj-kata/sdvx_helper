@@ -452,7 +452,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 guard(sample is not None, "disconnected at save checkpoint; no arrow")
                 guard(_sender_fresh(sample, poll_end) and _sender_fresh(sample, now),
                       "stale save checkpoint; no arrow")
-                guard(sample.generation == arm_generation and (phase != "boundary" or sample.at <= walk._after),
+                guard(sample.generation == arm_generation
+                      and (phase in ("lookahead", "drain") or sample.at <= walk._after),
                       "save checkpoint generation/time changed")
                 guard((sample.generation, sample.sequence) != last_token,
                       "cached save checkpoint; no arrow")
@@ -683,7 +684,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         if bridge:
                             checkpoint()
                             frame, start, end, _ = checkpoints[-1]
-                            if (_sender_fresh(frame, end) and frame.at < end
+                            # If either panel has changed since the pinned
+                            # reference, budget for full recognition even on
+                            # immediate delivery. This only schedules work.
+                            changed = any(current.parts[k] != active_track.reference.parts[k]
+                                          for k in ("levels", "difficulty"))
+                            if (_sender_fresh(frame, end) and (frame.at < end or changed)
                                     and frame.generation == arm_generation and type(frame.sequence) is int
                                     and frame.sequence > sample.sequence
                                     and frame.at > sample.at):
@@ -702,7 +708,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 status = result[0] if isinstance(result, tuple) else result
                                 timing.current["record"] = status if status in ("saved", "duplicate") else "invalid"
                         if bridge and clock() - end >= .05:
-                            checkpoint()
+                            # After the parallel check joins, only this frame
+                            # remains. Process it and poll immediately. Time
+                            # spent joining is not a second queued analysis.
+                            checkpoint(phase="parallel" if in_flight is not None else "boundary")
                         return result
 
                     def pre_send_poll(previous):
