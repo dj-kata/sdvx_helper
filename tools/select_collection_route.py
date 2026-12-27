@@ -188,6 +188,9 @@ class _ArrowWitness:
     jackets: object | None = None
     jacket_continuous: bool = False
     jacket_first_sequence: int | None = None
+    # First observed but uncorroborated departure from a retained distinct
+    # list. This is diagnostic/negative evidence, not an arrival or tracker.
+    down_provisional: dict | None = None
 
     def record_static_failure(self, reason, ob, sequence, at):
         """Retain the actual first failed stationary comparison, not a later rejection."""
@@ -454,6 +457,7 @@ class Route:
                                      for k in ("same_above","same_below","same_two_below")))
         echo = ((same_semantics and j.outcome == "source_echo") or layout or source_match) and not neighbor_conflict
         skip = rows["two_below"] == rows["skip_above"] == "match"
+        considered_destination = False
         if w.skip is None and (j.outcome == "skip_or_competing" or skip and not (
                 echo and source_match and j.outcome == "fallback" and not w.arrived)):
             # Text-pair result is preserved for the old diagnostic contract;
@@ -473,6 +477,7 @@ class Route:
         elif echo and not w.arrived:
             w.down_status = "source_echo"
         else:
+            considered_destination = True
             source_row = self._compare_row(selected, current, tracked=True)
             independent_departure = (not same_semantics
                                      or getattr(source.sig,"different_song",lambda _: False)(ob.sig))
@@ -505,13 +510,45 @@ class Route:
                 # chart. Do not bind the mixed frame as the new selection;
                 # keep the original arrival and operation deadlines.
                 mixed = self._mixed_down_titles(source.sig, ob.sig)
-                w.down_status = "mixed_titles" if mixed else "destination"
+                if mixed:
+                    w.down_status = "mixed_titles"
+                elif (not passive and not w.arrived and j.distinct
+                      and j.outcome == "unknown"
+                      and rows["expected"] != "match"
+                      and j.pairs["expected"]["art_state"] != "match"):
+                    # A complete distinct source list is available, yet the
+                    # expected newcomer itself is not corroborated. Changed
+                    # levels/titles or the other neighbors can be early
+                    # switch evidence, not a coherent five-crop reference.
+                    # This is distinct from genuinely unavailable/ambiguous
+                    # source rows, which retain the strict fallback above.
+                    w.down_status = "candidate"
+                    if w.down_provisional is None:
+                        w.down_provisional = dict(
+                            sequence=sequence, at=at,
+                            ms=round((at-w.at)*1000),
+                            reason="expected newcomer uncorroborated",
+                            displacement=j.outcome,
+                            expected_art=j.pairs["expected"]["art_state"],
+                            expected_text=rows["expected"])
+                else:
+                    w.down_status = "destination"
             elif passive and candidate:
                 w.down_status = "candidate"
-            if w.rows is None and w.down_status in ("destination", "contradiction"):
-                w.rows = rows
         if w.jacket_first_sequence is not None and j.outcome != "one_row":
             w.jacket_continuous = False
+        if (not passive and not w.arrived and w.down_provisional is not None
+                and at-w.at > .40 and w.skip is None and w.conflict is None):
+            # Do not rescue an uncorroborated earlier candidate by allowing
+            # a late direct/fallback match. The first eligible arrival must
+            # have occurred within the original pre-key witness window.
+            # Preserve a same-frame mixed-title veto in the diagnostics.
+            if w.down_status != "mixed_titles":
+                w.down_status = "arrival_expired"
+            w.link_reason = "arrival_expired"
+        if (considered_destination and w.rows is None
+                and w.down_status in ("destination", "contradiction")):
+            w.rows = rows
         if passive:
             # Passive mode never binds a candidate or creates a route link.
             if w.down_status == "destination":
@@ -542,6 +579,9 @@ class Route:
         if w.key == "DOWN":
             status = self.prepare_down_arrival(ob, generation=generation, sequence=sequence,
                                                at=at, after=after)
+            if (w.down_provisional is not None and not w.arrived
+                    and w.link_reason == "arrival_expired"):
+                raise Halt("destination arrival expired after uncorroborated DOWN transition")
             if status != "destination" and not w.arrived:
                 return
             if status == "destination" and not w.arrived and w.jackets is not None and w.jackets.outcome == "one_row":
@@ -888,6 +928,18 @@ class Route:
                 if self._arrival_conflict or (self._arrow_witness and self._arrow_witness.conflict is not None):
                     self.adjacency_outcome = "contradiction"
                     raise Halt("song change uncertain; first and final row evidence conflict")
+                if w is not None and w.down_provisional is not None:
+                    # The driver skips stability credit for provisional
+                    # frames. Defend the save gate as well: the ordinary
+                    # late/direct fallback cannot bypass a missing or lost
+                    # independent timely reference after a deferred departure.
+                    if not w.arrived and w.link_reason != "arrival_expired":
+                        self.adjacency_outcome = "unverified"
+                        return None
+                    guard(w.link_reason != "arrival_expired" and w.valid
+                          and w.first is not None and w.identity is not None
+                          and candidate_identity == w.identity,
+                          "destination reference unestablished after provisional DOWN transition")
                 linked_row = bool(link and link.key=="DOWN" and link.rows
                                   and link.rows["expected"] == link.rows["above"] == "match"
                                   and self.adjacency_detail["expected"] == self.adjacency_detail["above"] == "match")
