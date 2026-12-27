@@ -432,6 +432,42 @@ def _shared_title_extent(a, b):
     return False
 
 
+def _broad_row_title(mask):
+    """A near-filled list pane can have a transient empty outer column."""
+    if not _ink(mask):
+        return False
+    _, xs = np.nonzero(mask > 20)
+    return bool(len(xs) and np.ptp(xs) >= .75*mask.shape[1])
+
+
+def _row_title_phase_overlap(a, b):
+    """Veto-only ambiguity: different phases of a near-filled title.
+
+    An apparent margin is not proof that the whole title is visible. Seek
+    a nonzero displacement with agreement over the entire shared visible
+    text extent, not a stationary prefix. Require broad ink in both panes
+    so ordinary complete short titles retain their independent veto.
+    This never supplies positive row identity.
+    """
+    if a.shape != b.shape or not (_broad_row_title(a) and _broad_row_title(b)):
+        return False
+    def trim(mask):
+        _, xs = np.nonzero(mask > 20)
+        return mask[:, xs.min():xs.max()+1], int(xs.min())
+    a, ax = trim(a)
+    b, bx = trim(b)
+    # As in _shared_title_extent, at least 64 columns of entire overlap
+    # must agree; unlike that helper, zero displacement is excluded.
+    for shift in range(64-b.shape[1], a.shape[1]-63):
+        if shift + ax == bx:
+            continue
+        left, right = max(shift, 0), min(a.shape[1], shift+b.shape[1])
+        x, y = a[:, left:right], b[:, left-shift:right-shift]
+        if _ink(x) and _ink(y) and _similar_text_position(x, y):
+            return True
+    return False
+
+
 def _adjacent_title_differs(a, b):
     if not (_ink(a) and _ink(b)) or text_matches(a, b):
         return False
@@ -475,6 +511,18 @@ class RowEvidence:
                 and mae(self.thumbnail, current.thumbnail) <= 8
                 and _thumbnail_correlation(self.thumbnail, current.thumbnail) >= .94)
 
+    def phase_overlap(self, current):
+        return (self.same_art(current)
+                and _row_title_phase_overlap(self.title, current.title))
+
+    def phase_step(self, current):
+        """Ambiguity from a fresh adjacent sample, not a source-row match."""
+        if not (self.same_art(current) and _broad_row_title(self.title)
+                and _broad_row_title(current.title)):
+            return False
+        from tools.select_collection_start import _position_shift
+        return _position_shift(self.title, current.title) == "unique"
+
     def compare_row(self, current, *, tracked=False, details=None):
         """Three-way comparison: same row, independent conflict, or unknown.
 
@@ -507,8 +555,14 @@ class RowEvidence:
         # A clipped title alone can show another part of the same string:
         # also require independent contrasting artwork and reject common
         # prefix/shifted overlap before calling it a conflict.
-        if (not clipped and _different_text(self.title, current.title)
-                or clipped and art_error >= 18 and art_correlation <= .88
+        if not clipped and _different_text(self.title, current.title):
+            if art_error <= 8 and art_correlation >= .94 and _row_title_phase_overlap(
+                    self.title, current.title):
+                if details is not None:
+                    details["phase_ambiguity"] = True
+                return "unverified"
+            return "contradiction"
+        if (clipped and art_error >= 18 and art_correlation <= .88
                 and _adjacent_title_differs(self.title, current.title)):
             return "contradiction"
         return "unverified"
