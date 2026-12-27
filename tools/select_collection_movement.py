@@ -116,6 +116,14 @@ class MovementTrace:
                           else "wrong_slot_or_levels")
             if status == "destination" and self.first_valid is None:
                 self.first_valid = frame
+        mixed_title_veto = None
+        if status == "mixed_titles" and ob.sig is not None:
+            compare = getattr(s.sig, "mixed_fixed_titles", None)
+            relation = compare(ob.sig, source_panes=w.source_panes) if compare else ()
+            if relation:
+                mixed_title_veto = dict(left=relation[0], right=relation[1],
+                    source_right_status_separated=getattr(s.sig, "mixed_veto_right", None) is not None,
+                    current_right_status_separated=getattr(ob.sig, "mixed_veto_right", None) is not None)
         trace = track.evaluated_trace if track is not None else None
         diff = None
         detail = w.static_failure_detail
@@ -138,6 +146,7 @@ class MovementTrace:
                   horizontal_intervals=w.horizontal_intervals.diagnostic() if w.horizontal_intervals else None,
                   stationary_failure_detail=detail if first_failure else None,
                   pane_comparison=w.pane_comparison.diagnostic() if w.pane_comparison else None,
+                  mixed_title_veto=mixed_title_veto,
                   pane_states=pane_summary(track.pane_snapshot if track is not None else w.passive_panes,
                                            w.generation))
 

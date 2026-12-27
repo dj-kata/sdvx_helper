@@ -137,7 +137,7 @@ def _detached_right_badge(image):
     return boxes[0] if len(boxes) == 1 else None
 
 
-def _clipped_green_status(image):
+def _clipped_green_status_evidence(image, *, collect_veto=False):
     """Find a partially cropped, detached green UI field on the outer edge.
 
     Unlike a closed badge, the right boundary is not visible. Require
@@ -153,14 +153,14 @@ def _clipped_green_status(image):
     chromatic = (green > 60) & (green-red > 15) & (green-blue > 15)
     ys, xs = np.nonzero(chromatic)
     if not len(xs):
-        return None
+        return None, None
     left, right, top, bottom = int(xs.min()), int(xs.max())+1, int(ys.min()), int(ys.max())+1
     w, h = right-left, bottom-top
     # A terminal glyph without an actual clipped field is not this case.
     if (right != width or not height*.22 <= h <= height*.45
             or not height <= w <= 2.7*height or w/h < 3
             or left < 3*height):
-        return None
+        return None, None
     ink = chromatic[top:bottom, left:right]
     columns = ink.mean(axis=0)
     if (not .20 <= ink.mean() <= .82
@@ -170,7 +170,7 @@ def _clipped_green_status(image):
             or np.median(np.count_nonzero(ink[:, 1:] != ink[:, :-1], axis=1)) < 4
             or np.count_nonzero(columns < .4) < w/8
             or np.count_nonzero(columns > .6) < w/8):
-        return None
+        return None, None
 
     # Compare against the local strip immediately left of the backing. The
     # whole row can be shaded, so absolute darkness does not identify a box.
@@ -182,10 +182,10 @@ def _clipped_green_status(image):
     pane_top, pane_bottom = TITLE_BOXES[2][1][1], TITLE_BOXES[2][1][3]
     if (bright[pane_top:pane_bottom, left-gap:left].any()
             or (bright & ~chromatic)[pane_top:pane_bottom, left:right].any()):
-        return None
+        return None, None
     main_y, main_x = np.nonzero(bright[pane_top:pane_bottom, :left-gap])
     if len(main_x) < 24 or int(np.ptp(main_y))+1 < max(8, h/.82):
-        return None
+        return None, None
 
     # Real field shading extends through the inter-glyph background, has a
     # detectable step at its left side, and is not merely the title's normal
@@ -195,44 +195,72 @@ def _clipped_green_status(image):
     if (backing[~ink].mean() < .60
             or dark[top:bottom, left:left+margin//2].mean() < .35
             or dark[top:bottom, left-gap:left-margin].mean() > .15):
-        return None
-    upper = dark[max(0, top-margin):top, left:right]
-    lower = dark[bottom:min(height, bottom+margin), left:right]
-    if ((top > 0 and upper.mean(axis=1).max() < .85)
-            or (bottom < height and lower.mean(axis=1).max() < .85)):
-        return None
-    # A permanent dark column is not sufficient proof of a separate field.
-    # Where there is enough visible room, the backing must end vertically.
-    if ((top > margin and upper.mean(axis=1).min() > .25)
-            or (height-bottom > margin and lower.mean(axis=1).min() > .25)):
-        return None
+        return None, None
+    def vertical_support(shading):
+        upper = shading[max(0, top-margin):top, left:right]
+        lower = shading[bottom:min(height, bottom+margin), left:right]
+        # A permanent dark column is not sufficient proof of a separate
+        # field. The backing must end vertically where enough is visible.
+        return (not (top > 0 and upper.mean(axis=1).max() < .85)
+                and not (bottom < height and lower.mean(axis=1).max() < .85)
+                and not (top > margin and upper.mean(axis=1).min() > .25)
+                and not (height-bottom > margin and lower.mean(axis=1).min() > .25))
 
-    return (left, max(0, top-margin), right, min(height, bottom+margin))
+    box = (left, max(0, top-margin), right, min(height, bottom+margin))
+    if not vertical_support(dark):
+        # The band itself, its left step and spacing already passed strict
+        # contrast/geometry. An additive dark-level shift can preserve local
+        # contrast in the adjoining shallow margins but change the relative
+        # contrast ratio. Allow the existing absolute contrast floor to
+        # corroborate those margins ONLY for negative mixed-title evidence.
+        # Never use this alternate mask for a position/identity/route permit,
+        # and still demand the same boundary/termination geometry.
+        if not collect_veto or not vertical_support(background-gray >= 5):
+            return None, None
+        return None, box
+
+    return box, None
+
+
+def _clipped_green_status(image, *, veto_only=False):
+    strict, alternative = _clipped_green_status_evidence(image, collect_veto=veto_only)
+    return strict if strict is not None else alternative
+
+
+def _right_title_masks(image, *, clipped_status=True, collect_veto=False):
+    detached = _detached_right_badge(image)
+    veto_box = None
+    if detached is None and clipped_status:
+        detached, veto_box = _clipped_green_status_evidence(image, collect_veto=collect_veto)
+
+    def masked(box):
+        result = image
+        if box is not None:
+            result = image.copy()
+            # Suppress only the independently established UI field before
+            # interpolation. Saved pixels are never modified.
+            result.paste((0, 0, 0), box)
+        return _text_mask(result.crop(TITLE_BOXES[2][1]), (404, 15))
+
+    return masked(detached), (masked(veto_box) if veto_box is not None else None)
 
 
 def _right_title_mask(image, *, clipped_status=True):
-    detached = _detached_right_badge(image)
-    if detached is None and clipped_status:
-        detached = _clipped_green_status(image)
-    if detached is not None:
-        image = image.copy()
-        # Suppress only the independently established UI field before
-        # interpolation. The actual right title and all saved pixels
-        # remain untouched outside this temporary mask.
-        image.paste((0, 0, 0), detached)
-    return _text_mask(image.crop(TITLE_BOXES[2][1]), (404, 15))
+    return _right_title_masks(image, clipped_status=clipped_status)[0]
 
 
-def _collection_text_masks(parts, *, clipped_status=True):
+def _collection_text_masks(parts, *, clipped_status=True, collect_veto=False):
     """Collection-only masks; retain all original pixels and PR4 features."""
-    masks = []
+    masks, veto = [], None
     for name, box in TITLE_BOXES:
         image = parts[name.removesuffix(".png")]
         if name == "title_right.png":
-            masks.append(_right_title_mask(image, clipped_status=clipped_status))
+            right, veto = _right_title_masks(image, clipped_status=clipped_status,
+                                            collect_veto=collect_veto)
+            masks.append(right)
         else:
             masks.append(_text_mask(image.crop(box), (380, 14)))
-    return tuple(masks)
+    return (tuple(masks), veto) if collect_veto else tuple(masks)
 
 
 def _ink(mask):
@@ -510,18 +538,20 @@ class Signature:
     exact_key: bytes
     folder: bool = False
     row: RowEvidence | None = None
+    mixed_veto_right: np.ndarray | None = None
 
     @classmethod
     def make(cls, parts, *, folder=False):
         _parts_check(parts)
         badge = parts["difficulty"]
+        titles, veto_right = _collection_text_masks(parts, collect_veto=True)
         return cls(
             small(parts["jacket"].crop(INNER), (40, 36)),
             small(badge.crop(RIGHT_LEVEL_BOX).convert("L"), (27, 22)),
             small(badge.crop(RIGHT_SLOT_BOX), (37, 9)),
             small(parts["levels"].convert("L"), (122, 28)),
-            _collection_text_masks(parts),
-            crop_digest(parts), folder,
+            titles,
+            crop_digest(parts), folder, mixed_veto_right=veto_right,
         )
 
     def same_song(self, other):
@@ -590,6 +620,14 @@ class Signature:
         states = getattr(source_panes, "panes", ())
         for i in (0, 2):
             a, b = self.titles[i], other.titles[i]
+            if i == 2:
+                # The extra status separation is a veto-only view: ordinary
+                # same_song/different_song/track/duplicate paths still use
+                # the original mask and cannot inherit a looser predicate.
+                if self.mixed_veto_right is not None:
+                    a = self.mixed_veto_right
+                if other.mixed_veto_right is not None:
+                    b = other.mixed_veto_right
             scroll = len(states) == 3 and states[i].scroll_history
             if (scroll or a.shape != b.shape or not _complete(a) or not _complete(b)):
                 relations.append("unknown")
@@ -607,7 +645,9 @@ class Signature:
             elif (_pinned_text_position(a, b)
                   or _similar_text_position(glyph_a, glyph_b)):
                 relations.append("same")
-            elif _different_text(a, b):
+            elif _different_text(glyph_a, glyph_b):
+                # The very same strong-ink view decides both relations.
+                # Never re-introduce raw dim edge energy in the veto predicate.
                 relations.append("different")
             else:
                 relations.append("unknown")
