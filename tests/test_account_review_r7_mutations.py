@@ -15,7 +15,11 @@ from test_multi_account_sqlite_write import result
 class DirectMutationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        capture.ResultCaptureIdentityTests.setUpClass()
+        # Reuse the same dynamically loaded Qt MainWindow class if earlier
+        # review fixtures loaded it. Re-executing a Qt subclass module can
+        # leave transient metaobjects alive during later QApplication tests.
+        if not hasattr(capture.ResultCaptureIdentityTests, "window"):
+            capture.ResultCaptureIdentityTests.setUpClass()
 
     def start(self):
         h = capture.ResultCaptureIdentityTests()

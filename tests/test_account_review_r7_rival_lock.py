@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from shiboken6 import delete as delete_qobject
+
 from misc import test_result_capture_identity as capture
 from src.classes import clear_lamp, detect_mode as Mode
 from src.rival_data import RivalData, RivalManager, RivalScoreEntry
@@ -18,7 +20,11 @@ from test_multi_account_sqlite_write import result
 class RivalConnectionRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        capture.ResultCaptureIdentityTests.setUpClass()
+        # Reuse the same dynamically loaded Qt MainWindow class if earlier
+        # review fixtures loaded it. Re-executing a Qt subclass module can
+        # leave transient metaobjects alive during later QApplication tests.
+        if not hasattr(capture.ResultCaptureIdentityTests, "window"):
+            capture.ResultCaptureIdentityTests.setUpClass()
 
     def start(self):
         h = capture.ResultCaptureIdentityTests()
@@ -33,6 +39,9 @@ class RivalConnectionRecoveryTests(unittest.TestCase):
         rival = RivalManager(db_path=h.db.db.db_path, legacy_cache_path=Path.cwd() / "legacy-rival.sdvxh")
         h.app.rival_manager = rival
         h.app._account_busy.side_effect = lambda: h.window._account_busy(h.app)
+        # Explicitly destroy this owner-thread QObject after shutdown,
+        # before its fixture and mocked MainWindow can be garbage-collected.
+        self.addCleanup(delete_qobject, rival)
         self.addCleanup(rival.shutdown)
         rival.db.execute("PRAGMA busy_timeout=0")
         self.assertEqual(rival.db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
