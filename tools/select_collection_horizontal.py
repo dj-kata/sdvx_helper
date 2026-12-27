@@ -109,23 +109,48 @@ class HorizontalIntervals:
                                   level_changes=levels)
 
     def _check_readable_echo(self, point, sequence, at, panes, token):
-        # A recognized source slot with the same geometry, levels and
-        # non-text evidence is a real intermediate selection, not an
-        # unrecognized frame during the slot-change animation.
+        # Separate the quality of the negative text evidence from the
+        # positive chain's full non-text equality requirement. A recognized
+        # old slot with unchanged geometry and semantic level list can
+        # expose reverse motion even while its artwork is being illuminated.
         if (self.echo_conflict is not None
                 or point.geometry != self.source.geometry
-                or point.levels != self.source.levels
-                or not self.source.sig.nontext_matches(point.sig)):
+                or point.slot != self.source.slot
+                or point.levels != self.source.levels):
             return
+        nontext_match = bool(self.source.sig.nontext_matches(point.sig))
         for name, result in panes.items():
             dx = result["dx"]
-            if result["status"] in ("ambiguous", "unverified") or dx is not None and dx < 0:
-                failure = result["status"] if dx is None else "reverse_movement"
-                self.echo_conflict = dict(source_sequence=token[0], source_at=token[1],
-                                          destination_sequence=sequence, destination_at=at,
-                                          pane=name, failure=name + ":" + failure,
-                                          panes=panes)
-                return
+            reverse = dx is not None and dx < 0
+            unresolved = result["status"] in ("ambiguous", "unverified")
+            if not (reverse or unresolved):
+                continue
+            # Unique reverse translation already proves broad prior-content
+            # overlap in this pane. A readable but unmatched/ambiguous pane
+            # instead needs independent support for the source selection:
+            # retain R76's full non-text path, or two other positive panes.
+            # An unobservable pane supplies neither positive nor negative
+            # text evidence, regardless of the jacket.
+            corroborating = [other for other, evidence in panes.items()
+                             if other != name and evidence["dx"] is not None
+                             and evidence["dx"] >= 0]
+            if reverse:
+                basis = "unique_reverse"
+                failure = "reverse_movement"
+            elif nontext_match:
+                basis = "readable_with_nontext_match"
+                failure = result["status"]
+            elif len(corroborating) == len(NAMES)-1:
+                basis = "readable_with_other_panes"
+                failure = result["status"]
+            else:
+                continue
+            self.echo_conflict = dict(source_sequence=token[0], source_at=token[1],
+                                      destination_sequence=sequence, destination_at=at,
+                                      pane=name, failure=name + ":" + failure,
+                                      panes=panes, nontext_match=nontext_match,
+                                      corroborating_panes=corroborating, basis=basis)
+            return
 
     def observe_echo_veto(self, point, sequence, at, compare_row, *, structural_only=False):
         # Even outside the link window, a readable source echo can expose
