@@ -62,6 +62,8 @@ def run_exit_portal_upload(manager, old_db, pending, *, player_name, volforce, t
     alive while a timed-out request may still finish. The caller must not
     commit a new session choice until this attempt's outcome is known.
     """
+    worker = None
+    start_attempted = False
     try:
         scores = tuple(ExitScore(r.title, r.difficulty, r.score, r.exscore, r.lamp) for r in pending)
         aliases = {
@@ -83,6 +85,7 @@ def run_exit_portal_upload(manager, old_db, pending, *, player_name, volforce, t
                 outcome.append(PortalExitOutcome("uncertain"))
 
         worker = threading.Thread(target=upload, daemon=False, name="SDVXPortalExitUpload")
+        start_attempted = True
         worker.start()
         worker.join(timeout=timeout)
         if worker.is_alive():
@@ -90,6 +93,15 @@ def run_exit_portal_upload(manager, old_db, pending, *, player_name, volforce, t
         return outcome[0] if outcome else PortalExitOutcome("uncertain")
     except Exception as exc:
         logger.warning("Portal exit upload unavailable: %s", type(exc).__name__)
+        # start/join/is_alive may fail after publication of the worker. If its
+        # completion cannot be proven, treat this as in-flight, not a resolved
+        # communication failure. An unstarted worker is known harmless.
+        if worker is not None and start_attempted:
+            try:
+                if worker.is_alive():
+                    return PortalExitOutcome("timeout")
+            except Exception:
+                return PortalExitOutcome("timeout")
         return PortalExitOutcome("uncertain")
 
 

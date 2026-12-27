@@ -33,9 +33,14 @@ class DelayedThread(ImmediateThread):
         return True
 
 
+class JoinFailureThread(DelayedThread):
+    def join(self, timeout=None):
+        raise RuntimeError("join failed after start")
+
+
 class AccountR5Tests(unittest.TestCase):
     def run_portal(self, *, response=None, error="", exc=None, timeout=False,
-                   expected_warning=None, switch=True):
+                   expected_warning=None, switch=True, thread_type=None):
         close, scope = load_close_method()
         with tempfile.TemporaryDirectory() as tmp:
             accounts = Accounts(Path(tmp) / "accounts.json")
@@ -63,7 +68,7 @@ class AccountR5Tests(unittest.TestCase):
                 _save_summary_image_on_exit=Mock(),
             )
             window.result_database.get_total_vf.return_value=123
-            with patch("threading.Thread", DelayedThread if timeout else ImmediateThread):
+            with patch("threading.Thread", thread_type or (DelayedThread if timeout else ImmediateThread)):
                 close(window, event)
             self.assertTrue(event.accept.called)
             self.assertEqual(Accounts(accounts.path).active_id, b.id if switch else "default")
@@ -105,6 +110,10 @@ class AccountR5Tests(unittest.TestCase):
 
     def test_timeout_keeps_original_selection_during_inflight_upload(self):
         self.run_portal(timeout=True, expected_warning="タイムアウト", switch=False)
+
+    def test_join_failure_keeps_original_selection_when_worker_may_be_alive(self):
+        self.run_portal(timeout=True, thread_type=JoinFailureThread,
+                        expected_warning="タイムアウト", switch=False)
 
 
 if __name__ == "__main__":
