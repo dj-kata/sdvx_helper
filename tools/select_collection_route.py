@@ -7,6 +7,7 @@ another key.  No operation retries or automatic restart are performed.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from math import isfinite
 import os
@@ -15,6 +16,7 @@ import time
 
 SLOTS = ("nov", "adv", "exh", "APPEND")
 ARROWS = {"DOWN": 0x50, "LEFT": 0x4B, "RIGHT": 0x4D}
+HOLD_MS = {"DOWN": 12, "LEFT": 48, "RIGHT": 48}
 
 
 class Halt(RuntimeError):
@@ -162,8 +164,12 @@ class _ArrowWitness:
     horizontal_rows: tuple = ()
     rows: dict | None = None
     # Negative evidence only. Never use this to establish a tracking link.
+    conflict: int | None = None
     skip: dict | None = None
     latest: tuple | None = None
+    link_reason: str = "awaiting_destination"
+    decision: dict | None = None
+    settled_at: float | None = None
 
 @dataclass(frozen=True)
 class Confirmed:
@@ -350,15 +356,16 @@ class Route:
             return False
         current = getattr(ob.sig, "row", None)
         upper = getattr(ob, "adjacent_above", None)
-        if w.arrived and (current is None or upper is None or
-                          w.source.adjacent_two_below is None or w.source.adjacent_below is None):
-            return False
         source = w.source
         if (ob.slot == source.slot and tuple(ob.levels) == source.levels
                 and self._compare_row(getattr(source.sig, "row", None), current, tracked=True) == "match"
                 and getattr(source.sig, "transition_song_matches", lambda _: False)(ob.sig)):
             return True  # Still displaying the old selection.
         rows = self._down_rows(source, current, upper, tracked=True)
+        # Do not let an intervening contradiction disappear when an
+        # optional row drops out before the final stability window.
+        if w.conflict is None and "contradiction" in (rows["expected"], rows["above"]):
+            w.conflict = sequence
         if not w.arrived:
             w.rows = rows
         if rows["two_below"] == rows["skip_above"] == "match":
@@ -381,6 +388,14 @@ class Route:
             if ob.kind == "song" and ob.sig is not None:
                 if self._observe_down(w, ob, sequence) and not w.arrived and at - w.at <= .40:
                     return
+        if w.key != "DOWN" and ob.kind == "song" and ob.sig is not None and ob.slot != w.source.slot:
+            # A direct title match must not override contradictory list rows,
+            # including after the short-lived transition link has expired.
+            for name in ("adjacent_above", "adjacent_below"):
+                if self._compare_row(getattr(w.source, name), getattr(ob, name, None)) == "contradiction":
+                    w.valid = False
+                    w.link_reason = name + "_contradiction"
+                    raise Halt("neighboring row contradiction during difficulty movement")
         if w.arrived:
             if w.first is None or not w.valid:
                 return
@@ -391,6 +406,7 @@ class Route:
                             and tuple(ob.levels)==first.levels
                             and _nontext_support(first.sig,ob.sig))
             if not w.valid:
+                w.link_reason = "destination_continuity_lost"
                 return
             if w.key=="DOWN":
                 # Every latest publication through the independent tracker
@@ -407,10 +423,12 @@ class Route:
                     if (self._compare_row(a,b) == "contradiction"
                             or name in w.horizontal_rows and not (check and check(b))):
                         w.valid = False
+                        w.link_reason = name + "_lost"
             return
         if ob.kind != "song" or ob.sig is None:
             return
         if at-w.at > .40:
+            w.link_reason = "arrival_expired"
             w.arrived = True
             return
         source = w.source
@@ -420,15 +438,19 @@ class Route:
             if first.slot == source.slot:
                 return
             if first.slot != expected or source.levels != first.levels:
+                w.link_reason = "slot_or_levels_changed"
                 w.arrived = True
                 return
         w.arrived = True
         if first.geometry != source.geometry:
+            w.link_reason = "geometry_changed"
             return
         if (not origin or identity is None or identity in self._used_tracking_identities
                 or identity == source.tracking_identity or source.variant_anchor):
+            w.link_reason = "independent_origin_missing"
             return
         w.first, w.identity = first,identity
+        w.link_reason = "origin_bound"
         if w.key != "DOWN":
             compare = getattr(source.sig,"transition_song_matches",None)
             # Independent panes, correct semantic slot/level list, and no
@@ -441,8 +463,11 @@ class Route:
             # can be measured, the original direct comparison is still
             # available, but cannot certify a historical lineage.
             w.horizontal_rows = tuple(name for name,v in row_checks.items() if v=="match")
-            w.horizontal = bool(compare and compare(first.sig) and w.horizontal_rows
-                                and "contradiction" not in row_checks.values())
+            text_match = bool(compare and compare(first.sig))
+            w.horizontal = bool(text_match and w.horizontal_rows and "contradiction" not in row_checks.values())
+            w.link_reason = ("non_temporal_source" if not w.valid else
+                             "transition_text_unverified" if not text_match else
+                             "no_matching_neighbor" if not w.horizontal_rows else "linked")
 
     def _arrival_link(self, point):
         w = self._arrow_witness
@@ -610,7 +635,7 @@ class Route:
                 if self._arrow_witness and self._arrow_witness.skip:
                     raise Halt("song change uncertain; early adjacent rows show a two-row skip "
                                f"({self.adjacency_outcome})")
-                if self._arrival_conflict:
+                if self._arrival_conflict or (self._arrow_witness and self._arrow_witness.conflict is not None):
                     self.adjacency_outcome = "contradiction"
                     raise Halt("song change uncertain; first and final row evidence conflict")
                 linked_row = bool(link and link.key=="DOWN" and link.rows
@@ -682,7 +707,7 @@ class Route:
                   f"unexpected difficulty after {action}: expected {expected}, got {point.slot}")
             guard(self.last.levels == point.levels,
                   "song or level list changed during difficulty movement; level list differs")
-            same_song = self.last.sig.same_song(point.sig)
+            direct = same_song = self.last.sig.same_song(point.sig)
             tracked = (self.last.tracking_identity != point.tracking_identity
                        and (self.last.tracking_identity is not None or
                             getattr(self,"_last_titles_stationary",False))
@@ -692,6 +717,12 @@ class Route:
                 compare = getattr(self.last.sig, "tracked_song_matches", None)
                 same_song = bool(compare and compare(point.sig))
             bridged = bool(link and link.key==action and link.horizontal)
+            if self._arrow_witness is not None:
+                if self._arrow_witness.link_reason == "linked" and not bridged:
+                    self._arrow_witness.link_reason = "final_track_or_rows_unverified"
+                self._arrow_witness.decision = dict(
+                    direct=bool(direct), tracked=bool(same_song) if tracked and not direct else None,
+                    tracked_eligible=bool(tracked), bridge=bridged)
             same_song = same_song or bridged
             self._lineage_complete &= bridged and not (self.last.variant_anchor or point.variant_anchor)
             crossing = self._crossing_anchors(point, action)
@@ -702,7 +733,8 @@ class Route:
                 guard(authorized,
                       "song or level list changed during difficulty movement; "
                       + ("observed title motion: " + ", ".join(sorted(title_motion))
-                         if title_motion else self._variant_reason(ob)))
+                         if title_motion else "same song unverified; approval not applicable"
+                         if {self.last.slot, point.slot} != {2, 3} else self._variant_reason(ob)))
                 self.variant_authorized = not same_song
             if action == self.back:
                 previous = self.visited.get(point.slot)
@@ -1105,6 +1137,8 @@ class Walk:
             self.route._next_above_consistent = self._stable.above_consistent
             self.route._next_two_consistent = self._stable.two_consistent
             try:
+                if self.route._arrow_witness is not None:
+                    self.route._arrow_witness.settled_at = timestamp
                 result = self.route.step(ob, tracking=tracking if ob.kind == "song" else None)
             finally:
                 outcome = self.route.adjacency_outcome
@@ -1196,9 +1230,23 @@ class Win:
         api(self.k.QueryFullProcessImageNameW, w.BOOL, w.HANDLE, w.DWORD,
             w.LPWSTR, c.POINTER(w.DWORD))
         api(self.k.CloseHandle, w.BOOL, w.HANDLE)
+        api(self.k.CreateMutexW, w.HANDLE, w.LPVOID, w.BOOL, w.LPCWSTR)
         self.target = None
         self._image_path = None
         self.last_tap_receipt = None
+
+    @contextmanager
+    def exclusive(self):
+        """Reserve the live controller across output directories in this Windows session."""
+        self.c.set_last_error(0)
+        handle = self.k.CreateMutexW(None, False, r"Local\sdvx_helper.select_collection")
+        error = self.c.get_last_error()
+        guard(handle, "cannot reserve live controller")
+        try:
+            guard(error != 183, "another live controller is already running")
+            yield
+        finally:
+            self.k.CloseHandle(handle)
 
     def pressed(self, vk):
         return bool(self.u.GetAsyncKeyState(vk) & 0x8000)
@@ -1260,10 +1308,11 @@ class Win:
         return is not proof that the game consumed the event.
         """
         begun = time.monotonic()
-        receipt = {"key": key, "status": "stopped",
+        receipt = {"key": key, "status": "stopped", "started_at": begun,
                    "press": {"attempted": False, "status": "not_attempted",
                              "at_ms": None, "completed_ms": None, "error": None},
-                   "release_attempts": [], "hold_ms": None,
+                   "release_attempts": [], "requested_hold_ms": HOLD_MS.get(key),
+                   "hold_ns": None, "hold_ms": None,
                    "error": None, "reason": None}
         self.last_tap_receipt = receipt
 
@@ -1285,6 +1334,7 @@ class Win:
                 # Mark API invocation, rather than claiming an event merely
                 # because the caller requested one.
                 event["at_ms"] = elapsed_ms()
+                event["at"] = begun + event["at_ms"]/1000
                 event["attempted"] = True
                 event["status"] = "unknown"
                 accepted = self.u.SendInput(1, self.c.byref(inp), self.c.sizeof(inp)) == 1
@@ -1294,7 +1344,9 @@ class Win:
                 event["error"] = type(exc).__name__
                 raise
             finally:
+                event["completed_ns"] = time.perf_counter_ns()
                 event["completed_ms"] = elapsed_ms()
+                event["completed_at"] = begun + event["completed_ms"]/1000
 
         try:
             guard(key in ARROWS, "only DOWN/LEFT/RIGHT are supported")
@@ -1309,7 +1361,7 @@ class Win:
 
             try:
                 guard(emit(False), "arrow press rejected")
-                time.sleep(.048)
+                time.sleep(HOLD_MS[key] / 1000)
             finally:
                 try:
                     released = emit(True)
@@ -1331,8 +1383,9 @@ class Win:
             # Elapsed adapter-side interval between acknowledged API
             # events; no claim about hardware/game consumption or motion.
             press = receipt["press"]
-            if press["status"] == "accepted" and press["completed_ms"] is not None:
+            if press["status"] == "accepted" and press.get("completed_ns") is not None:
                 for release in receipt["release_attempts"]:
-                    if release["status"] == "accepted" and release["completed_ms"] is not None:
-                        receipt["hold_ms"] = max(0, release["completed_ms"] - press["completed_ms"])
+                    if release["status"] == "accepted" and release.get("completed_ns") is not None:
+                        receipt["hold_ns"] = max(0, release["completed_ns"] - press["completed_ns"])
+                        receipt["hold_ms"] = receipt["hold_ns"] / 1_000_000
                         break

@@ -25,6 +25,7 @@ class ArrowReceipt(unittest.TestCase):
     def run_tap(self, key="DOWN"):
         self.win.u.SendInput.side_effect = self.send
         with patch.object(route.time, "monotonic", side_effect=lambda: self.now), \
+                patch.object(route.time, "perf_counter_ns", side_effect=lambda: round(self.now * 1e9)), \
                 patch.object(route.time, "sleep", side_effect=self.sleep):
             return self.win.tap(key)
 
@@ -44,9 +45,27 @@ class ArrowReceipt(unittest.TestCase):
         self.assertEqual(r["press"]["status"], "accepted")
         self.assertEqual([x["status"] for x in r["release_attempts"]], ["accepted"])
         # Hold includes elapsed time until acknowledged release, not merely
-        # the requested sleep: here 48 ms hold+2 ms mocked release.
-        self.assertAlmostEqual(r["hold_ms"], 50)
+        # the requested sleep: here 12 ms hold+2 ms mocked release.
+        self.assertAlmostEqual(r["hold_ms"], 14)
         self.assertLess(r["press"]["completed_ms"], r["release_attempts"][0]["at_ms"])
+
+    def test_directional_hold_and_independent_high_resolution_duration(self):
+        for key, requested in (("DOWN", 12), ("LEFT", 48), ("RIGHT", 48)):
+            with self.subTest(key=key):
+                self.win.u.SendInput.reset_mock()
+                elapsed = requested * 1_000_000 + 823_417
+                base = 10**17
+                with patch.object(route.time, "sleep") as sleep, \
+                        patch.object(route.time, "monotonic", return_value=30.), \
+                        patch.object(route.time, "perf_counter_ns", side_effect=[base, base+elapsed]):
+                    self.win.tap(key)
+                sleep.assert_called_once_with(requested / 1000)
+                receipt = self.receipt()
+                self.assertEqual(receipt["requested_hold_ms"], requested)
+                self.assertEqual(receipt["hold_ns"], elapsed)
+                self.assertEqual(receipt["hold_ms"], elapsed / 1_000_000)
+                self.assertEqual([call.args[1].data.ki.flags
+                                  for call in self.win.u.SendInput.call_args_list], [9, 11])
 
     def test_rejected_press_always_releases_no_retry(self):
         self.send = lambda *args: (self.events.append(args[1].data.ki.flags) or
@@ -71,7 +90,7 @@ class ArrowReceipt(unittest.TestCase):
         self.assertEqual(self.events, [9, 11, 11])
         self.assertEqual([x["status"] for x in r["release_attempts"]],
                          ["rejected", "accepted"])
-        self.assertAlmostEqual(r["hold_ms"], 52)
+        self.assertAlmostEqual(r["hold_ms"], 16)
         self.assertEqual(r["status"], "completed")
 
     def test_two_rejected_releases_stop_with_unknown_hold(self):
@@ -120,7 +139,7 @@ class ArrowReceipt(unittest.TestCase):
                          ["unknown", "accepted"])
         self.assertEqual(r["release_attempts"][0]["error"], "KeyboardInterrupt")
         self.assertEqual(r["status"], "stopped")
-        self.assertAlmostEqual(r["hold_ms"], 52)
+        self.assertAlmostEqual(r["hold_ms"], 16)
 
     def test_interrupted_hold_releases_measures_elapsed_not_48ms(self):
         def sleep(_delay):
@@ -165,7 +184,7 @@ class ArrowReceipt(unittest.TestCase):
         self.assertEqual(r["press"]["status"], "accepted")
         self.assertEqual(r["release_attempts"][0]["status"], "accepted")
         self.assertEqual(r["status"], "stopped")
-        self.assertAlmostEqual(r["hold_ms"], 48)
+        self.assertAlmostEqual(r["hold_ms"], 12)
 
 
 if __name__ == "__main__":

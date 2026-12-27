@@ -1,0 +1,99 @@
+"""Local movement evidence. No key monitoring, image output or authorization."""
+import json
+
+import numpy as np
+
+from tools import select_collection_capture as cap
+
+
+def _row(a, b, tracked=False):
+    info = {"result": "unverified"}
+    if isinstance(a, cap.RowEvidence) and isinstance(b, cap.RowEvidence):
+        info["result"] = a.compare_row(b, tracked=tracked, details=info)
+    else:
+        info["missing"] = "source" if a is None else "current"
+    return info
+
+
+def _changes(reference, current):
+    """Bounding box (right/bottom exclusive) relative to each compared crop."""
+    out = {}
+    for name in (*cap.BOXES, "center"):
+        def crop(parts):
+            return parts["jacket"].crop(cap._RECAPTURE_CENTER) if name == "center" else parts[name]
+        a, b = crop(reference), crop(current)
+        if a.size != b.size or a.mode != b.mode:
+            out[name] = {"incompatible": True}
+            continue
+        delta = np.abs(np.asarray(a, dtype=np.int16) - np.asarray(b, dtype=np.int16)).max(axis=2)
+        y, x = np.nonzero(delta)
+        box = [int(x.min()), int(y.min()), int(x.max()+1), int(y.max()+1)] if x.size else None
+        out[name] = dict(changed=int(x.size), maximum=int(delta.max()), box=box)
+    return out
+
+
+class MovementTrace:
+    def __init__(self, log, run_id, number, witness, up):
+        self.log = log
+        self.tags = dict(run_id=run_id, id=number, passive=number is None)
+        self.w = witness
+        self.expected = witness.source.slot + (1 if witness.key == up else -1)
+        self.first_valid = self.pin = None
+
+    def emit(self, event, **fields):
+        self.log("[MOVE] " + json.dumps(dict(self.tags, event=event, **fields), allow_nan=False))
+
+    def start(self):
+        w = self.w
+        s = w.source
+        self.emit("source", sequence=w.sequence, at=w.at, slot=s.slot, levels=s.levels,
+                  selected=s.row_stable, above=s.adjacent_above is not None,
+                  below=s.adjacent_below is not None, two_below=s.adjacent_two_below is not None)
+
+    def observe(self, sample, ob, track, rejected, elapsed):
+        w = self.w
+        s = w.source
+        frame = dict(sequence=sample.sequence, at=sample.at, ms=round((sample.at-w.at)*1000),
+                     slot=ob.slot, levels=ob.levels)
+        ref = track.reference if track is not None else None
+        if ref is ob and self.pin is None:
+            self.pin = frame
+        rows = {}
+        status = "unreadable"
+        if ob.kind == "song" and ob.sig is not None:
+            selected = getattr(s.sig, "row", None)
+            current = getattr(ob.sig, "row", None)
+            upper = getattr(ob, "adjacent_above", None)
+            lower = getattr(ob, "adjacent_below", None)
+            rows["selected"] = _row(selected, current, True)
+            if w.key == "DOWN":
+                rows.update(expected=_row(s.adjacent_below, current, True),
+                            above=_row(selected if s.row_stable else None, upper, True),
+                            two_below=_row(s.adjacent_two_below, current, True),
+                            skip_above=_row(s.adjacent_below, upper),
+                            below=_row(s.adjacent_two_below, lower))
+                status = ("source_echo" if rows["selected"]["result"] == "match" else
+                          "destination" if rows["expected"]["result"] == "match" else "unverified")
+            else:
+                rows.update(above=_row(s.adjacent_above, upper), below=_row(s.adjacent_below, lower))
+                status = ("source_echo" if ob.slot == s.slot else
+                          "destination" if ob.slot == self.expected and tuple(ob.levels) == s.levels
+                          else "wrong_slot_or_levels")
+            if status == "destination" and self.first_valid is None:
+                self.first_valid = frame
+        trace = track.evaluated_trace if track is not None else None
+        diff = None
+        if rejected and ref is not None and ref.parts and ob.parts:
+            diff = _changes(ref.parts, ob.parts)
+        self.emit("frame", **frame, kind=ob.kind, status=status, rows=rows,
+                  processing_ms=round(elapsed*1000), pin=self.pin, rejected=rejected, changes=diff,
+                  tracking=trace.status if trace else None,
+                  panes=[dict(status=p.status, dx=p.motion, positive=p.latest_positive)
+                         for p in trace.panes] if trace else None,
+                  link=w.link_reason, valid=w.valid, conflict=w.conflict, skip=w.skip)
+
+    def finish(self):
+        w = self.w
+        self.emit("end", first_valid=self.first_valid, pin=self.pin, settled_at=w.settled_at,
+                  settled_ms=round((w.settled_at-w.at)*1000) if w.settled_at is not None else None,
+                  comparison=w.decision, link=w.link_reason, conflict=w.conflict, skip=w.skip)

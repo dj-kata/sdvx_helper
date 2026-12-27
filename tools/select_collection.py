@@ -23,6 +23,7 @@ from tools.select_collection_capture import (
 )
 from tools.select_collection_route import Halt, Point, Route, Walk, SLOTS, guard
 from tools.select_collection_start import InitialSelection, SelectionRejected
+from tools.select_collection_movement import MovementTrace
 from tools.select_collection_timing import StartTiming, mark
 
 
@@ -264,8 +265,10 @@ class OperationTrace:
     No images, path, foreground identity or inferred hardware event counts.
     A receipt is evidence of an API call, not evidence of game consumption.
     """
-    def __init__(self, log):
+    def __init__(self, log, run_id=None):
         self.log = log
+        self.run_id = run_id
+        self.movement = None
         self.number = 0
         self.active = None
 
@@ -274,7 +277,7 @@ class OperationTrace:
         return {"sequence": sample.sequence, "at": sample.at}
 
     def emit(self, event, **fields):
-        self.log("[OP] " + json.dumps({"event": event, **fields},
+        self.log("[OP] " + json.dumps({"event": event, "run_id": self.run_id, **fields},
                                      ensure_ascii=False, allow_nan=False))
 
     def begin(self, key, sample):
@@ -325,6 +328,9 @@ class OperationTrace:
                 outcome, details = "suspected_skip", witness.skip
                 fields = " ".join(f"{k}={v}" for k, v in details.items())
                 self.log(f"[ROW] id={op['id']} outcome={outcome} {fields}")
+        if self.movement:
+            self.movement.finish()
+            self.movement = None
         self.emit("transition", id=op["id"], key=op["key"], first_new_frame=op["first_new_frame"],
                   decision_frame=self.frame(sample) if sample else None,
                   row_outcome=outcome,row_detail=details,stop_reason=reason)
@@ -332,7 +338,38 @@ class OperationTrace:
 
 
 class _DiagnosticComplete(Halt):
-    """The first post-save check passed. No operation was requested."""
+    """An explicitly limited diagnostic reached its stop point."""
+
+
+def _passive_down(source, detector, region, win, route, trace, clock, sleep, log):
+    """Compare publications only. The manual key time and count are unknown."""
+    trace.start()
+    log("[PASSIVE] 自動入力なし。手動で↓を1回だけ押してください。5秒間観測、F9停止")
+    start = clock()
+    seq, at = trace.w.sequence, trace.w.at
+    try:
+        while clock() - start < 5:
+            guard(not win.pressed(win.F9), "F9 stop")
+            win._check_target()  # Allow a manual arrow without sampling it.
+            sample = source.poll()
+            now = clock()
+            win._check_target()
+            guard(_sender_fresh(sample, now), "passive capture disconnected or stale")
+            guard(sample.generation == trace.w.generation, "passive generation changed")
+            if (sample.sequence, sample.at) != (seq, at):
+                guard(sample.sequence > seq and sample.at > at, "passive publication regressed")
+                seq, at = sample.sequence, sample.at
+                if at > start:
+                    ob = observe(detector, sample, region)
+                    route.observe_arrival(ob, generation=sample.generation, sequence=seq,
+                                          at=at, after=start)
+                    trace.observe(sample, ob, None, False, clock()-now)
+                    guard(not trace.w.skip, "passive suspected skip")
+                    guard(trace.w.conflict is None, "passive row contradiction")
+            sleep(.05)
+    finally:
+        trace.finish()
+    raise _DiagnosticComplete("passive_observation_complete")
 
 
 class _WriteCheck:
@@ -383,9 +420,12 @@ class _WriteCheck:
 
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
-             diagnostic_archive=None,
+             diagnostic_archive=None, observe_down=False, diagnose_one=False,
              variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
+    if observe_down or diagnose_one:
+        guard(observe_down != diagnose_one and diagnostic_archive is None and count == 2
+              and (mode == "down" or diagnose_one and mode == "all"), "invalid movement diagnostic")
     # READY means a fresh, corroborated selection can be pinned by F8.
     # It does not mean the title is stationary or a capture is authorized.
     last_token = None
@@ -405,7 +445,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     last_reason = None
     latch = win.pressed(win.F8)  # held at launch cannot arm
     timing = StartTiming(clock)
-    operations = OperationTrace(log)
+    operations = OperationTrace(log, timing.trial)
     last_observed_sample = None
     # Keep save checkpoints on the polling thread in acquisition order.
     # Each pending arrow retains its own pinned selection until the tap.
@@ -426,6 +466,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         if latch:
             log("[WAIT] 起動時のF8長押しは受付しません。一度離してください")
         while True:
+            switching = False
             if win.pressed(win.F9):
                 raise Halt("F9 stop")
             if started or arm_point is not None:
@@ -582,16 +623,20 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         # marquee tracker only for clipping-risk masks.
                         selection_track = InitialSelection(ob,sample)
                 active_track = initial or selection_track
-                if walk is not None:
-                    # The first frame used by a new destination tracker binds
-                    # to that tracker only, not a previously consumed ID.
-                    arrival_identity = selection_track.identity if selection_track is not None else None
-                    walk.route.observe_arrival(ob,generation=sample.generation,
-                                               sequence=sample.sequence,at=sample.at,
-                                               after=walk._after,identity=arrival_identity,
-                                               origin=selection_track is not None
-                                                      and selection_track.reference is ob)
+                rejected = False
                 try:
+                    if walk is not None:
+                        # The first frame used by a new destination tracker binds
+                        # to that tracker only, not a previously consumed ID.
+                        arrival_identity = selection_track.identity if selection_track is not None else None
+                        walk.route.observe_arrival(ob,generation=sample.generation,
+                                                   sequence=sample.sequence,at=sample.at,
+                                                   after=walk._after,identity=arrival_identity,
+                                                   origin=selection_track is not None
+                                                          and selection_track.reference is ob)
+                        witness = walk.route._arrow_witness
+                        switching = (witness is not None and witness.key != "DOWN"
+                                     and not witness.arrived and ob.kind != "song")
                     if active_track is None:
                         original_position = True
                     elif active_track is selection_track or active_track.tracked_authorized:
@@ -599,6 +644,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     else:
                         original_position = active_track.observe(ob, now, log=log)
                 except Halt as exc:
+                    rejected = True
                     if active_track is not None:
                         timing.failure(active_track, exc)
                     if active_track is not None and ob.parts is not None and active_track.reference.parts is not None:
@@ -621,6 +667,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 finally:
                     if active_track is not None:
                         timing.evaluated(active_track, ob)
+                    if operations.movement:
+                        operations.movement.observe(sample, ob, active_track, rejected, clock()-poll_end)
                 if walk is None:
                     ready = None
                     if arm_point is None:
@@ -799,6 +847,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         entry["pre_send_frame"] = operations.frame(final)
                         if key == "DOWN":
                             entry["witness"] = walk.route._arrow_witness
+                        trace = MovementTrace(log, timing.trial, entry.get("id"),
+                                              walk.route._arrow_witness, walk.route.up)
+                        if observe_down:
+                            guard(key == "DOWN", "passive mode requires Down")
+                            return _passive_down(source, detector, region, win, walk.route,
+                                                 trace, clock, sleep, log)
+                        operations.movement = trace
                         entry["adapter_called"] = True
                         if hasattr(win, "last_tap_receipt"):
                             win.last_tap_receipt = None
@@ -811,6 +866,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         timing.closed = True
                         if diagnostic_archive is not None:
                             raise _DiagnosticComplete("diagnostic_before_input")
+                        if observe_down:
+                            send(key, {})
+                            raise _DiagnosticComplete("passive_observation_complete")
+                        guard(not diagnose_one or operations.number == 0, "single operation limit")
                         entry = operations.begin(key, sample)
                         failure = None
                         try:
@@ -821,6 +880,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         finally:
                             # Only after the adapter has attempted release.
                             operations.receipt(entry, win, failure)
+                            if operations.movement:
+                                operations.movement.start()
 
                     evidence = active_track.tracking if active_track is not None else None
                     if active_track is not None and active_track.restored_static:
@@ -846,6 +907,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         in_flight = None
                     if operations.active is not None and (walk.pending is not None or walk.done):
                         operations.end(walk, walk.reason if walk.done else None, sample)
+                        if diagnose_one and not walk.done:
+                            raise _DiagnosticComplete("single_operation_complete")
                     if walk.last_confirmed is not None:
                         # Keep the pinned F8 evidence through the first key,
                         # including both fresh pre-send checks. A movement
@@ -895,7 +958,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if checkpoints or intermediate:
                 continue
             timing.mark("wait_start")
-            sleep(.05)
+            # Count recognition of an unreadable switch frame towards
+            # the polling period. Never shift the acquisition deadline.
+            delay = .05 - (clock()-poll_end) if switching else .05
+            if delay > 0:
+                sleep(delay)
             timing.mark("wait_end")
     except _DiagnosticComplete as exc:
         reason = str(exc)
@@ -974,7 +1041,10 @@ def main(argv=None):
     parser.add_argument("--mode", type=str.lower, choices=("manual", "down", "all", "reviewnew"),
                         default="manual")
     parser.add_argument("--count", type=int, default=2)
-    parser.add_argument("--diagnose-start", action="store_true",
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument("--observe-down", action="store_true", help="manual Down observation, zero taps")
+    diagnostics.add_argument("--diagnose-one", action="store_true", help="at most one automatic arrow")
+    diagnostics.add_argument("--diagnose-start", action="store_true",
                         help="Spout: first save and post-save checks only, no arrow; write timing ZIP")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--session", type=int, default=1)
@@ -1002,9 +1072,11 @@ def main(argv=None):
         parser.error("画像・画面・単発撮影はmanualのみ")
     if args.variants and (args.mode != "all" or args.simulate):
         parser.error("--variants requires live All mode")
-    if args.diagnose_start and (args.mode not in ("down", "all") or args.simulate
+    if args.observe_down and args.mode != "down":
+        parser.error("--observe-down requires Down")
+    if (args.diagnose_start or args.observe_down or args.diagnose_one) and (args.mode not in ("down", "all") or args.simulate
                                 or args.count != 2 or not args.out or args.out.exists()):
-        parser.error("--diagnose-start requires live Down/All, count 2 and a new --out")
+        parser.error("diagnostics require live Down/All, count 2 and a new --out")
     if args.simulate:
         if args.mode not in ("down", "all"):
             parser.error("--simulate requires Down or All")
@@ -1070,10 +1142,13 @@ def main(argv=None):
                     return run_manual(source, detector, recorder, once=args.once or args.force_once,
                                       region=args.region, stop=stop)
                 from tools.select_collection_route import Win
-                return run_auto(source, detector, recorder, Win(), mode=args.mode,
-                                count=args.count, reverse=args.reverse, region=args.region,
-                                variant_policy=variant_policy,
-                                diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)
+                win = Win()
+                with win.exclusive():
+                    return run_auto(source, detector, recorder, win, mode=args.mode,
+                                    count=args.count, reverse=args.reverse, region=args.region,
+                                    variant_policy=variant_policy, observe_down=args.observe_down,
+                                    diagnose_one=args.diagnose_one,
+                                    diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)
             finally:
                 source.close()
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError, KeyboardInterrupt) as exc:

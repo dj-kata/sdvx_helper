@@ -385,7 +385,7 @@ class RowEvidence:
                 and mae(self.thumbnail, current.thumbnail) <= 8
                 and _thumbnail_correlation(self.thumbnail, current.thumbnail) >= .94)
 
-    def compare_row(self, current, *, tracked=False):
+    def compare_row(self, current, *, tracked=False, details=None):
         """Three-way comparison: same row, independent conflict, or unknown.
 
         Never equate a failed match with a contradiction. The selected and
@@ -396,6 +396,8 @@ class RowEvidence:
         """
         if not isinstance(current, RowEvidence) or not (
                 _ink(self.title) and _ink(current.title)):
+            if details is not None:
+                details["missing"] = "title_ink"
             return "unverified"
         clipped = _may_scroll(self.title) or _may_scroll(current.title)
         delta = np.abs(self.title-current.title)
@@ -406,6 +408,9 @@ class RowEvidence:
             matching_text = _tracked_text_alignment(self.title, current.title)
         art_error = mae(self.thumbnail, current.thumbnail)
         art_correlation = _thumbnail_correlation(self.thumbnail, current.thumbnail)
+        if details is not None:
+            details.update(text=bool(matching_text), clipped=bool(clipped), art_error=float(art_error),
+                           correlation=float(art_correlation), art=bool(art_error <= 10 and art_correlation >= .94))
         if matching_text and art_error <= 10 and art_correlation >= .94:
             return "match"
         # Complete disjoint titles contradict even with shared artwork.
