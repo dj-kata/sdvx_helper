@@ -21,7 +21,7 @@ class MultiAccountTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.accounts = Accounts(self.root / "accounts.json")
         self.a = self.accounts.add("アカウントA", share_with=DEFAULT_ID)
         self.b = self.accounts.add("B")
@@ -208,8 +208,9 @@ class MultiAccountTest(unittest.TestCase):
     def test_partial_schema_and_write_rejection(self):
         path = self.accounts.paths(self.b.id).score_db
         path.parent.mkdir(parents=True)
-        with sqlite3.connect(path) as db:
+        with contextlib.closing(sqlite3.connect(path)) as db:
             db.execute("CREATE TABLE personal_results(difficulty INTEGER,lamp INTEGER,detect_mode INTEGER)")
+            db.commit()
         with self.assertRaises(AccountError):
             check_target(self.accounts.paths(self.b.id))
         self.assertFalse(self.accounts.paths(DEFAULT_ID).score_db.exists())
