@@ -116,7 +116,11 @@ class AccountWorkerLifetimeTests(unittest.TestCase):
         dialog._on_alllog_import_cancel()
         self.assertTrue(job.cancelled)
         self.assertIs(dialog._alllog_worker, job)
-        with patch("src.config_dialog.AlllogImportWorker") as create, patch.object(QMessageBox, "warning"):
+        source = Path(self.tmp.name) / "alllog.pkl"
+        source.write_bytes(b"not read in this test")
+        dialog.alllog_path_edit.setText(str(source))
+        with patch("src.config_dialog.AlllogImportWorker") as create, patch.object(
+                dialog, "_confirm_and_import_uploaded_scores"), patch.object(QMessageBox, "warning"):
             dialog._on_alllog_import()
         create.assert_not_called()
         job.release.set()
@@ -151,3 +155,24 @@ class AccountWorkerLifetimeTests(unittest.TestCase):
         focus.assert_called_once()
         self.assertIs(window._account_config_dialog, dialog)
         self.assertTrue(job.isRunning())
+
+    def test_reopen_cannot_replace_busy_monitor_reference(self):
+        dialog, job = self._dialog_with_job("_img_worker")
+        fresh = Mock(_alllog_worker=None, _img_worker=None, _portal_upload_worker=None)
+        fresh.exec.return_value = QDialog.DialogCode.Rejected
+        window = SimpleNamespace(_account_config_dialog=dialog, config=self.config,
+                                 result_database=Mock(), portal_manager=Mock(),
+                                 screen_reader=Mock(), rival_manager=SimpleNamespace(_worker=None),
+                                 score_viewer=None, _on_result_images_imported=Mock(),
+                                 _on_any_data_imported=Mock())
+        reopen = self._main_method("open_config_dialog", {
+            "ConfigDialog": Mock(return_value=fresh),
+            "deepcopy": lambda v: v,
+        })
+        busy = self._main_method("_account_busy", {})
+        with patch.object(QMessageBox, "warning"):
+            dialog.reject()
+        reopen(window)
+        self.assertTrue(job.isRunning())
+        self.assertIs(window._account_config_dialog, dialog)
+        self.assertTrue(busy(window))
