@@ -591,10 +591,21 @@ class Signature:
         for i in (0, 2):
             a, b = self.titles[i], other.titles[i]
             scroll = len(states) == 3 and states[i].scroll_history
-            if (scroll or a.shape != b.shape or not _complete(a) or not _complete(b)
-                    or _may_scroll(a) or _may_scroll(b)):
+            if (scroll or a.shape != b.shape or not _complete(a) or not _complete(b)):
                 relations.append("unknown")
-            elif _pinned_text_position(a, b):
+                continue
+            # Use the same strong-ink floor as fixed-pane diagnostics,
+            # without translating/cropping the masks. A small photometric
+            # change or dim background can increase raw position residuals
+            # (and even raw edge energy) while the complete glyphs remain
+            # at the old position. This looser comparison is ONLY a reason
+            # to hold the operation, never a replacement for pinned position
+            # evidence at the capture/input or continuity checkpoints.
+            glyph_a, glyph_b = (np.where(mask > 20, mask, 0) for mask in (a, b))
+            if _may_scroll(glyph_a) or _may_scroll(glyph_b):
+                relations.append("unknown")
+            elif (_pinned_text_position(a, b)
+                  or _similar_text_position(glyph_a, glyph_b)):
                 relations.append("same")
             elif _different_text(a, b):
                 relations.append("different")
