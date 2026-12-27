@@ -168,6 +168,8 @@ class ResultDatabase:
 
         port = getattr(self.config, "websocket_data_port", 8767)
         self.ws_server = DataWebSocketServer(port)
+        if self.account_paths is not None:
+            self.ws_server.initialize_empty_account()
         self.ws_server.start(self.ws_loop)
         logger.info(f"WebSocketサーバー起動: ポート {port}")
 
@@ -188,6 +190,9 @@ class ResultDatabase:
             self.mobile_http_server = None
         if self.config is not None:
             self._init_mobile_http_server()
+
+    def clear_account_broadcasts(self):
+        return self.ws_server.clear_account() if self.ws_server is not None else True
 
     def shutdown(self):
         """サーバーを停止（アプリケーション終了時に呼び出す）。"""
@@ -533,7 +538,10 @@ class ResultDatabase:
                 self.db.commit()
                 logger.info(f"v1曲名表記をv2/portal表記へ更新: {updated} 件")
         except Exception:
+            self.db.rollback()
             logger.warning(f"v1曲名表記の正規化に失敗:\n{traceback.format_exc()}")
+            if self._strict_load:
+                raise
 
     def _is_master_chart_result(self, result: OneResult) -> bool:
         """VF/ベスト集計へ入れてよいmaya2/portalマスタ収録譜面かを判定する。"""

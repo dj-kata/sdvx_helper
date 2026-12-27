@@ -194,7 +194,10 @@ class Config:
             if self.account_id != DEFAULT_ID:
                 profile = data.get(ACCOUNT_SETTINGS_KEY, {}).get(self.account_id, {})
                 for key in ACCOUNT_CONFIG_KEYS:
-                    effective[key] = deepcopy(profile.get(key, self._defaults[key]))
+                    value = profile.get(key, self._defaults[key])
+                    if type(value) is not type(self._defaults[key]):
+                        raise AccountError("Invalid private account setting")
+                    effective[key] = deepcopy(value)
             if self.image_path_overridden:
                 effective['image_save_path'] = self._account_paths.account.image_path
             for key, val in effective.items():

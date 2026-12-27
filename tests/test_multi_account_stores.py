@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from src.accounts import AccountError, Accounts, DEFAULT_ID
-from src.account_runtime import can_change_account, check_target, clear_active_outputs
+from src.account_runtime import can_change_account, check_target, clear_active_outputs, account_summary_images
 from src.classes import clear_lamp, detect_mode, difficulty
 from src.config import Config
 from src.result import OneResult
@@ -204,6 +204,80 @@ class MultiAccountTest(unittest.TestCase):
         clear_active_outputs(self.root)
         self.assertFalse((out / "summary_full.png").exists())
         self.assertEqual((out / "user-owned.txt").read_text(), "keep")
+
+    def test_partial_schema_and_write_rejection(self):
+        path = self.accounts.paths(self.b.id).score_db
+        path.parent.mkdir(parents=True)
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE personal_results(difficulty INTEGER,lamp INTEGER,detect_mode INTEGER)")
+        with self.assertRaises(AccountError):
+            check_target(self.accounts.paths(self.b.id))
+        self.assertFalse(self.accounts.paths(DEFAULT_ID).score_db.exists())
+        with patch("src.account_runtime.tempfile.NamedTemporaryFile", side_effect=OSError("denied")):
+            self.accounts.edit(self.b.id, "B", "#334455", share_with=DEFAULT_ID)
+            with self.assertRaises(AccountError):
+                check_target(self.accounts.paths(self.b.id), writable=True)
+        self.assertFalse(self.accounts.paths(DEFAULT_ID).score_db.exists())
+
+    def test_summary_uses_links_across_folders_and_excludes_other_store(self):
+        linked = self.root / "default.png"
+        other_profile = self.root / "a" / "shared.png"
+        unrelated = self.root / "b.png"
+        other_profile.parent.mkdir()
+        for path in (linked, other_profile, unrelated):
+            path.write_bytes(b"synthetic")
+        r1 = self.result("title", 9000000, 20)
+        r2 = self.result("title", 9000000, 21)
+        old = self.result("title", 9000000, 1)
+        r1.image_path, r2.image_path, old.image_path = map(str, (linked, other_profile, unrelated))
+        self.assertEqual(set(account_summary_images([r1, r2, old], 10)), {linked, other_profile})
+
+    def test_reconnected_overlay_has_empty_account_values(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from src.websocket_server import DataWebSocketServer
+        server = DataWebSocketServer()
+        server.initialize_empty_account()
+        client = AsyncMock()
+        asyncio.run(server._send_latest(client))
+        messages = {json.loads(call.args[0])["type"]: json.loads(call.args[0])["data"]
+                    for call in client.send.call_args_list}
+        self.assertEqual(messages["cursong"], {})
+        self.assertEqual(messages["nowplaying"], {})
+        self.assertEqual(messages["today_results"]["items"], [])
+        self.assertEqual(messages["vf"]["total_vf"], 0)
+        self.assertEqual(messages["stats"]["lvs"], {})
+
+    def test_missing_registry_is_read_only_default_compatibility(self):
+        path = self.root / "other" / "accounts.json"
+        original = Accounts(path)
+        self.assertEqual(original.active_id, DEFAULT_ID)
+        self.assertEqual(original.paths().score_db, path.parent / "sdvx_helper.db")
+        self.assertFalse(path.exists())
+
+    def test_account_data_is_rejected_in_a_packaged_zip_or_update(self):
+        import io
+        from zipfile import ZipFile
+        from misc.verify_bundled_distribution import inspect_members
+        from src.update import GitHubUpdater
+        from stream_helper_core.github_update import GitHubUpdateError
+        for member in ("sdvx_helper/accounts.json", "sdvx_helper/accounts/id/fixture.txt"):
+            with self.subTest(member=member):
+                out = io.BytesIO()
+                with ZipFile(out, "w") as z:
+                    z.writestr(member, b"synthetic")
+                with ZipFile(io.BytesIO(out.getvalue())) as z:
+                    with self.assertRaises(AssertionError):
+                        inspect_members(z)
+        updater = GitHubUpdater("dj-kata", "sdvx_helper", "sdvx_helper", "1.0.0")
+        updater.temp_dir = self.root / "stage"
+        staged = updater.temp_dir / "sdvx_helper"
+        staged.mkdir(parents=True)
+        (staged / "version.txt").write_text("2.0.0", encoding="utf-8")
+        (staged / "accounts").mkdir()
+        with self.assertRaises(GitHubUpdateError):
+            updater.validate_staged_version("2.0.0")
+        self.assertTrue((staged / "version.txt").exists())
 
 
 if __name__ == "__main__":

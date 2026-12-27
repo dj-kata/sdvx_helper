@@ -241,7 +241,7 @@ class MainWindowUI(QMainWindow):
         geometry = self.saveGeometry()
         geometry_str = base64.b64encode(geometry.data()).decode('ascii')
         self.config.main_window_geometry = geometry_str
-        self.config.save_config()
+        return self.config.save_config()
 
     def setup_global_hotkeys(self):
         """グローバルホットキーの設定"""

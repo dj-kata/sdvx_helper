@@ -297,7 +297,12 @@ class GitHubUpdater:
 
     def validate_staged_version(self, release_tag):
         """A valid digest identifies the asset, not the version it contains."""
-        staged = self.temp_dir / self.zipfile_basename / "version.txt"
+        root = self.temp_dir / self.zipfile_basename
+        staged = root / "version.txt"
+        # A release never contains registry or private score store data.
+        # Reject rather than overwrite users' account identities or stores.
+        if root.is_dir() and any(p.name.casefold() in ("accounts.json", "accounts") for p in root.iterdir()):
+            raise GitHubUpdateError("更新用ZIPにアカウントの個人データが含まれています。")
         try:
             archive_version = self.parse_version(staged.read_text(encoding="utf-8").strip())
             release_version = self.parse_version(release_tag)

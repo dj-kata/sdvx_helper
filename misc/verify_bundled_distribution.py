@@ -58,7 +58,7 @@ def inspect_members(z, depth=0, patterns=()):
         if entry.is_dir():
             continue
         assert not DENIED.search(name.name), "unexpected private file name"
-        assert not any(p.casefold() in {"log", "logs", "sdvx-captures"} for p in name.parts[:-1])
+        assert not any(p.casefold() in {"log", "logs", "sdvx-captures", "accounts"} for p in name.parts[:-1])
         assert name.name.casefold() not in {"s2b-r9.json", "s2b-r26.json", "validation-profile.json", "validation-revision.txt"}
         assert not (depth and name.name.casefold() == BUNDLED_PROFILE_NAME.casefold()), "nested calibration copy"
         members.append(str(name))

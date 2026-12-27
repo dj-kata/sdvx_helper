@@ -72,9 +72,11 @@ These paths are relative to the application folder. `<account_id>` and `<store_i
 | `accounts/<store_id>/sdvx_helper.db` | Additional own score store. Accounts sharing the store use the same file |
 | `accounts/<account_id>/rivals.db` | Additional account's rival data |
 | `out/` | Existing default output folder (including Portal upload history `uploaded_score.pkl`) |
-| `accounts/<account_id>/out/` | Additional account's Portal upload history, default CSV export and summary output |
+| `accounts/<account_id>/out/` | Additional account's Portal upload history and default CSV export |
 
 If you set a custom CSV export destination or image folder, some files are stored outside these locations. Image storage is independent of score DB sharing.
+
+The common `out/` presentation files (OBS receipt and selection images) are regenerated for the active score store. With account management enabled, only DB-linked result images contribute to receipts, including linked images in different folders. New account image filenames include their internal ID to avoid collisions in a common folder.
 
 ## Backup, restore and upgrade
 

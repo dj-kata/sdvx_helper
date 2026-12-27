@@ -866,6 +866,8 @@ class ConfigDialog(QDialog):
     # ── ファイルブラウザ ──────────────────────────────────────────────────────
 
     def _browse_image_path(self):
+        if getattr(self.config, 'image_path_overridden', False):
+            return
         current = self.image_save_path_edit.text()
         if not os.path.exists(current):
             current = os.path.expanduser("~")

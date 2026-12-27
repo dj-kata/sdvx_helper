@@ -448,7 +448,8 @@ class DiscordConfigDialog(QDialog):
             self.config.discord_lamp_filter_enabled = False
             self.config.discord_lamps = list(_LAMPS)
         if save:
-            self.config.save_config()
+            return self.config.save_config()
+        return True
 
     def _selected_row(self) -> int:
         rows = self.rule_table.selectionModel().selectedRows()
@@ -589,6 +590,9 @@ class DiscordConfigDialog(QDialog):
             if not rule:
                 return
             self._rules[row] = rule
-        self._store_values(save=True)
+        if self._store_values(save=True) is False:
+            QMessageBox.warning(self, "Discord", "設定の保存に失敗しました。" if self.config.language == "ja"
+                                else "Could not save settings.")
+            return
         logger.info("Discord連携設定を保存しました")
         super().accept()

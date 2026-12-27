@@ -1843,5 +1843,5 @@ class ScoreViewer(QMainWindow):
             self.saveGeometry().data()
         ).decode('ascii')
         self._save_filter_state()
-        self.config.save_config()
+        self._config_save_ok = self.config.save_config()
         event.accept()

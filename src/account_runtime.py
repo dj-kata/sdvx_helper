@@ -2,6 +2,8 @@
 from pathlib import Path
 from contextlib import closing
 import sqlite3
+import tempfile
+import os
 from src.accounts import DEFAULT_ID, AccountError
 from src.classes import detect_mode, difficulty, clear_lamp
 
@@ -18,30 +20,38 @@ def can_change_account(mode, *, unfinished=False, busy=False):
     return mode in (detect_mode.init, detect_mode.select) and not unfinished and not busy
 
 
-def check_store(path, *, personal=True):
-    """Read-only preflight of existing SQLite stores; never create/migrate.
-
-    A new independent store can be absent. Existing stores must be readable
-    and their expected table present. SQLite integrity_check detects corruption
-    without silently accepting an empty replacement. Legacy schema additions
-    stay the responsibility of the normal loader.
-    """
+def check_store(path, *, personal=True, writable=False):
+    """Preflight expected schema and SQLite integrity without migrating data."""
     path = Path(path)
     if not path.exists():
-        # Ensure no existing non-directory prevents a new store.
         parent = path.parent
         while not parent.exists() and parent != parent.parent:
             parent = parent.parent
         if not parent.is_dir():
             raise AccountError("Invalid score store directory")
+        if writable:
+            # Verify the destination directory can be created and written,
+            # without creating a real store before the old session finishes.
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=path.parent):
+                    pass
+            except OSError as exc:
+                raise AccountError("Cannot write selected account directory") from exc
         return
     if not path.is_file():
         raise AccountError("Invalid database file")
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        mode = "rw" if writable else "ro"
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True)) as db:
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise AccountError("Database integrity check failed")
             if personal:
+                required = {"id", "title", "difficulty", "lamp", "score", "exscore",
+                            "level", "timestamp", "detect_mode", "bestscore", "bestexscore"}
+                columns = {r[1] for r in db.execute("PRAGMA table_info(personal_results)")}
+                if not required <= columns:
+                    raise AccountError("Invalid personal score schema")
                 for diff, lamp, mode in db.execute(
                     "SELECT DISTINCT difficulty, lamp, detect_mode FROM personal_results"
                 ):
@@ -49,19 +59,43 @@ def check_store(path, *, personal=True):
                     clear_lamp(lamp)
                     if mode is not None:
                         detect_mode(mode)
+                if db.execute("SELECT 1 FROM personal_results WHERE title IS NULL OR score IS NULL OR timestamp IS NULL LIMIT 1").fetchone():
+                    raise AccountError("Invalid personal score row")
             else:
+                required = {"rival_name", "title", "difficulty", "score", "lamp", "exscore"}
+                columns = {r[1] for r in db.execute("PRAGMA table_info(rival_scores)")}
+                if not required <= columns:
+                    raise AccountError("Invalid rival score schema")
                 db.execute("SELECT rival_name,title,difficulty,score,lamp FROM rival_scores LIMIT 1")
+            if writable:
+                # BEGIN IMMEDIATE acquires a real SQLite write lock but
+                # changes no row or schema. Permission/locking failures veto.
+                db.execute("BEGIN IMMEDIATE")
+                db.rollback()
     except (sqlite3.Error, ValueError) as exc:
-        raise AccountError("Cannot read selected account database") from exc
+        raise AccountError("Cannot read/write selected account database") from exc
 
 
-def check_target(paths):
-    check_store(paths.score_db)
-    # Default rival and personal data reside in the same legacy database.
+def check_target(paths, *, writable=False):
+    check_store(paths.score_db, writable=writable)
     if paths.account.id != DEFAULT_ID:
-        check_store(paths.rival_db, personal=False)
-    # Also resolve and validate output/history paths before changing registry.
+        check_store(paths.rival_db, personal=False, writable=writable)
     _ = paths.portal_history
+
+
+def account_summary_images(results, start_time):
+    """Only known result-image references from this score store, across folders."""
+    images = set()
+    for result in results:
+        if not detect_mode.is_result(result.detect_mode) or not result.image_path:
+            continue
+        try:
+            path = Path(result.image_path).resolve()
+            if path.is_file() and result.timestamp >= start_time:
+                images.add(path)
+        except OSError:
+            continue
+    return sorted(images, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def clear_active_outputs(root):

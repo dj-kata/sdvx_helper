@@ -6,7 +6,7 @@ and account retain the legacy locations.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
@@ -94,7 +94,9 @@ class AccountPaths:
 
     def _checked_file(self, path):
         # Preserve default legacy paths, including user-managed symlinks.
-        if path.is_relative_to(self.root / "accounts") and path.resolve() != path.absolute():
+        if path.is_relative_to(self.root / "accounts") and (
+            path.resolve() != path.absolute() or (path.exists() and path.stat().st_nlink > 1)
+        ):
             raise AccountError("Unsafe account data path")
         return path
 

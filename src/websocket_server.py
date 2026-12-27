@@ -39,6 +39,39 @@ class DataWebSocketServer:
         self.nowplaying_data    = None
         self.session_stats_data = None
 
+    def initialize_empty_account(self):
+        """Reconnects must receive a reset even before selecting a chart."""
+        self.cursong_data = {}
+        self.nowplaying_data = {}
+        self.today_results_data = {"items": []}
+        self.vf_data = {"total_vf": 0, "items": []}
+        self.stats_data = {"lvs": {}, "total_vf": "0.000", "player_name": ""}
+        self.session_stats_data = {}
+
+    def clear_account(self):
+        """Clear existing overlay clients before closing the old session."""
+        if self.loop is None:
+            self.initialize_empty_account()
+            return True
+
+        async def clear():
+            # Run behind all previously queued broadcasts, and reset on the
+            # same event loop that owns the retained snapshots.
+            self.initialize_empty_account()
+            for name, data in (
+                ("cursong", self.cursong_data), ("nowplaying", self.nowplaying_data),
+                ("today_results", self.today_results_data), ("vf", self.vf_data),
+                ("stats", self.stats_data), ("session_stats", self.session_stats_data),
+            ):
+                await self._broadcast(name, data)
+
+        try:
+            asyncio.run_coroutine_threadsafe(clear(), self.loop).result(timeout=2)
+            return True
+        except Exception:
+            logger.warning("Failed to clear old account overlay clients")
+            return False
+
     # ── 接続管理 ─────────────────────────────────────────────────────────────
 
     async def register_client(self, websocket):
