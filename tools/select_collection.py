@@ -646,10 +646,19 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 # A declared immutable sender acquisition cannot change
                 # under its token. Ignoring changed pixels here could hide
                 # a skip or contradictory frame before the next fresh one.
-                guard(sample.at == source_echo.at and cached.mode == "RGB"
-                      and cached.size == source_echo.size
-                      and cached.tobytes() == source_echo.full_pixels,
-                      "cached source acquisition changed")
+                unchanged = (sample.at == source_echo.at and cached.mode == "RGB"
+                             and cached.size == source_echo.size
+                             and cached.tobytes() == source_echo.full_pixels)
+                if not unchanged:
+                    # A pre-key seed is NOT a post-key publication. It may
+                    # still be returned at the key boundary; discard it and
+                    # wait for the genuinely newer acquisition as before.
+                    # Once an actual post-key echo was classified under this
+                    # token, mutation instead means broken acquisition
+                    # identity and must stop (never skip contradictory data).
+                    guard(not source_echo.classified,
+                          "cached source acquisition changed")
+                    source_echo = None
             if (source_echo is not None and
                     (not echo_wait or source_echo.witness is not pending_witness
                      or sample.generation != source_echo.generation)):
