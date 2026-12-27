@@ -34,13 +34,16 @@ class HorizontalIntervals:
 
     def __init__(self, source, sequence, at):
         self.source = self.previous = source
-        self.token = sequence, at
+        self.source_token = self.token = sequence, at
         self.echoes = 0
         self.rows = tuple(n for n in ROWS if getattr(source, n) is not None)
         self.directions = dict.fromkeys(NAMES, 0)
         self.failure = None
         self.latest = None
         self.failure_interval = None
+        # Separate negative evidence from mere inability to build a chain:
+        # e.g. a missing frame or an unavailable optional neighboring row.
+        self.echo_conflict = None
         self.chained = False
 
     def lose(self, sequence, at, reason):
@@ -52,8 +55,42 @@ class HorizontalIntervals:
         if self.failure_interval is None:
             self.failure_interval = self.latest
 
+    def _check_readable_echo(self, point, sequence, at, panes, token):
+        # A recognized source slot with the same geometry, levels and
+        # non-text evidence is a real intermediate selection, not an
+        # unrecognized frame during the slot-change animation.
+        if (self.echo_conflict is not None
+                or point.geometry != self.source.geometry
+                or point.levels != self.source.levels
+                or not self.source.sig.nontext_matches(point.sig)):
+            return
+        for name, result in panes.items():
+            dx = result["dx"]
+            if result["status"] in ("ambiguous", "unverified") or dx is not None and dx < 0:
+                failure = result["status"] if dx is None else "reverse_movement"
+                self.echo_conflict = dict(source_sequence=token[0], source_at=token[1],
+                                          destination_sequence=sequence, destination_at=at,
+                                          pane=name, failure=name + ":" + failure,
+                                          panes=panes)
+                return
+
+    def observe_echo_veto(self, point, sequence, at):
+        # Even outside the link window, a readable source echo can expose
+        # negative evidence. Never advance the chain, its timestamp, or the
+        # arrival deadline using this observation.
+        if self.echo_conflict is None:
+            self._check_readable_echo(point, sequence, at,
+                                      compare_interval(self.source.sig, point.sig),
+                                      self.source_token)
+
     def observe(self, point, sequence, at, compare_row, *, destination):
         if self.failure:
+            if not destination and self.echo_conflict is None:
+                # An unavailable earlier frame breaks the positive chain.
+                # A separate, direct source-echo comparison may nevertheless
+                # expose a *new* readable contradiction; it cannot rebuild
+                # the chain or supply any positive authority.
+                self.observe_echo_veto(point, sequence, at)
             # Preserve the first loss and do not compare across a missing
             # or rejected frame. The current sample did not restore lineage.
             self.latest = dict(destination_sequence=sequence, destination_at=at,
@@ -67,6 +104,8 @@ class HorizontalIntervals:
                         for name in ROWS}
         self.rows = tuple(n for n in self.rows if rows[n] == segment_rows[n] == "match")
         panes = compare_interval(previous.sig, point.sig)
+        if not destination:
+            self._check_readable_echo(point, sequence, at, panes, self.token)
         reason = None
         if (point.geometry != source.geometry or point.levels != source.levels):
             reason = "geometry_or_levels_changed"
@@ -102,4 +141,4 @@ class HorizontalIntervals:
     def diagnostic(self):
         return dict(echoes=self.echoes, failure=self.failure,
                     chained=self.chained, interval=self.latest,
-                    failure_interval=self.failure_interval)
+                    failure_interval=self.failure_interval, echo_conflict=self.echo_conflict)

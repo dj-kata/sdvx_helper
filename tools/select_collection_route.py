@@ -522,6 +522,20 @@ class Route:
                     w.valid = False
                     w.link_reason = name + "_contradiction"
                     raise Halt("neighboring row contradiction during difficulty movement")
+        if w.key != "DOWN" and not w.source.variant_anchor:
+            from tools.select_collection_horizontal import HorizontalIntervals
+            if w.horizontal_intervals is None:
+                w.horizontal_intervals = HorizontalIntervals(w.source, w.sequence, w.at)
+            intervals = w.horizontal_intervals
+            if (ob.kind != "song" or ob.sig is None) and not w.arrived:
+                intervals.lose(sequence, at, "unreadable_intermediate")
+            elif ob.kind == "song" and ob.sig is not None and ob.slot == w.source.slot:
+                echo = Point.from_observation(ob)
+                if w.arrived or at-w.at > .40:
+                    intervals.observe_echo_veto(echo, sequence, at)
+                else:
+                    intervals.observe(echo, sequence, at, self._compare_row,
+                                      destination=False)
         if w.arrived:
             if w.static_reference is not None and w.static_failure is None:
                 from tools.select_collection_start import stationary_arrival_failure
@@ -563,12 +577,6 @@ class Route:
                         w.valid = False
                         w.link_reason = name + "_lost"
             return
-        if w.key != "DOWN" and not w.source.variant_anchor:
-            from tools.select_collection_horizontal import HorizontalIntervals
-            if w.horizontal_intervals is None:
-                w.horizontal_intervals = HorizontalIntervals(w.source, w.sequence, w.at)
-            if ob.kind != "song" or ob.sig is None:
-                w.horizontal_intervals.lose(sequence, at, "unreadable_intermediate")
         if ob.kind != "song" or ob.sig is None:
             return
         if at-w.at > .40:
@@ -580,9 +588,6 @@ class Route:
         if w.key != "DOWN":
             expected = source.slot + (1 if w.key == self.up else -1)
             if first.slot == source.slot:
-                if w.horizontal_intervals is not None:
-                    w.horizontal_intervals.observe(first, sequence, at, self._compare_row,
-                                                   destination=False)
                 return
             if first.slot != expected or source.levels != first.levels:
                 w.link_reason = "slot_or_levels_changed"
@@ -619,8 +624,11 @@ class Route:
                     intervals.chained = True
                     text_match = True
                     w.horizontal_rows = intervals.rows
-            w.horizontal = bool(text_match and w.horizontal_rows and "contradiction" not in row_checks.values())
+            echo_conflict = intervals is not None and intervals.echo_conflict is not None
+            w.horizontal = bool(text_match and w.horizontal_rows and not echo_conflict
+                                and "contradiction" not in row_checks.values())
             w.link_reason = ("non_temporal_source" if not w.valid else
+                             "readable_source_echo_conflict" if echo_conflict else
                              "transition_text_unverified" if not text_match else
                              "no_matching_neighbor" if not w.horizontal_rows else "linked")
             if w.valid and w.horizontal and ob.parts is not None:
@@ -903,6 +911,14 @@ class Route:
                   f"unexpected difficulty after {action}: expected {expected}, got {point.slot}")
             guard(self.last.levels == point.levels,
                   "song or level list changed during difficulty movement; level list differs")
+            intervals = w.horizontal_intervals if w is not None else None
+            if intervals is not None and intervals.echo_conflict is not None:
+                # Every endpoint authorization path must honor negative
+                # evidence already observed in the same operation. No
+                # direct/tracked comparison or later fresh frame clears it.
+                w.link_reason = "readable_source_echo_conflict"
+                raise Halt("horizontal source echo continuity lost: " +
+                           intervals.echo_conflict["failure"])
             if (w is not None and w.horizontal and w.static_reference is not None
                     and candidate_identity is not None and candidate_identity == w.identity
                     and (w.static_failure is not None or not w.valid)):
