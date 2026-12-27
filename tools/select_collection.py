@@ -333,7 +333,11 @@ class OperationTrace:
                 fields = " ".join(f"{k}={v}" for k, v in details.items())
                 self.log(f"[ROW] id={op['id']} outcome={outcome} {fields}")
         if self.movement:
-            self.movement.finish()
+            self.movement.finish(decision_sample=sample,
+                                 failed=bool(reason and not walk.completed
+                                             and reason not in ("single_operation_complete",
+                                                                "passive_observation_complete",
+                                                                "diagnostic_before_input")))
             self.movement = None
         self.emit("transition", id=op["id"], key=op["key"], first_new_frame=op["first_new_frame"],
                   decision_frame=self.frame(sample) if sample else None,
@@ -493,11 +497,19 @@ class _WriteCheck:
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              diagnostic_archive=None, observe_down=False, diagnose_one=False,
-             variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
+             movement_archive=None, variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
     if observe_down or diagnose_one:
         guard(observe_down != diagnose_one and diagnostic_archive is None and count == 2
               and (mode == "down" or diagnose_one and mode == "all"), "invalid movement diagnostic")
+    guard(movement_archive is None or diagnose_one,
+          "movement crops require a single-operation diagnostic")
+    field_archive = field_polls = None
+    if diagnose_one:
+        from tools.select_collection_field_archive import FieldArchive, FieldPollingTrace
+        field_polls = FieldPollingTrace()
+        if movement_archive is not None:
+            field_archive = FieldArchive(movement_archive)
     # READY means a fresh, corroborated selection can be pinned by F8.
     # It does not mean the title is stationary or a capture is authorized.
     last_token = None
@@ -544,18 +556,23 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if started or arm_point is not None:
                 win.check()
             intermediate = bool(checkpoints)
+            measure_poll = (field_polls is not None and operations.movement is not None
+                            and operations.active is not None and not intermediate)
+            poll_op = operations.active["id"] if measure_poll else None
+            poll_origin = operations.movement.w.at if measure_poll else None
             if intermediate:
                 sample, poll_start, poll_end, phase = checkpoints.pop(0)
             else:
-                poll_start = None if timing.closed else clock()
+                poll_start = None if timing.closed and not measure_poll else clock()
                 sample = source.poll()
                 poll_end = clock()
             now = clock() if intermediate else poll_end
             unconfirmed = _unconfirmed_sender(source, sample)
-            if not timing.closed:
+            if not timing.closed or measure_poll:
                 status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
                           else "cached" if (sample.generation, sample.sequence) == last_token
                           else "new" if _sender_fresh(sample, now) else "stale")
+            if not timing.closed:
                 stage = ("post_save" if timing.saved else "settling" if started else
                          "armed" if arm_point is not None else "candidate")
                 timing.poll(sample, poll_end, poll_start, status,
@@ -642,7 +659,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # A cached final probe or publication during the key hold
                     # is not a post-key acquisition. Do not spend stability
                     # credit, or let it mint a destination tracking identity.
+                    prior_wait = clock() if measure_poll else None
                     sleep(.05)
+                    if measure_poll:
+                        field_polls.note(operation=poll_op, sample=sample,
+                                         pre_send_at=poll_origin, status=status,
+                                         poll_start=poll_start, poll_end=poll_end,
+                                         wait_start=prior_wait, requested=.05,
+                                         wait_end=clock(), switching=False)
                     continue
                 timing.mark("recognition_start")
                 if intermediate and phase == "drain" and type(detector) is Detector:
@@ -697,6 +721,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         selection_track = InitialSelection(ob,sample)
                 active_track = initial or selection_track
                 rejected = False
+                movement_rejection_code = None
                 try:
                     if walk is not None:
                         # The first frame used by a new destination tracker binds
@@ -730,6 +755,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             raise Halt("fixed pane contradiction during difficulty movement")
                 except Halt as exc:
                     rejected = True
+                    movement_rejection_code = (exc.code if isinstance(exc, SelectionRejected)
+                                               else "route_or_tracking_rejected")
                     if active_track is not None:
                         timing.failure(active_track, exc)
                     if active_track is not None and ob.parts is not None and active_track.reference.parts is not None:
@@ -738,7 +765,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         from tools.select_collection_start import digit_failures
                         try:
                             trace = active_track.evaluated_trace
-                            report = {"tracking": trace.status if trace else "not evaluated",
+                            report = {"stage": "arrival" if active_track is selection_track else "initial",
+                                      "operation_id": operations.active["id"] if operations.active else None,
+                                      "reference": {"sequence": active_track.reference_token[0],
+                                                    "at": active_track.reference_token[1]},
+                                      "observed": operations.frame(sample),
+                                      "reason_code": movement_rejection_code,
+                                      "tracking": trace.status if trace else "not evaluated",
                                       "digit_failures": digit_failures(active_track.reference, ob),
                                       "reference_levels": active_track.reference.levels,
                                       "observed_levels": ob.levels,
@@ -753,7 +786,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     if active_track is not None:
                         timing.evaluated(active_track, ob)
                     if operations.movement:
-                        operations.movement.observe(sample, ob, active_track, rejected, clock()-poll_end)
+                        operations.movement.observe(sample, ob, active_track, rejected, clock()-poll_end,
+                                                    rejection_code=movement_rejection_code)
                 if walk is None:
                     ready = None
                     if arm_point is None:
@@ -965,7 +999,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         if key == "DOWN":
                             entry["witness"] = walk.route._arrow_witness
                         trace = MovementTrace(log, timing.trial, entry.get("id"),
-                                              walk.route._arrow_witness, walk.route.up)
+                                              walk.route._arrow_witness, walk.route.up,
+                                              archive=field_archive)
                         if observe_down:
                             guard(key == "DOWN", "passive mode requires Down")
                             return _passive_down(source, detector, region, win, walk.route,
@@ -974,7 +1009,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         entry["adapter_called"] = True
                         if hasattr(win, "last_tap_receipt"):
                             win.last_tap_receipt = None
-                        win.tap(key)
+                        try:
+                            win.tap(key)
+                        finally:
+                            # Only retain the pre-send crops AFTER the input
+                            # adapter has attempted release. No extra work
+                            # or disk I/O in the requested key hold.
+                            if field_archive is not None:
+                                field_archive.note("source", final, last_ob)
 
                     def tap(key):
                         # Walk consumed pending before invoking this callback.
@@ -1017,10 +1059,20 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                                   "initial title motion; waiting for verified position"))
                     op_before = operations.number
                     timing.mark("walk_start")
-                    walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
-                               timestamp=sample.at, save=save, tap=tap, now=now,
-                               tracking=evidence, checkpoint=intermediate,
-                               candidate_identity=selection_track.identity if selection_track is not None else None)
+                    try:
+                        walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
+                                   timestamp=sample.at, save=save, tap=tap, now=now,
+                                   tracking=evidence, checkpoint=intermediate,
+                                   candidate_identity=selection_track.identity if selection_track is not None else None)
+                    except Halt:
+                        # The route/settling gate can reject after an ordinary
+                        # observation looked valid. Keep that decision token,
+                        # but never attribute a newly started arrow's failure
+                        # to this completed observation.
+                        if (operations.number == op_before and operations.movement
+                                and operations.movement.w.settled_at == sample.at):
+                            operations.movement.reject_decision(sample)
+                        raise
                     if (operations.number == op_before and not walk.done and active_track is not None
                             and walk.route.last is not None
                             and active_track.identity == walk.route.last.static_arrival_identity):
@@ -1088,9 +1140,16 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             # period. Down can still be awaiting a destination while a
             # readable source echo is shown. Do not add a full extra wait
             # after costly recognition, or shift the acquisition deadline.
-            delay = .05 - (clock()-poll_end) if switching else .05
+            before_wait = clock() if measure_poll else None
+            delay = .05 - ((before_wait if measure_poll else clock())-poll_end) if switching else .05
             if delay > 0:
                 sleep(delay)
+            if measure_poll:
+                field_polls.note(operation=poll_op, sample=sample,
+                                 pre_send_at=poll_origin, status=status,
+                                 poll_start=poll_start, poll_end=poll_end,
+                                 wait_start=before_wait, requested=delay,
+                                 wait_end=clock(), switching=switching)
             timing.mark("wait_end")
     except _DiagnosticComplete as exc:
         reason = str(exc)
@@ -1126,6 +1185,21 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     log("[WARN] Start diagnostics incomplete")
                     if diagnostic_archive is not None and reason == "diagnostic_before_input":
                         raise
+                finally:
+                    # Diagnostic output is emitted only after disarm.
+                    if field_polls is not None:
+                        try:
+                            field_polls.finish(log)
+                        except Exception:
+                            log("[WARN] Movement polling diagnostics incomplete")
+                    # No archive I/O on the live acquisition path.
+                    if field_archive is not None:
+                        try:
+                            recorder.catalog._check()
+                            if field_archive.finish():
+                                log("[MOVE_ARCHIVE] local diagnostic crops saved")
+                        except Exception:
+                            log("[WARN] Movement diagnostic archive incomplete")
 
 
 def run_images(path, detector, recorder, *, once=False, region=None):
@@ -1174,6 +1248,8 @@ def main(argv=None):
     diagnostics.add_argument("--diagnose-one", action="store_true", help="at most one automatic arrow")
     diagnostics.add_argument("--diagnose-start", action="store_true",
                         help="Spout: first save and post-save checks only, no arrow; write timing ZIP")
+    parser.add_argument("--capture-movement-frames", action="store_true",
+                        help="--diagnose-one only: local bounded raw crop archive")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--session", type=int, default=1)
     parser.add_argument("--out", type=Path)
@@ -1205,6 +1281,8 @@ def main(argv=None):
     if (args.diagnose_start or args.observe_down or args.diagnose_one) and (args.mode not in ("down", "all") or args.simulate
                                 or args.count != 2 or not args.out or args.out.exists()):
         parser.error("diagnostics require live Down/All, count 2 and a new --out")
+    if args.capture_movement_frames and not args.diagnose_one:
+        parser.error("--capture-movement-frames requires --diagnose-one")
     if args.simulate:
         if args.mode not in ("down", "all"):
             parser.error("--simulate requires Down or All")
@@ -1276,6 +1354,8 @@ def main(argv=None):
                                     count=args.count, reverse=args.reverse, region=args.region,
                                     variant_policy=variant_policy, observe_down=args.observe_down,
                                     diagnose_one=args.diagnose_one,
+                                    movement_archive=catalog.root/"movement-frames.zip"
+                                    if args.capture_movement_frames else None,
                                     diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)
             finally:
                 source.close()

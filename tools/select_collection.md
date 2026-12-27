@@ -467,3 +467,48 @@ R80の再修正では、緑色がごく弱くなった縁を色差だけで判�
 限り混在保留専用の根拠に加える。孤立点、白／無彩色、離れた文字、
 余白や背景の不成立は許可しない。通常認識・保存・承認・重複の判定を
 変更せず、一時的な混在を候補固定に使わない方式を維持する。
+
+### Windows単発診断：切替中の候補と取得待ちの再確認
+
+通常巡回は実機再評価まで保留する。直近の単発診断で、Downの移動・保存・
+最終行認定、AllのADV初回認識・連続証明・保存許可はそれぞれ別の段階だった。
+
+- Downで移動元の右一覧に区別できる保持行があり、切替画面の新しい枠・曲名を
+  読めても直下の移動先がまだ裏付けられない場合は `candidate`（仮候補）。
+  固定・安定時間・保存には使わない。同じ操作で最初の仮候補を保持し、送信直前の
+  基準時刻から400ms以内に独立に裏付けられた到着だけを新しい基準にする。
+  仮候補を後から期限外の一致で救済せず、`arrival_expired` で停止する。
+  既存の行情報不足時の厳格なフォールバックと、飛び越し・混在・矛盾の拒否は維持。
+- Down到着待ちでは読取可能な元枠の処理時間も既存の50ms取得周期に含める。
+  350ms鮮度上限、400ms照合期限、全方向12ms、再送禁止は不変。
+  `[MOVE_POLL]` は単発診断の取得時間、待ち開始までの処理、要求待ちと実待ちの
+  数値記録（最大64件、処理終了後に出力）。`row_outcome=verified_one_row` と
+  `adjacent_matched` は別。保存が成功し `count_limit` で終わっても未認定の
+  1行移動を成功扱いしない。取得時刻固定で期限外の場合は認定を緩めない。
+- Allの横移動では、`first_valid`（最初の判読可能な移動先）と `pin`／`basis`
+  （固定基準）、`static_reference`（静止証明の基準）を分けて確認する。
+  `first_raw_difference`、`first_nontext_difference`、`stationary_failure_detail`、
+  `first_rejection`、`decision_comparison` は別の観測。静止証明が未成立でも
+  画像差を記録するが、許容幅を広げたり終点一致で失った連続性を復活させたりしない。
+  `[START_EVIDENCE]` の stage が initial か arrival かを確認する。
+
+必要な場合だけ、新しい出力先で単発診断に `-CaptureMovementFrames` を追加する。
+旧7枚校正・承認ファイル・入力解像度と回転は再試験前に確認する。まず
+`git pull --ff-only` で作業ブランチを更新し、報告されたHEADとtreeを照合する。
+同じ出力先は再利用しない。
+
+```powershell
+# $cal は従来使っている校正JSONのパス。$base はローカルの検証用ディレクトリ。
+$run = Join-Path $base ("down-" + [Guid]::NewGuid().ToString("N"))
+.\tools\Collect-Select.ps1 -Mode Down -Count 2 -Rotate 90 -Calibration $cal -Out $run -DiagnoseOne -CaptureMovementFrames
+$run = Join-Path $base ("all-" + [Guid]::NewGuid().ToString("N"))
+.\tools\Collect-Select.ps1 -Mode All -Count 2 -Rotate 90 -Calibration $cal -Out $run -DiagnoseOne -CaptureMovementFrames
+```
+
+移動元・最初の仮候補・最初の判読可能な到着・最初の非文字差・最初の静止証明失敗・
+最初の拒否・最後の観測のうち実際に存在した最大7フレームについて、同一フレームの
+収集用5領域の原本PNGを `movement-frames.zip` に保存する。判読不能で領域がない場合は
+manifestで区別し、全画面や送信元名・ローカルパスは含めない。アーカイブは単発診断
+専用・明示指定時のみ・入力解除と処理終了後に書き込み、既存ファイルは上書きしない。
+画像はローカル検証専用でGitHubに添付しない。失敗・不一致時は通常巡回せず停止し、
+数値ログと必要な画像を非公開で確認する。実機での画像差の原因はこの模擬試験で断定しない。
