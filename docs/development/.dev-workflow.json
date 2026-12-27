@@ -1,7 +1,7 @@
 {
   "files": {
     "README.md": "10796f857bcc673f3a44a53feba1c3a447e5af8debbd94119172b9501982cf48",
-    "documentation.md": "5dda766ee61a598256f37e8f9843592d0401ea468b1ee342a3625676198f1536",
+    "documentation.md": "666da161fef8fc26a25f63da6c21b49af766281e94490feeca00a3851851d8e3",
     "handoff.md": "a8073c975cffa94c4f4d996cc106a141d0c17f2f4b14ff49360e8a309514e4db",
     "issue-workflow.md": "8c31b16857b8a8f83afc1ba6a650ae73ba319a54777ad7568970cc9429226581",
     "pitfalls.md": "0cb9799e8e40e9efa0072bd6297af2432b32a1d3a85f6ad96e27b35d39aab1bc",
@@ -22,7 +22,7 @@
     "verification.md": "ee8d40bf3816f4a706b86ce65838463cc0e9adbb35c499a6dc01e29f5cde5bae"
   },
   "schema_version": 1,
-  "source_commit": "c03181f4b94ad7a49648e9694d148fa083ec09c9",
+  "source_commit": "839e3cc7983c8690c3be503eae61f8bacde89b53",
   "source_repository": "dj-kata/dev-workflow",
   "status": "development",
   "version": "1.1.0-dev.1"
