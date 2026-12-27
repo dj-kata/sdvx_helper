@@ -9,7 +9,7 @@ import pickle
 import traceback
 import os
 
-from PySide6.QtCore import Signal, QThread, QUrl, Qt
+from PySide6.QtCore import Signal, QThread, QTimer, QUrl, Qt
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLineEdit, QSpinBox, QCheckBox, QPushButton,
                                QGroupBox, QFileDialog, QTabWidget, QWidget,
@@ -365,6 +365,55 @@ class ConfigDialog(QDialog):
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
+
+    _WORKER_BUTTONS = {
+        "_alllog_worker": "_alllog_import_btn",
+        "_img_worker": "_img_import_btn",
+        "_portal_upload_worker": "_portal_upload_btn",
+    }
+
+    def has_active_workers(self):
+        # The workers' result/error signals are not proof that QThread.run()
+        # has returned. Keep references through terminal callback processing.
+        return any(getattr(self, attr, None) is not None
+                   for attr in self._WORKER_BUTTONS)
+
+    def _wait_for_workers(self):
+        if not self.has_active_workers():
+            return False
+        QMessageBox.warning(self, self.ui.message.warning_title,
+            "データ処理中です。完了するか、キャンセル処理が終了してから閉じてください。"
+            if self.config.language == "ja" else
+            "Data processing is in progress. Wait for it to finish or for cancellation to complete before closing.")
+        return True
+
+    def _release_worker(self, attr):
+        worker = getattr(self, attr)
+        if worker is None:
+            return
+        if not worker.isFinished() or not worker.wait(0):
+            # Import workers emit custom finished(int,int) inside run().
+            # Avoid blocking the GUI or dropping the last QThread reference
+            # until actual termination, not merely a result notification.
+            QTimer.singleShot(25, self, lambda: self._release_worker(attr))
+            return
+        worker.deleteLater()
+        setattr(self, attr, None)
+        getattr(self, self._WORKER_BUTTONS[attr]).setEnabled(True)
+
+    def reject(self):
+        if not self._wait_for_workers():
+            super().reject()
+
+    def done(self, result):
+        if not self._wait_for_workers():
+            super().done(result)
+
+    def closeEvent(self, event):
+        if self._wait_for_workers():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # ── タブ作成 ─────────────────────────────────────────────────────────────
 
@@ -1051,6 +1100,8 @@ class ConfigDialog(QDialog):
     # ── ボタンハンドラ ────────────────────────────────────────────────────────
 
     def _on_alllog_import(self):
+        if self._alllog_worker is not None:
+            return
         path = self.alllog_path_edit.text().strip()
         if not path or not os.path.isfile(path):
             QMessageBox.warning(self, self.ui.message.warning_title, "有効なファイルを指定してください")
@@ -1079,27 +1130,24 @@ class ConfigDialog(QDialog):
         self._alllog_status_label.setText(f"{current} / {total}")
 
     def _on_alllog_finished(self, registered: int, total: int):
-        self._alllog_import_btn.setEnabled(True)
         self._alllog_cancel_btn.setVisible(False)
         self._alllog_progress.setValue(self._alllog_progress.maximum())
         self._alllog_status_label.setText(f"完了: {registered} / {total} 件登録")
-        self._alllog_worker = None
         self.import_finished.emit()
+        self._release_worker("_alllog_worker")
 
     def _on_alllog_error(self, msg: str):
-        self._alllog_import_btn.setEnabled(True)
         self._alllog_cancel_btn.setVisible(False)
         self._alllog_progress.setVisible(False)
         self._alllog_status_label.setText(f"エラー: {msg}")
-        self._alllog_worker = None
         QMessageBox.critical(self, "エラー", f"alllog.pkl の読み込みに失敗しました:\n{msg}")
+        self._release_worker("_alllog_worker")
 
     def _on_alllog_import_cancel(self):
         if self._alllog_worker:
             self._alllog_worker.cancel()
-        self._alllog_import_btn.setEnabled(True)
         self._alllog_cancel_btn.setVisible(False)
-        self._alllog_status_label.setText("キャンセルしました")
+        self._alllog_status_label.setText("キャンセル中...")
 
     def _confirm_and_import_uploaded_scores(self, alllog_path: str):
         """alllog.pkl と同じ v1 ルート配下の uploaded_score.pkl を任意で取り込む。"""
@@ -1138,6 +1186,8 @@ class ConfigDialog(QDialog):
 
     def _on_portal_upload_all(self):
         """全プレーログをPortalに送信"""
+        if self._portal_upload_worker is not None:
+            return
         if self.portal_manager is None or self.result_database is None:
             QMessageBox.warning(self, self.ui.message.warning_title,
                                 self.ui.portal.upload_no_token)
@@ -1180,7 +1230,6 @@ class ConfigDialog(QDialog):
         self._portal_upload_worker.start()
 
     def _on_portal_upload_finished(self, success: bool, detail: str):
-        self._portal_upload_btn.setEnabled(True)
         if success:
             self._portal_status_label.setText(detail or self.ui.portal.upload_status_ok)
         else:
@@ -1189,12 +1238,11 @@ class ConfigDialog(QDialog):
             )
 
     def _cleanup_portal_upload_worker(self):
-        worker = self._portal_upload_worker
-        if worker is not None:
-            worker.deleteLater()
-            self._portal_upload_worker = None
+        self._release_worker("_portal_upload_worker")
 
     def _on_result_images_import(self):
+        if self._img_worker is not None:
+            return
         path = self.result_image_path_edit.text().strip()
         if not path or not os.path.isdir(path):
             QMessageBox.warning(self, self.ui.message.warning_title, "有効なフォルダを指定してください")
@@ -1222,21 +1270,19 @@ class ConfigDialog(QDialog):
         self._img_status_label.setText(f"解析中... ({current}/{total})")
 
     def _on_img_import_finished(self, registered, total):
-        self._img_import_btn.setEnabled(True)
         self._img_progress.setVisible(False)
         self._img_cancel_btn.setVisible(False)
         self._img_status_label.setText(f"完了: {registered}/{total} 件を登録しました")
-        self._img_worker = None
         self.import_finished.emit()
         # MainWindow側でデータを再読み込みさせるためにリクエストを飛ばす
         self.result_images_import_requested.emit(self.result_image_path_edit.text().strip())
+        self._release_worker("_img_worker")
 
     def _on_img_import_error(self, message):
-        self._img_import_btn.setEnabled(True)
         self._img_progress.setVisible(False)
         self._img_cancel_btn.setVisible(False)
         self._img_status_label.setText(f"エラー: {message}")
-        self._img_worker = None
+        self._release_worker("_img_worker")
 
     def _on_result_images_import_cancel(self):
         if self._img_worker:
@@ -1462,6 +1508,8 @@ class ConfigDialog(QDialog):
 
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
+        if self._wait_for_workers():
+            return
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
         self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()

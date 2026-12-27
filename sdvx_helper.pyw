@@ -762,7 +762,9 @@ class MainWindow(MainWindowUI):
                 # Commit the choice only after old-account shutdown. The
                 # current Config/DB remains bound to its original account.
                 self._account_pending_registry = candidate
-                self.close()
+                if not self.close():
+                    self._account_pending_registry = None
+                    self.refresh_account_menu()
             else:
                 candidate.save()
                 self.accounts = candidate
@@ -799,6 +801,11 @@ class MainWindow(MainWindowUI):
 
     def open_config_dialog(self):
         """設定ダイアログを開く"""
+        old_dialog = getattr(self, "_account_config_dialog", None)
+        if old_dialog is not None and (old_dialog.isVisible() or old_dialog.has_active_workers()):
+            old_dialog.raise_()
+            old_dialog.activateWindow()
+            return
         previous_config = deepcopy(vars(self.config))
         dialog = ConfigDialog(self.config, self.result_database,
                               rival_manager=self.rival_manager,
@@ -2090,6 +2097,11 @@ class MainWindow(MainWindowUI):
         # Reentrant event processing during shutdown must not save a choice
         # before services have joined. A normal window close accepts once.
         if self.__dict__.get("_account_closing", False):
+            event.ignore()
+            return
+        dialog = self.__dict__.get("_account_config_dialog")
+        if dialog is not None and dialog.has_active_workers():
+            dialog._wait_for_workers()
             event.ignore()
             return
         self._account_closing = True
