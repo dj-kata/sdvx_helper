@@ -216,6 +216,42 @@ def _unconfirmed_sender(source, sample):
             or sample is None and getattr(source, "poll_reason", None) == "sender_new_unconfirmed")
 
 
+@dataclass(frozen=True, eq=False)
+class _SourceEcho:
+    """One fully classified Down source echo, scoped to its operation.
+
+    Only share recognition results after exact equality of independently
+    acquired *entire* effective RGB images. This is not a sample cache:
+    the caller still has to validate/consume the actual new acquisition.
+    """
+
+    witness: object
+    generation: object
+    sequence: int
+    at: float
+    size: tuple
+    pixels: bytes
+    observation: object
+    detector: object
+    config: tuple
+
+    @staticmethod
+    def configuration(detector):
+        return (id(detector.calibration), detector.rotate, detector.flip_y, detector.last)
+
+    @staticmethod
+    def pending(witness, now):
+        return (witness is not None and witness.key == "DOWN"
+                and not witness.arrived and witness.skip is None
+                and witness.conflict is None and 0 <= now-witness.at < .4)
+
+    def matches(self, witness, sample, image, pixels):
+        return (witness is self.witness and sample.generation == self.generation
+                and sample.sequence > self.sequence and sample.at > self.at
+                and self.configuration(self.detector) == self.config
+                and image.size == self.size and pixels == self.pixels)
+
+
 def run_manual(source, detector, recorder, *, once=False, region=None, stop=lambda: False,
                clock=time.monotonic, sleep=time.sleep, log=log):
     stable = Stable(.60)
@@ -537,6 +573,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     worker = None
     in_flight = None
     caught_up = False
+    poll_pending = False
+    source_echo = None
 
     def checkpoint(*, phase="boundary"):
         # One publication in processing and at most one waiting behind it.
@@ -551,6 +589,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             log("[WAIT] 起動時のF8長押しは受付しません。一度離してください")
         while True:
             switching = False
+            exact_echo = False
             if win.pressed(win.F9):
                 raise Halt("F9 stop")
             if started or arm_point is not None:
@@ -568,10 +607,24 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 poll_end = clock()
             now = clock() if intermediate else poll_end
             unconfirmed = _unconfirmed_sender(source, sample)
+            pending_witness = walk.route._arrow_witness if walk is not None else None
+            echo_wait = (not intermediate and not unconfirmed and _sender_fresh(sample, now)
+                         and _SourceEcho.pending(pending_witness, now))
+            if (source_echo is not None and
+                    (not echo_wait or source_echo.witness is not pending_witness
+                     or sample.generation != source_echo.generation
+                     or (sample.sequence == source_echo.sequence and sample.at != source_echo.at))):
+                source_echo = None
+            if source_echo is not None and sample.sequence == source_echo.sequence:
+                cached = apply_region(sample.image, region)
+                if (cached.mode != "RGB" or cached.size != source_echo.size
+                        or cached.tobytes() != source_echo.pixels):
+                    source_echo = None
             if not timing.closed or measure_poll:
                 status = ("unconfirmed" if unconfirmed else "disconnected" if sample is None
                           else "cached" if (sample.generation, sample.sequence) == last_token
                           else "new" if _sender_fresh(sample, now) else "stale")
+            poll_pending = measure_poll
             if not timing.closed:
                 stage = ("post_save" if timing.saved else "settling" if started else
                          "armed" if arm_point is not None else "candidate")
@@ -659,6 +712,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # A cached final probe or publication during the key hold
                     # is not a post-key acquisition. Do not spend stability
                     # credit, or let it mint a destination tracking identity.
+                    source_echo = None
                     prior_wait = clock() if measure_poll else None
                     sleep(.05)
                     if measure_poll:
@@ -667,13 +721,34 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                          poll_start=poll_start, poll_end=poll_end,
                                          wait_start=prior_wait, requested=.05,
                                          wait_end=clock(), switching=False)
+                        poll_pending = False
                     continue
                 timing.mark("recognition_start")
+                # A new old-selection frame is frequently byte-identical
+                # during a Down transition. Save the full effective RGB
+                # pixels before classification; no crop-only, approximate
+                # or token-only match can certify an echo. Changes anywhere
+                # in that image still take the ordinary detector path.
+                echo_image = apply_region(sample.image, region) if echo_wait else None
+                echo_pixels = (echo_image.tobytes() if echo_image is not None
+                               and echo_image.mode == "RGB" else None)
+                exact_echo = (echo_pixels is not None and source_echo is not None
+                              and source_echo.matches(pending_witness, sample,
+                                                      echo_image, echo_pixels))
+                echo_reference = source_echo
+                source_echo = None
                 if intermediate and phase == "drain" and type(detector) is Detector:
                     caught_up = True
                     pinned = initial or selection_track
                     guard(pinned is not None, "missing checkpoint reference")
                     ob = detector.observe_checkpoint(apply_region(sample.image, region), pinned.reference)
+                elif exact_echo:
+                    # All facts (including neighboring rows and vetoes)
+                    # came from exactly equal pixels. The new token is
+                    # still passed to prepare_down_arrival and Walk.
+                    ob = replace(echo_reference.observation)
+                elif echo_image is not None:
+                    ob = detector.observe(echo_image)
                 else:
                     ob = observe(detector, sample, region)
                 timing.observed(ob)
@@ -688,6 +763,22 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     down_status = walk.route.prepare_down_arrival(
                         ob, generation=sample.generation, sequence=sample.sequence,
                         at=sample.at, after=walk._after)
+                if exact_echo:
+                    guard(down_status == "source_echo", "exact source echo no longer matches route")
+                if (echo_pixels is not None and down_status == "source_echo"
+                        and _SourceEcho.pending(pending_witness, clock())):
+                    # At most one prior echo retained; a changed, missing,
+                    # unconfirmed or non-source observation breaks the chain.
+                    # The crop observations must still be from these same
+                    # pixels, not from a different/modified detector input.
+                    origin = (echo_reference.detector if exact_echo
+                              else getattr(ob, "_source_echo_detector", None))
+                    if (type(origin) is Detector
+                            and (exact_echo or echo_image.tobytes() == echo_pixels)):
+                        source_echo = _SourceEcho(pending_witness, sample.generation,
+                                                  sample.sequence, sample.at,
+                                                  echo_image.size, echo_pixels, ob,
+                                                  origin, _SourceEcho.configuration(origin))
                 # Each accepted key consumes its old tracking identity. A
                 # subsequent ordinary slot/row gets a new candidate from
                 # genuine observations; Route still validates the transition
@@ -1096,6 +1187,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         caught_up = False
                         initial = None
                         selection_track = None
+                        source_echo = None
                     if walk.done:
                         reason = walk.reason
                         return 0 if walk.completed else 1
@@ -1134,6 +1226,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 log("[WAIT] F8解放済み。固定位置と新規フレームの安定を確認中")
             latch = active
             if checkpoints or intermediate:
+                if poll_pending:
+                    field_polls.note(operation=poll_op, sample=sample,
+                                     pre_send_at=poll_origin, status=status,
+                                     poll_start=poll_start, poll_end=poll_end,
+                                     processing_end=clock(), wait_start=None,
+                                     requested=None, wait_end=None, switching=switching)
+                    poll_pending = False
                 continue
             timing.mark("wait_start")
             # Count recognition of transition frames towards the polling
@@ -1142,6 +1241,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             # after costly recognition, or shift the acquisition deadline.
             before_wait = clock() if measure_poll else None
             delay = .05 - ((before_wait if measure_poll else clock())-poll_end) if switching else .05
+            if source_echo is not None and _SourceEcho.pending(source_echo.witness, clock()):
+                if exact_echo:
+                    # We already checked a genuine new publication, so
+                    # retry acquisition without another recognition wait.
+                    # If the next poll is cached, use a bounded backoff
+                    # rather than busy-waiting for the producer.
+                    delay = 0.
+                elif sample.sequence == source_echo.sequence and not switching:
+                    delay = min(delay, .016, .4-(clock()-source_echo.witness.at))
             if delay > 0:
                 sleep(delay)
             if measure_poll:
@@ -1150,6 +1258,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                  poll_start=poll_start, poll_end=poll_end,
                                  wait_start=before_wait, requested=delay,
                                  wait_end=clock(), switching=switching)
+                poll_pending = False
             timing.mark("wait_end")
     except _DiagnosticComplete as exc:
         reason = str(exc)
@@ -1167,9 +1276,22 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             log(f"[STOP] {reason}; explicit restart required")
         raise
     finally:
+        # Capture processing end before shutdown/disarm bookkeeping. A stop
+        # or completion inside processing can bypass the wait sites entirely.
+        terminal_end = clock() if poll_pending else None
         if worker is not None:
             worker.shutdown(wait=True)
         win.disarm()
+        if poll_pending:
+            try:
+                field_polls.note(operation=poll_op, sample=sample,
+                                 pre_send_at=poll_origin, status=status,
+                                 poll_start=poll_start, poll_end=poll_end,
+                                 processing_end=terminal_end, wait_start=None,
+                                 requested=None, wait_end=None, switching=switching,
+                                 terminal=True)
+            except Exception:
+                log("[WARN] Terminal movement polling diagnostics incomplete")
         try:
             if walk:
                 operations.end(walk, reason, last_observed_sample)

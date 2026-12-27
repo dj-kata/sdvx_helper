@@ -95,6 +95,68 @@ class FieldArchiveTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[-1][12:]), {"omitted": 3})
         self.assertNotIn("private-sender", "".join(rows))
 
+    def test_terminal_processing_without_wait_and_bounded_tail(self):
+        trace = FieldPollingTrace()
+        for seq in range(trace.LIMIT + 2):
+            trace.note(operation=7, sample=SimpleNamespace(sequence=seq, at=2.),
+                       pre_send_at=1., status="new", poll_start=2., poll_end=2.01,
+                       wait_start=2.02, requested=0., wait_end=2.02, switching=True)
+        trace.note(operation=7, sample=SimpleNamespace(sequence=1001, at=3.),
+                   pre_send_at=1., status="new", poll_start=3., poll_end=3.01,
+                   wait_start=None, requested=None, wait_end=None, switching=False,
+                   processing_end=3.08, terminal=True)
+        rows = []
+        trace.finish(rows.append)
+        values = [json.loads(row[12:]) for row in rows]
+        self.assertEqual(len(values), trace.LIMIT+1)
+        self.assertEqual(values[-1], {"omitted": 3})
+        terminal = values[-2]
+        self.assertEqual((terminal["operation_id"], terminal["sequence"]), (7, 1001))
+        self.assertTrue(terminal["terminal"])
+        self.assertEqual(terminal["processing_ms"], 70)
+        for key in ("before_wait_ms", "requested_wait_ms", "actual_wait_ms"):
+            self.assertIsNone(terminal[key])
+        self.assertEqual(values[0]["actual_wait_ms"], 0)
+        self.assertFalse(values[0]["terminal"])
+        self.assertEqual(values[0]["processing_ms"], 10)
+
+    def test_terminal_poll_matches_horizontal_decision_and_normal_completion(self):
+        live.Movements.setUpClass()
+        original = app.run_auto
+        for change, saved in ((None, 2), ("jacket", 1), ("difficulty", 1)):
+            with self.subTest(change=change):
+                run = live.Movements()
+                self.addCleanup(run.doCleanups)
+                polls = []
+                def wrapper(*args, **kwargs):
+                    original_log = kwargs["log"]
+                    def log(line):
+                        original_log(line)
+                        if line.startswith("[MOVE_POLL] "):
+                            polls.append(json.loads(line[12:]))
+                    kwargs["log"] = log
+                    detector = args[1]
+                    observe = detector.observe
+                    def measured(image):
+                        result = observe(image)
+                        if args[3].taps:
+                            kwargs["sleep"](.003)
+                        return result
+                    with patch.object(detector, "observe", measured):
+                        return original(*args, **kwargs)
+                with patch.object(app, "run_auto", wrapper):
+                    self.assertEqual(run.drive(change=change)[0], saved)
+                terminal = polls[-1]
+                self.assertTrue(terminal["terminal"])
+                self.assertEqual(terminal["operation_id"], run.end["id"])
+                self.assertEqual(terminal["sequence"], run.end["decision_frame"]["sequence"])
+                self.assertEqual(terminal["after_pre_send_ms"], run.end["decision_frame"]["ms"])
+                self.assertEqual(sum(row["terminal"] for row in polls), 1)
+                self.assertIsNone(terminal["actual_wait_ms"])
+                self.assertIsNone(terminal["requested_wait_ms"])
+                self.assertGreaterEqual(terminal["processing_ms"], 3.)
+                self.assertNotIn("mock", json.dumps(polls))
+
     def test_archive_requires_limited_diagnostic(self):
         with self.assertRaisesRegex(Halt, "single-operation"):
             app.run_auto(None, None, None, None, mode="down", count=2,
@@ -127,8 +189,13 @@ class FieldArchiveTests(unittest.TestCase):
         self.assertIsNotNone(path)
         self.assertTrue(polls)
         self.assertTrue(any(row["switching"] for row in polls))
+        waits = [row for row in polls if not row["terminal"]]
+        self.assertTrue(waits)
         self.assertTrue(all(row["poll_ms"] >= 0 and row["actual_wait_ms"] >= 0
-                            for row in polls))
+                            for row in waits))
+        self.assertTrue(polls[-1]["terminal"])
+        self.assertIsNone(polls[-1]["actual_wait_ms"])
+        self.assertEqual(polls[-1]["sequence"], run.end["decision_frame"]["sequence"])
         with ZipFile(path) as z:
             data = json.loads(z.read("manifest.json"))
             frames = data["frames"]

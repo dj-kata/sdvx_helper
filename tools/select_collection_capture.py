@@ -1614,7 +1614,12 @@ class Detector:
         self.last = None
 
     def observe(self, image):
-        return self._observe(image, None)
+        result = self._observe(image, None)
+        if result.kind == "song":
+            # Provenance for exact-image Down echo reuse. A fabricated
+            # Observation or a checkpoint is not a full recognition.
+            result._source_echo_detector = self
+        return result
 
     def observe_checkpoint(self, image, verified):
         """Catch up with a queued publication without repeating identical panel OCR."""

@@ -86,22 +86,31 @@ class FieldPollingTrace:
         self.omitted = 0
 
     def note(self, *, operation, sample, pre_send_at, status,
-             poll_start, poll_end, wait_start, requested, wait_end, switching):
+             poll_start, poll_end, wait_start, requested, wait_end, switching,
+             processing_end=None, terminal=False):
         if len(self.rows) >= self.LIMIT:
             self.omitted += 1
-            return
+            if not terminal:
+                return
+            # Keep the last acquisition that actually made the stop/complete
+            # decision even when the earlier diagnostic buffer filled up.
+            self.rows.pop()
         at = getattr(sample, "at", None)
         sequence = getattr(sample, "sequence", None)
         at = at if isinstance(at, (int, float)) and isfinite(at) else None
         def ms(seconds):
             return round(seconds*1000, 3)
+        processing_end = processing_end if processing_end is not None else wait_start
         self.rows.append(dict(operation_id=operation, sequence=sequence if type(sequence) is int else None,
                               after_pre_send_ms=ms(at-pre_send_at) if at is not None else None,
                               status=status, switching=bool(switching),
+                              terminal=bool(terminal),
                               poll_ms=ms(poll_end-poll_start),
-                              before_wait_ms=ms(wait_start-poll_end),
-                              requested_wait_ms=ms(max(0, requested)),
-                              actual_wait_ms=ms(wait_end-wait_start)))
+                              processing_ms=ms(processing_end-poll_end),
+                              before_wait_ms=None if wait_start is None else ms(wait_start-poll_end),
+                              requested_wait_ms=None if requested is None else ms(max(0, requested)),
+                              actual_wait_ms=None if wait_start is None or wait_end is None
+                              else ms(wait_end-wait_start)))
 
     def finish(self, log):
         for row in self.rows:
