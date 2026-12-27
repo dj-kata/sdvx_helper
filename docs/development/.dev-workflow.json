@@ -22,8 +22,8 @@
     "verification.md": "ee8d40bf3816f4a706b86ce65838463cc0e9adbb35c499a6dc01e29f5cde5bae"
   },
   "schema_version": 1,
-  "source_commit": "839e3cc7983c8690c3be503eae61f8bacde89b53",
+  "source_commit": "07751d4627079d96867e838e19c80081586284a7",
   "source_repository": "dj-kata/dev-workflow",
-  "status": "development",
-  "version": "1.1.0-dev.1"
+  "status": "stable",
+  "version": "1.1.0"
 }
