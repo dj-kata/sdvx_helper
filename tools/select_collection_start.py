@@ -569,6 +569,9 @@ class InitialSelection:
         self.deadline = None
         self.wait_detail = ""
         self.last_observation = observation
+        self.reference_token = self.last_observation_token = (self.seq, self.at)
+        self.pane_tracker = None
+        self.pane_snapshot = None
         self.tracker = None
         self.last_periods = None
         self.identity = object()
@@ -587,7 +590,11 @@ class InitialSelection:
                 self.tracker = MarqueeTracker(measure_candidates=False)
                 self._cached_trace = self.tracker.observe(masks, generation=self.generation,
                                                           sequence=self.seq, at=self.at)
-                self._trace_token = (self.seq,self.at,observation.sig.exact_key)
+            from tools.select_collection_panes import PaneEvidence
+            self.pane_tracker = PaneEvidence()
+            self.pane_snapshot = self.pane_tracker.observe(
+                masks,generation=self.generation,sequence=self.seq,at=self.at,trace=self._cached_trace)
+            self._trace_token = (self.seq,self.at,observation.sig.exact_key)
 
     def check_deadline(self, now):
         guard(self.deadline is None or now <= self.deadline,
@@ -614,24 +621,38 @@ class InitialSelection:
         guard(now-self.at <= 1.2,
               "initial capture stalled or sender notification unavailable; explicit restart required")
 
+    def _remember(self, observation):
+        self.last_observation = observation
+        self.last_observation_token = (self.seq,self.at)
+
     @staticmethod
-    def _row_support(a, b, *, require_retained=False):
+    def _row_support(a, b, *, require_retained=False, tracked_selected=False):
         # A missing optional neighbor is not a contradiction on the ordinary
         # path. During marquee tracking do not resurrect previously observed
         # structural evidence once it has disappeared.
         rows = [(getattr(a.sig, "row", None), getattr(b.sig, "row", None))]
         rows += [(getattr(a, k, None), getattr(b, k, None)) for k in
                  ("adjacent_above", "adjacent_below", "adjacent_two_below")]
-        for x, y in rows:
+        retained_neighbors = 0
+        for index, (x, y) in enumerate(rows):
             compare = getattr(x, "compare_row", None)
             if compare is None:
+                if tracked_selected and index == 0:
+                    return False
                 continue
             if y is None:
                 if require_retained:
                     return False
+            elif index == 0 and tracked_selected:
+                if not x.same_art(y):
+                    return False
+            elif tracked_selected:
+                if not x.same_position(y):
+                    return False
+                retained_neighbors += 1
             elif compare(y) == "contradiction":
                 return False
-        return True
+        return not tracked_selected or retained_neighbors > 0
 
     @staticmethod
     def _motion_pair(a, b, x, y, same, shifts):
@@ -647,22 +668,38 @@ class InitialSelection:
                    or translation(x[i], y[i]) is not None for i in range(3))
 
     def _trace(self, masks, log, key):
-        if self.tracker is None:
-            return None
         token = (self.seq,self.at,key)
         if token == self._trace_token:
             self.evaluated_trace = self._cached_trace
             return self._cached_trace
-        trace = self.tracker.observe(masks, generation=self.generation,
-                                     sequence=self.seq, at=self.at)
+        trace = (self.tracker.observe(masks, generation=self.generation,
+                                     sequence=self.seq, at=self.at) if self.tracker is not None else None)
         self.evaluated_trace = trace
         self._trace_token,self._cached_trace = token,trace
+        if self.pane_tracker is not None:
+            self.pane_snapshot = self.pane_tracker.observe(
+                masks, generation=self.generation, sequence=self.seq, at=self.at, trace=trace)
         panes = getattr(trace, "panes", ())
         periods = tuple(getattr(p, "period", None) for p in panes)
         if periods and any(p is not None for p in periods) and periods != self.last_periods:
             self.last_periods = periods
             log("[MARQUEE] independent period candidates " + str(periods))
         return trace
+
+    def observe_pane_sample(self, observation, sample):
+        """Record a successfully verified pre-send publication separately.
+
+        Legacy equal-time probes do not create positive new pane evidence.
+        This does not mutate the original tracker or its safety deadlines.
+        """
+        if self.pane_tracker is None or observation.parts is None:
+            return
+        previous = self.pane_snapshot
+        if previous is not None and (previous.sequence,previous.at)==(sample.sequence,sample.at):
+            return
+        masks = cap._collection_text_masks(observation.parts,clipped_status=False)
+        self.pane_snapshot = self.pane_tracker.observe(
+            masks,generation=sample.generation,sequence=sample.sequence,at=sample.at)
 
     def _track_current(self, trace, *, moving):
         if trace is None or trace.status != "tracking":
@@ -696,7 +733,9 @@ class InitialSelection:
         self.tracking = None
         self.restored_static = False
         if self.static_arrival_rows is not None:
-            self.last_observation = b
+            if b.parts is not None:
+                self._trace(cap._collection_text_masks(b.parts,clipped_status=False),log,b.sig.exact_key)
+            self._remember(b)
             return True
         if b.kind != "song" or b.sig is None:
             raise SelectionRejected("song screen unavailable during arm", "song_unavailable")
@@ -714,17 +753,34 @@ class InitialSelection:
             names = ", ".join(f"{d['slot']}.{d['place']}" for d in changed)
             raise SelectionRejected("level list changed during arm: " + names + "; tracking not evaluated",
                                     "levels_changed", changed)
-        if not self._row_support(a, b):
-            raise SelectionRejected("neighboring row contradiction during arm", "row_contradiction")
+        tracked_selected = False
+        if not self._row_support(a,b):
+            # Only an already authorized track with a fresh positive transition
+            # can supersede selected-title clipping. Neighbors must remain
+            # independently position-preserving, and nontext guards unchanged.
+            previous = self.last_observation
+            if (self.tracked_authorized and self.seq > self.last_observation_token[0]
+                    and self.at > self.last_observation_token[1]
+                    and not _raw_stationary_support(a,b)
+                    and not _raw_stationary_support(previous,b)
+                    and self._row_support(a,b,require_retained=True,tracked_selected=True)
+                    and self._row_support(previous,b,require_retained=True,tracked_selected=True)):
+                trace = self._trace(cap._collection_text_masks(b.parts,clipped_status=False),
+                                    log,b.sig.exact_key)
+                tracked_selected = bool(trace and trace.progressed and trace.status=="tracking"
+                                        and trace.ready and len(trace.panes)==3
+                                        and all(p.latest_positive for p in trace.panes))
+            if not tracked_selected:
+                raise SelectionRejected("neighboring row contradiction during arm", "row_contradiction")
         if self.deadline is None and a.sig.exact_key == b.sig.exact_key:
-            if self.tracker is not None:
+            if self.pane_tracker is not None:
                 trace=self._trace(cap._collection_text_masks(b.parts, clipped_status=False),log,b.sig.exact_key)
                 if self.tracked_authorized:
                     ready=self._track_current(trace,moving=False)
                     guard(self.tracking is not None,"initial tracked selection continuity lost; no arrow")
-                    self.last_observation=b
+                    self._remember(b)
                     return ready
-            self.last_observation = b
+            self._remember(b)
             return True
 
         digit_locations = []
@@ -751,9 +807,9 @@ class InitialSelection:
                 if self.tracked_authorized:
                     ready=self._track_current(trace,moving=False)
                     guard(self.tracking is not None,"initial tracked selection continuity lost; no arrow")
-                    self.last_observation=b
+                    self._remember(b)
                     return ready
-            self.last_observation = b
+            self._remember(b)
             return True
 
         support_failures = _raw_stationary_support(a, b, locations=digit_locations)
@@ -767,11 +823,11 @@ class InitialSelection:
         # The original position must be fully re-established after waiting,
         # and Walk will still require its normal new-frame stability window.
         if (self.deadline is not None and supported and same and all(same)
-                and self._row_support(a, b, require_retained=True)):
+                and self._row_support(a, b, require_retained=True, tracked_selected=tracked_selected)):
             if self.tracked_authorized:
                 ready=self._track_current(trace,moving=False)
                 guard(self.tracking is not None,"initial tracked selection continuity lost; no arrow")
-                self.last_observation=b
+                self._remember(b)
                 return ready
             if self._had_provisional:
                 # Legacy bounded return to the original position may still
@@ -780,7 +836,7 @@ class InitialSelection:
                 self.restored_static = True
                 self._had_provisional = False
                 self.tracker = None
-            self.last_observation = b
+            self._remember(b)
             return True
         old_witness = (supported and artist_fixed and not ambiguous and len(shifted) == 1
                        and shifted[0] in (0, 2) and stationary_titles
@@ -802,7 +858,7 @@ class InitialSelection:
                 # selection/row witnesses across the same comparison.
                 previous_failures = _raw_stationary_support(previous, b)
                 motion_witness = (not previous_failures
-                                  and self._row_support(previous,b,require_retained=True))
+                                  and self._row_support(previous,b,require_retained=True,tracked_selected=tracked_selected))
             else:
                 direct = self._motion_pair(a,b,raw_a,raw_b,same,shifts)
                 continuous = direct
@@ -814,8 +870,8 @@ class InitialSelection:
                     continuous = (not previous_failures
                                   and self._motion_pair(previous,b,prev_raw,raw_b,prev_same,prev_shifts))
                 motion_witness = direct and continuous
-            motion_witness = motion_witness and self._row_support(a,b,require_retained=True)
-        if (old_witness and self._row_support(a, b, require_retained=True)) or motion_witness:
+            motion_witness = motion_witness and self._row_support(a,b,require_retained=True,tracked_selected=tracked_selected)
+        if (old_witness and self._row_support(a, b, require_retained=True, tracked_selected=tracked_selected)) or motion_witness:
             qualified = self._track_current(trace,moving=True) if motion_witness else False
             if self.tracked_authorized and self.tracking is None:
                 raise Halt("initial tracked selection continuity lost; no arrow")
@@ -824,7 +880,7 @@ class InitialSelection:
                 self.wait_detail = ", ".join(_NAMES[i] for i in range(3) if not same[i])
                 log("[WAIT] initial title motion; verifying continuous scroll or pinned position (" + self.wait_detail + ")")
             self.check_deadline(now)
-            self.last_observation = b
+            self._remember(b)
             if qualified:
                 if not self.tracked_authorized:
                     self.tracked_authorized = True

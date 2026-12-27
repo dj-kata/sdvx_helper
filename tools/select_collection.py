@@ -18,6 +18,7 @@ import time
 from PIL import Image, ImageOps
 
 from tools import select_propose as proposal
+from tools import select_collection_capture as cap
 from tools.select_collection_capture import (
     Catalog, Detector, Stable, apply_region, load_calibration,
 )
@@ -289,10 +290,13 @@ class OperationTrace:
     def receipt(self, entry, win, error):
         actual = getattr(win, "last_tap_receipt", None) if entry["adapter_called"] else None
         entry["api_receipt"] = actual
+        if error and not entry["adapter_called"] and not entry.get("verification_rejection"):
+            entry["verification_rejection"] = {"stage":entry.get("verification_stage"),
+                                                  "reason":error}
         self.emit("request_result", id=entry["id"], key=entry["key"],
                   request_frame=entry["request_frame"], pre_send_frame=entry["pre_send_frame"],
                   adapter_called=entry["adapter_called"], api_receipt=actual,
-                  stop_reason=error)
+                  stop_reason=error, verification_rejection=entry.get("verification_rejection"))
 
     def observe(self, sample):
         op = self.active
@@ -344,11 +348,18 @@ class _DiagnosticComplete(Halt):
 def _passive_down(source, detector, region, win, route, trace, clock, sleep, log):
     """Compare publications only. The manual key time and count are unknown."""
     trace.start()
-    log("[PASSIVE] 自動入力なし。手動で↓を1回だけ押してください。5秒間観測、F9停止")
+    log("[PASSIVE] 自動入力なし。画面を見ながら、できるだけ早く手動で↓を1回だけ押してください。5秒間観測、F9停止")
     start = clock()
+    deadline = start + 5
     seq, at = trace.w.sequence, trace.w.at
+    first_new = last_new = None
+    status_counts = {}
+    max_gap = None
+    move_candidate_seen = destination_seen = False
+    failure = None
+    pane_tracker = pane_state = None
     try:
-        while clock() - start < 5:
+        while clock() < deadline:
             guard(not win.pressed(win.F9), "F9 stop")
             win._check_target()  # Allow a manual arrow without sampling it.
             sample = source.poll()
@@ -359,16 +370,77 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
             if (sample.sequence, sample.at) != (seq, at):
                 guard(sample.sequence > seq and sample.at > at, "passive publication regressed")
                 seq, at = sample.sequence, sample.at
-                if at > start:
-                    ob = observe(detector, sample, region)
-                    route.observe_passive_down(ob, generation=sample.generation, sequence=seq,
-                                               at=at, after=start)
-                    trace.observe(sample, ob, None, False, clock()-now)
+                if start < at <= deadline:
+                    publication = dict(sequence=seq, at=at)
+                    if first_new is None:
+                        first_new = publication
+                    if last_new is not None:
+                        gap = at - last_new["at"]
+                        max_gap = gap if max_gap is None else max(max_gap, gap)
+                    last_new = publication
+                    # Account for every publication, including one whose
+                    # observation raises before it can be classified.
+                    status = "processing_failed"
+                    try:
+                        ob = observe(detector, sample, region)
+                        route.observe_passive_down(ob, generation=sample.generation, sequence=seq,
+                                                   at=at, after=start)
+                        status = (trace.w.passive_state or "unverified"
+                                  if ob.kind == "song" and ob.sig is not None else "unreadable")
+                        # Passive diagnostic only: independent source/destination
+                        # epochs, never replay a cached or unknown frame. Head
+                        # candidates are deliberately excluded from auto input.
+                        if getattr(ob,"parts",None) and status in ("source_echo","destination"):
+                            from tools.select_collection_panes import PaneEvidence, compare_panes
+                            if status != pane_state:
+                                pane_tracker = PaneEvidence(measure_candidates=True)
+                                pane_state = status
+                            trace.w.passive_panes = pane_tracker.observe(
+                                cap._collection_text_masks(ob.parts,clipped_status=False),
+                                generation=sample.generation,sequence=seq,at=at)
+                            if status == "destination":
+                                trace.w.pane_comparison = compare_panes(
+                                    getattr(trace.w,"source_panes",None),trace.w.passive_panes)
+                        else:
+                            pane_tracker = pane_state = None
+                            trace.w.passive_panes = None
+                        destination_seen |= status == "destination"
+                        move_candidate_seen |= bool(trace.w.arrived or
+                                                    status in ("destination", "candidate", "skip", "contradiction"))
+                        trace.observe(sample, ob, None, False, clock()-now)
+                    finally:
+                        status_counts[status] = status_counts.get(status, 0) + 1
                     guard(not trace.w.skip, "passive suspected skip")
                     guard(trace.w.conflict is None, "passive row contradiction")
             sleep(.05)
+    except BaseException as exc:
+        failure = "Ctrl+C" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        raise
     finally:
+        ended_at = clock()
         trace.finish()
+        skip_seen = trace.w.skip is not None
+        conflict_seen = trace.w.conflict is not None
+        confirmed = destination_seen and not skip_seen and not conflict_seen
+        if failure is not None:
+            outcome, message = "interrupted", "観測中断。自動試験へ進まず再確認してください"
+        elif confirmed:
+            outcome, message = "completed_move_confirmed", "観測完了・移動確認。目視結果と照合してください"
+        else:
+            outcome, message = "completed_unconfirmed", "観測完了・移動未確認。自動試験へ進まず再試験してください"
+        # Keep the existing diagnostic completion/exit semantics. This
+        # summary is independent of input authorization and key receipts.
+        result = dict(trace.tags, outcome=outcome, message=message,
+                      stop_reason=failure if failure is not None else "passive_observation_complete",
+                      source=dict(sequence=trace.w.sequence, at=trace.w.at),
+                      started_at=start, ended_at=ended_at,
+                      first_new=first_new, last_new=last_new,
+                      new_publications=sum(status_counts.values()), status_counts=status_counts,
+                      first_new_wait_ms=round((first_new["at"]-start)*1000) if first_new else None,
+                      max_gap_ms=round(max_gap*1000) if max_gap is not None else None,
+                      move_candidate_seen=move_candidate_seen, skip_seen=skip_seen,
+                      conflict_seen=conflict_seen)
+        log("[PASSIVE_RESULT] " + json.dumps(result, ensure_ascii=False, allow_nan=False))
     raise _DiagnosticComplete("passive_observation_complete")
 
 
@@ -582,6 +654,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 if ob.reason != last_reason:
                     log("[OBS] " + ob.reason)
                     last_reason = ob.reason
+                down_status = None
+                if walk is not None and walk.route.waiting == "DOWN" and walk.route._arrow_witness is not None:
+                    down_status = walk.route.prepare_down_arrival(
+                        ob, generation=sample.generation, sequence=sample.sequence,
+                        at=sample.at, after=walk._after)
                 # Each accepted key consumes its old tracking identity. A
                 # subsequent ordinary slot/row gets a new candidate from
                 # genuine observations; Route still validates the transition
@@ -595,16 +672,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     old = walk.route.last
                     waiting = walk.route.waiting
                     if waiting == "DOWN":
-                        row = getattr(old.sig,"row",None)
-                        cmp = getattr(row,"compare_row",None)
-                        old_row = cmp is not None and cmp(getattr(ob.sig,"row",None)) == "match"
-                        # Historic raw similarity may identify a still-visible
-                        # old row for waiting only; it cannot authorize new input.
-                        old_visible = (old.unchanged(ob,walk.route.variant_policy)
-                                       or old.tracking_identity is not None and
-                                       replace(old,tracking_identity=None).unchanged(
-                                           ob,walk.route.variant_policy))
-                        candidate = not old_visible and not old_row
+                        candidate = down_status == "destination"
                     else:
                         candidate = ob.slot == old.slot + (1 if waiting==walk.route.up else -1)
                     if candidate and walk.route.variant_policy and waiting != "DOWN":
@@ -643,6 +711,18 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         original_position = active_track.observe_fresh(ob,sample,now,log=log)
                     else:
                         original_position = active_track.observe(ob, now, log=log)
+                    if (walk is not None and selection_track is not None
+                            and walk.route._arrow_witness is not None
+                            and walk.route._arrow_witness.arrived):
+                        w = walk.route._arrow_witness
+                        from tools.select_collection_panes import compare_panes
+                        w.pane_comparison = compare_panes(w.source_panes,selection_track.pane_snapshot)
+                        # Advisory only for DOWN, where artwork/row evidence is
+                        # primary. Complete independent fixed-glyph conflicts
+                        # veto horizontal same-song movement.
+                        if (w.key != "DOWN" and not w.source.variant_anchor
+                                and w.pane_comparison.contradiction):
+                            raise Halt("fixed pane contradiction during difficulty movement")
                 except Halt as exc:
                     rejected = True
                     if active_track is not None:
@@ -784,8 +864,54 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 walk.check(clock())
                         return source.poll()
 
+                    def verify_selection(track, observation, acquisition, stage, entry, prior, prior_sample, key):
+                        previous = track.last_observation if track else prior
+                        previous_token = track.last_observation_token if track else (prior_sample.sequence,prior_sample.at)
+                        reference = track.reference if track else ob
+                        reference_token = track.reference_token if track else (sample.sequence,sample.at)
+                        try:
+                            if track is not None:
+                                stable = (track.observe_fresh(observation,acquisition,clock(),log=log)
+                                          if track.tracked_authorized or track.static_arrival_rows is not None
+                                          else track.observe(observation,clock(),log=log))
+                                guard(stable,("initial reference moved after save; no arrow" if stage=="current"
+                                              else "initial reference moved at final verification; no arrow"))
+                            evidence = track.tracking if track else None
+                            walk.route.last.require_unchanged(observation,walk.route.variant_policy,
+                                  ("selection changed immediately before arrow" if stage=="current" else "selection changed at final verification"),tracking=evidence)
+                            if key == "DOWN":
+                                walk.route.require_down_evidence(observation,
+                                      ("adjacent row changed immediately before arrow" if stage=="current" else "adjacent row changed at final verification"),tracking=evidence)
+                            if walk.route.last.variant_anchor:
+                                Point.from_observation(prior,True).require_unchanged(
+                                    observation,walk.route.variant_policy,
+                                    ("approved variant evidence changed immediately before arrow" if stage=="current" else "approved variant evidence changed during final verification"))
+                            if track is not None:
+                                track.observe_pane_sample(observation, acquisition)
+                                track.last_observation_token = (acquisition.sequence,acquisition.at)
+                        except Halt as exc:
+                            from tools.select_collection_movement import _row
+                            from tools.select_collection_jackets import observation_rows
+                            current_rows = observation_rows(observation)
+                            def comparison(original):
+                                return {k:_row(v,current_rows.get(k),tracked=k=="selected")
+                                        for k,v in observation_rows(original).items()}
+                            trace = track.evaluated_trace if track else None
+                            entry["verification_rejection"] = {
+                                "stage":stage, "reason":str(exc),
+                                "observed":operations.frame(acquisition),
+                                "generation_matches":acquisition.generation==sample.generation,
+                                "reference":{"sequence":reference_token[0],"at":reference_token[1],
+                                             "rows":comparison(reference)},
+                                "previous":{"sequence":previous_token[0],"at":previous_token[1],
+                                            "rows":comparison(previous)},
+                                "panes":[dict(status=x.status,dx=x.motion,positive=x.latest_positive)
+                                         for x in trace.panes] if trace else None}
+                            raise
+
                     def send(key, entry):
                         # Immediately recheck latest acquisition and actual foreground.
+                        entry["verification_stage"] = "current"
                         win.check()
                         current = pre_send_poll(sample)
                         guard(_sender_fresh(current, clock()) and current.generation == sample.generation
@@ -794,23 +920,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         latest = ob
                         if current.sequence != sample.sequence:
                             latest = observe(detector, current, region)
-                            if active_track is not None:
-                                stable = (active_track.observe_fresh(latest,current,clock(),log=log)
-                                          if active_track.tracked_authorized or active_track.static_arrival_rows is not None else
-                                          active_track.observe(latest,clock(),log=log))
-                                guard(stable,"initial reference moved after save; no arrow")
-                            evidence = active_track.tracking if active_track is not None else None
-                            walk.route.last.require_unchanged(latest, walk.route.variant_policy,
-                                  "selection changed immediately before arrow",tracking=evidence)
-                            if key == "DOWN":
-                                walk.route.require_down_evidence(latest,
-                                      "adjacent row changed immediately before arrow",tracking=evidence)
-                            if walk.route.last.variant_anchor:
-                                Point.from_observation(ob, True).require_unchanged(
-                                    latest, walk.route.variant_policy,
-                                    "approved variant evidence changed immediately before arrow")
+                            verify_selection(active_track,latest,current,"current",entry,ob,sample,key)
                         guard(_sender_fresh(current, clock()), "final selection verification too slow")
                         # Also reject a newly disconnected/generation-changed stream.
+                        entry["verification_stage"] = "final"
                         final = pre_send_poll(current)
                         guard(_sender_fresh(final, clock()) and final.generation == current.generation
                               and final.sequence >= current.sequence
@@ -819,21 +932,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         last_ob = latest
                         if final.sequence != current.sequence:
                             last_ob = observe(detector, final, region)
-                            if active_track is not None:
-                                stable = (active_track.observe_fresh(last_ob,final,clock(),log=log)
-                                          if active_track.tracked_authorized or active_track.static_arrival_rows is not None else
-                                          active_track.observe(last_ob,clock(),log=log))
-                                guard(stable,"initial reference moved at final verification; no arrow")
-                            evidence = active_track.tracking if active_track is not None else None
-                            walk.route.last.require_unchanged(last_ob, walk.route.variant_policy,
-                                  "selection changed at final verification",tracking=evidence)
-                            if key == "DOWN":
-                                walk.route.require_down_evidence(last_ob,
-                                      "adjacent row changed at final verification",tracking=evidence)
-                            if walk.route.last.variant_anchor:
-                                Point.from_observation(latest, True).require_unchanged(
-                                    last_ob, walk.route.variant_policy,
-                                    "approved variant evidence changed during final verification")
+                            verify_selection(active_track,last_ob,final,"final",entry,latest,current,key)
                         # Preserve old stationary/approved paths for an
                         # equal-time distinct probe, but a sender timestamp
                         # regression or a changed cached-token time is invalid.
@@ -852,6 +951,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             active_track.check_deadline(clock())
                         walk.route.before_arrow(key,last_ob,generation=final.generation,
                                                 sequence=final.sequence,at=final.at,temporal=temporal)
+                        if active_track is not None:
+                            snapshot = active_track.pane_snapshot
+                            if (snapshot is not None and snapshot.sequence == final.sequence
+                                    and snapshot.at == final.at and snapshot.generation == final.generation):
+                                walk.route._arrow_witness.source_panes = snapshot
                         entry["pre_send_frame"] = operations.frame(final)
                         if key == "DOWN":
                             entry["witness"] = walk.route._arrow_witness
@@ -899,9 +1003,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # Unverified moving frames do not accumulate stability.
                     # Positively continuous frames can accumulate a fresh
                     # selection window; only ready per-pane proof permits saving.
-                    initial_frame = (ob if original_position or (evidence and evidence.continuous)
+                    suppress_echo = (down_status in ("source_echo", "unverified")
+                                     and selection_track is None and ob.kind == "song")
+                    initial_frame = (ob if not suppress_echo and (original_position or (evidence and evidence.continuous))
                                      else replace(ob, kind="unknown",
-                                                  reason="initial title motion; waiting for verified position"))
+                                                  reason="waiting for verified destination" if suppress_echo else
+                                                  "initial title motion; waiting for verified position"))
                     op_before = operations.number
                     timing.mark("walk_start")
                     walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,

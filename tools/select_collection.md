@@ -193,11 +193,20 @@ function Invoke-SelectStartDiagnostic {
 
 比較する場合は、まず **自動送信0回** の受動観測だけを使う。上記の `$cal` を設定し、
 ゲームと端末を同時に見られる状態で READY 後にゲームを前面にして F8 を押して離す。
-移動元の1枠保存後、`[PASSIVE]` が出たら手動で↓を1回だけ押す。5秒で観測終了。
+移動元の1枠保存後、`[PASSIVE]` が出たら画面を見ながら早めに手動で↓を1回だけ押す。5秒で観測終了。
 F9 やフォーカス喪失、矛盾・飛びの検出で停止。ほかのキーや手動の押下時刻は記録しない。
 移動先を保存しない。移動元の文字が流れて比較不能になっても、元行の比較不能だけでは
 移動後の矛盾としない。独立した行・絵の移動の根拠を観測するまで未確認とする。
-観測終了は1行移動の証明にはならず、受動観測結果は自動送信の許可に使用しない。
+`[PASSIVE_RESULT]` の `outcome` は移動確認ありで完了した
+`completed_move_confirmed`、移動を確認できず完了した `completed_unconfirmed`、中断した
+`interrupted` を区別する。終了コード0や `passive_observation_complete` だけでは
+移動確認とみなさない。目視でも移動を確認し、観測と目視が一致しない場合や移動未確認の場合は
+自動試験に進まず再試験を待つ。受動観測結果は自動送信の許可に使用しない。
+`source.at` は観測開始前の最終照合映像、`started_at`・`ended_at` は観測開始・終了、
+`first_new`・`last_new` は窓内の初回・最終新規映像。状態別 `status_counts` と
+`new_publications` は同じ映像を重複計上しない。`max_gap_ms` は連続する新規映像間の最大間隔
+（2件未満ならnull）。`first_new_wait_ms` は観測開始から初回新規映像までを示す。
+移動候補・飛び・矛盾の有無も併記する。
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA ("sdvx-passive-" + [guid]::NewGuid())
@@ -212,7 +221,7 @@ All なら NOV から ADV 方向の矢印を最大1回送る。正当な移動�
 各診断は併用不可。ログ・画像・パスは公開しない。手元での抽出例は以下。
 
 ```powershell
-Get-Content -LiteralPath "$out.log" | Select-String '^\[(MOVE|OP|ROW|START_EVIDENCE|START_TRACE)\]'
+Get-Content -LiteralPath "$out.log" | Select-String '^\[(MOVE|OP|ROW|START_EVIDENCE|START_TRACE|PASSIVE_RESULT)\]'
 ```
 
 - `[OP]` と `[MOVE]` は `run_id` と `id` で対応する。受動観測は `id=null` で OP なし。
@@ -369,3 +378,32 @@ python -B -m unittest tests.test_select_collection_r27 tests.test_select_collect
 
 合成画面のフォルダ境界・実キーなし・保存と再開・固定集合の変更・隔離PR1連携を
 検証する。これらは実際のWindowsゲーム・Spout・GUI動作や独立評価の代わりではない。
+
+### 移動根拠の再検証（R70〜R74）
+
+レビュー対象の Draft HEAD と tree を手元で照合し、旧7枚校正・承認ファイルを
+そのまま使う。値は今回のPR本文の検証済みHEAD/treeを使用する。
+
+```powershell
+git fetch origin codex/select-jacket-collection
+git switch codex/select-jacket-collection
+git pull --ff-only
+git rev-parse HEAD
+git rev-parse 'HEAD^{tree}'
+```
+
+1. 各系統で上記の `-ObserveDown` を新規出力先で実施し、
+   `[PASSIVE_RESULT]` と目視がともに1行移動を確認した場合だけ次へ進む。
+2. DownとAllを別々に `-DiagnoseOne` で確認。Downは旧選択・直下・2行下の
+   ジャケットの対応と、移動元フレームが新しい候補の固定・安定に含まれないことを確認。
+   AllはNOV→ADVのみ。途中のNOVと到着ADVそれぞれの3欄の連続性、
+   上下行と到着後の安定を確認する。操作IDは1つ、要求保持時間は全方向12ms。
+3. 単発診断が期待どおり終わった系統のみ通常のDown/Allへ進む。
+   判定不明・矛盾・実際の移動との不一致があれば、その系統は停止してログを確認する。
+
+`displacement` は同一映像中の0/1/2行仮説（絵と文字は別々）、
+`pane_states` は欄別の固定候補／スクロール確認／未確定および先頭候補、
+`pane_comparison` は同種欄の変化候補を示す。受動観測のみ先頭候補探索を有効にし、
+通常自動入力経路では既存の追跡結果を再利用する。これら単独では保存・入力を認めない。
+`horizontal_intervals` は横移動の区間照合、`stationary_failure_detail` は最初の
+静止証明失敗と実際の比較差分、`verification_rejection` は送信前の拒否段階・保持行を記録する。

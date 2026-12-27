@@ -175,8 +175,35 @@ class _ArrowWitness:
     settled_at: float | None = None
     static_reference: object | None = None
     static_failure: str | None = None
+    static_reference_time: tuple | None = None
+    static_failure_detail: dict | None = None
+    horizontal_intervals: object | None = None
+    source_panes: object | None = None
+    passive_panes: object | None = None
+    pane_comparison: object | None = None
     static_frames: int = 0
     passive_state: str | None = None
+    down_token: tuple | None = None
+    down_status: str | None = None
+    jackets: object | None = None
+    jacket_continuous: bool = False
+    jacket_first_sequence: int | None = None
+
+    def record_static_failure(self, reason, ob, sequence, at):
+        """Retain the actual first failed stationary comparison, not a later rejection."""
+        if reason is None or self.static_failure is not None:
+            return
+        from tools.select_collection_movement import _changes
+
+        def frame(seq, timestamp):
+            return dict(sequence=seq, at=timestamp,
+                        ms=round((timestamp-self.at)*1000))
+
+        self.static_failure = reason
+        self.static_failure_detail = dict(
+            reason=reason, reference=frame(*self.static_reference_time),
+            observed=frame(sequence, at),
+            changes=_changes(self.static_reference.parts, ob.parts))
 
 @dataclass(frozen=True)
 class Confirmed:
@@ -357,86 +384,114 @@ class Route:
             "skip_above": self._compare_row(source.adjacent_below, above),
         }
 
-    def _observe_down(self, w, ob, sequence) -> bool:
-        """Latch a veto even after link loss. Return True only for source echoes."""
-        if ob.geometry != w.source.geometry or w.skip is not None:
-            return False
-        current = getattr(ob.sig, "row", None)
-        upper = getattr(ob, "adjacent_above", None)
-        source = w.source
-        if (ob.slot == source.slot and tuple(ob.levels) == source.levels
-                and self._compare_row(getattr(source.sig, "row", None), current, tracked=True) == "match"
-                and getattr(source.sig, "transition_song_matches", lambda _: False)(ob.sig)):
-            return True  # Still displaying the old selection.
-        rows = self._down_rows(source, current, upper, tracked=True)
-        # Do not let an intervening contradiction disappear when an
-        # optional row drops out before the final stability window.
-        if w.conflict is None and "contradiction" in (rows["expected"], rows["above"]):
-            w.conflict = sequence
-        if not w.arrived:
-            w.rows = rows
-        if rows["two_below"] == rows["skip_above"] == "match":
-            w.skip = {"skip_frame": sequence, **rows}
-        return False
+    def prepare_down_arrival(self, ob, *, generation, sequence, at, after, passive=False):
+        """Classify once against the final operation source, before pinning.
 
-    def observe_passive_down(self, ob, *, generation, sequence, at, after):
-        """Diagnostic-only row observations, never an arrival authorization.
-
-        No key was sent by us, so the source can scroll for the whole five
-        seconds. A title failing fixed-position comparison is not proof of
-        departure. Preserve the original row witnesses and use positive
-        destination/skip evidence only within one actual publication.
+        Retained right-list artwork is displacement evidence, not chart
+        acceptance. Old layout consumes no arrival/stability credit. A
+        same-frame skip or contradiction is irrevocable for this operation.
         """
         w = self._arrow_witness
         if w is None or w.key != "DOWN" or not self.arrival_fresh(
                 generation=generation, sequence=sequence, at=at, after=after):
-            return
-        if w.latest is not None:
-            if (sequence, at) == w.latest:
-                return
-            guard(sequence > w.latest[0] and at > w.latest[1],
-                  "passive acquisition identity/time regressed")
-        w.latest = sequence, at
-        w.passive_state = "unverified"
+            return None
+        token = sequence, at
+        if w.down_token == token:
+            return w.down_status
+        if w.down_token is not None:
+            guard(sequence > w.down_token[0] and at > w.down_token[1],
+                  "arrival acquisition identity/time regressed")
+        w.down_token = token
+        w.down_status = "unverified"
+        w.jackets = None
         if ob.kind != "song" or ob.sig is None or ob.geometry != w.source.geometry:
-            return
+            if w.jacket_first_sequence is not None:
+                w.jacket_continuous = False
+            if passive:
+                w.passive_state = w.down_status
+            return w.down_status
+        from tools.select_collection_jackets import evaluate_rows, observation_rows
         source = w.source
-        selected = getattr(source.sig, "row", None)
-        current = getattr(ob.sig, "row", None)
-        upper = getattr(ob, "adjacent_above", None)
+        source_rows = observation_rows(source)
+        if not source.row_stable:
+            source_rows["selected"] = None
+        current, upper = getattr(ob.sig, "row", None), getattr(ob, "adjacent_above", None)
         rows = self._down_rows(source, current, upper, tracked=True)
-        # Positive same-frame skip evidence is never discarded, even when
-        # one of the ordinary row comparisons is inconclusive.
-        if rows["two_below"] == rows["skip_above"] == "match":
+        w.jackets = j = evaluate_rows(source_rows, observation_rows(ob), text_results=rows)
+        selected = getattr(source.sig, "row", None)
+        source_match = (source.slot == ob.slot and source.levels == tuple(ob.levels)
+                        and self._compare_row(selected, current, tracked=True) == "match"
+                        and getattr(source.sig, "transition_song_matches", lambda _: False)(ob.sig))
+        same_semantics = source.slot == ob.slot and source.levels == tuple(ob.levels)
+        # Artwork fallback can preserve a scrolling source without proving a
+        # new identity. Require its selected art *and* the retained next row.
+        layout = (same_semantics and j.pairs["selected"]["art_state"] == "match"
+                  and j.pairs["same_below"]["art_state"] == "match"
+                  and j.pairs["same_below"]["text"] != "contradiction"
+                  and not any(j.pairs[k]["art_state"] == "distinct" for k in
+                              ("same_above", "same_two_below")))
+        neighbor_conflict = (same_semantics and j.outcome == "source_echo"
+                             and any(j.pairs[k]["text"] == "contradiction"
+                                     for k in ("same_above","same_below","same_two_below")))
+        echo = ((same_semantics and j.outcome == "source_echo") or layout or source_match) and not neighbor_conflict
+        skip = rows["two_below"] == rows["skip_above"] == "match"
+        if w.skip is None and (j.outcome == "skip_or_competing" or skip and not (
+                echo and source_match and j.outcome == "fallback" and not w.arrived)):
+            # Text-pair result is preserved for the old diagnostic contract;
+            # art-only positive/competing evidence is distinctly labeled.
             w.skip = {"skip_frame": sequence, **rows}
-            w.passive_state = "skip"
-            return
-        same_art = getattr(selected, "same_art", None)
-        lower = getattr(source.adjacent_below, "same_position", None)
-        same_source_layout = (ob.slot == source.slot and tuple(ob.levels) == source.levels
-                              and same_art and same_art(current)
-                              and lower and lower(getattr(ob, "adjacent_below", None)))
-        source_match = (ob.slot == source.slot and tuple(ob.levels) == source.levels
-                        and self._compare_row(selected, current, tracked=True) == "match")
-        if (same_source_layout or source_match) and not w.arrived:
-            # Scrolling changes the selected title while the known adjacent
-            # row remains in place. This is a wait, not a positive identity.
-            w.passive_state = "source_echo"
-            return
-        independent_departure = (ob.slot != source.slot or tuple(ob.levels) != source.levels
-                                 or self._compare_row(selected, current, tracked=True) == "contradiction")
-        if (rows["expected"] == rows["above"] == "match"
-                or independent_departure and "match" in (rows["expected"], rows["above"])):
-            w.arrived = True
-            w.passive_state = "destination"
-        # A positive departure observation (or a prior observed arrival)
-        # is required before contradictions can be attributed to movement.
-        if w.arrived or independent_departure:
-            if w.conflict is None and "contradiction" in (rows["expected"], rows["above"]):
-                w.conflict = sequence
-                w.passive_state = "contradiction"
             if w.rows is None:
                 w.rows = rows
+            if not skip:
+                w.skip["art_skip"] = j.outcome
+            w.down_status = "skip"
+        elif w.skip is not None:
+            w.down_status = "skip"
+        elif neighbor_conflict:
+            if w.conflict is None:
+                w.conflict = sequence
+            w.down_status = "contradiction"
+        elif echo and not w.arrived:
+            w.down_status = "source_echo"
+        else:
+            source_row = self._compare_row(selected, current, tracked=True)
+            independent_departure = (not same_semantics
+                                     or getattr(source.sig,"different_song",lambda _: False)(ob.sig))
+            changed = bool(independent_departure or source_row == "contradiction")
+            # Positive expected row or different titles/levels can start the
+            # existing strict fallback, but never make an unknown layout a
+            # one-row result by themselves.
+            candidate = (j.outcome == "one_row" or rows["expected"] == "match"
+                         or (j.pairs["selected"]["art_state"] == "distinct"
+                             and rows["above"] == "match")
+                         or independent_departure)
+            destination = (candidate if not passive else
+                           j.outcome == "one_row"
+                           or rows["expected"] == rows["above"] == "match")
+            if (w.arrived or changed or destination) and "contradiction" in (
+                    rows["expected"], rows["above"]):
+                if w.conflict is None:
+                    w.conflict = sequence
+                w.down_status = "contradiction"
+            elif destination:
+                w.down_status = "destination"
+            elif passive and candidate:
+                w.down_status = "candidate"
+            if w.rows is None and w.down_status in ("destination", "contradiction"):
+                w.rows = rows
+        if w.jacket_first_sequence is not None and j.outcome != "one_row":
+            w.jacket_continuous = False
+        if passive:
+            # Passive mode never binds a candidate or creates a route link.
+            if w.down_status == "destination":
+                w.arrived = True
+            w.passive_state = w.down_status
+        return w.down_status
+
+    def observe_passive_down(self, ob, *, generation, sequence, at, after):
+        """Diagnostic-only observations with the same one-frame classifier."""
+        self.prepare_down_arrival(ob, generation=generation, sequence=sequence,
+                                  at=at, after=after, passive=True)
 
     def observe_arrival(self, ob, *, generation, sequence, at, after, identity=None, origin=False):
         """Only the first arrival can authorize a link. Any fresh pair can veto."""
@@ -452,9 +507,13 @@ class Route:
                   "arrival acquisition identity/time regressed")
         w.latest = sequence, at
         if w.key == "DOWN":
-            if ob.kind == "song" and ob.sig is not None:
-                if self._observe_down(w, ob, sequence) and not w.arrived and at - w.at <= .40:
-                    return
+            status = self.prepare_down_arrival(ob, generation=generation, sequence=sequence,
+                                               at=at, after=after)
+            if status != "destination" and not w.arrived:
+                return
+            if status == "destination" and not w.arrived and w.jackets is not None and w.jackets.outcome == "one_row":
+                w.jacket_first_sequence = sequence
+                w.jacket_continuous = True
         if w.key != "DOWN" and ob.kind == "song" and ob.sig is not None and ob.slot != w.source.slot:
             # A direct title match must not override contradictory list rows,
             # including after the short-lived transition link has expired.
@@ -467,12 +526,13 @@ class Route:
             if w.static_reference is not None and w.static_failure is None:
                 from tools.select_collection_start import stationary_arrival_failure
                 if previous_at is None or at-previous_at > .40:
-                    w.static_failure = "destination_acquisition_gap"
+                    reason = "destination_acquisition_gap"
                 elif identity is None or identity != w.identity or not w.valid:
-                    w.static_failure = "destination_identity_or_continuity_lost"
+                    reason = "destination_identity_or_continuity_lost"
                 else:
-                    w.static_failure = stationary_arrival_failure(
+                    reason = stationary_arrival_failure(
                         w.static_reference, ob, w.horizontal_rows, validated_reference=True)
+                w.record_static_failure(reason, ob, sequence, at)
                 if w.static_failure is None:
                     w.static_frames += 1
             if w.first is None or not w.valid:
@@ -503,6 +563,12 @@ class Route:
                         w.valid = False
                         w.link_reason = name + "_lost"
             return
+        if w.key != "DOWN" and not w.source.variant_anchor:
+            from tools.select_collection_horizontal import HorizontalIntervals
+            if w.horizontal_intervals is None:
+                w.horizontal_intervals = HorizontalIntervals(w.source, w.sequence, w.at)
+            if ob.kind != "song" or ob.sig is None:
+                w.horizontal_intervals.lose(sequence, at, "unreadable_intermediate")
         if ob.kind != "song" or ob.sig is None:
             return
         if at-w.at > .40:
@@ -514,6 +580,9 @@ class Route:
         if w.key != "DOWN":
             expected = source.slot + (1 if w.key == self.up else -1)
             if first.slot == source.slot:
+                if w.horizontal_intervals is not None:
+                    w.horizontal_intervals.observe(first, sequence, at, self._compare_row,
+                                                   destination=False)
                 return
             if first.slot != expected or source.levels != first.levels:
                 w.link_reason = "slot_or_levels_changed"
@@ -542,6 +611,14 @@ class Route:
             # available, but cannot certify a historical lineage.
             w.horizontal_rows = tuple(name for name,v in row_checks.items() if v=="match")
             text_match = bool(compare and compare(first.sig))
+            intervals = w.horizontal_intervals
+            if intervals is not None and intervals.echoes:
+                interval_match = intervals.observe(first, sequence, at, self._compare_row,
+                                                   destination=True)
+                if not text_match and interval_match:
+                    intervals.chained = True
+                    text_match = True
+                    w.horizontal_rows = intervals.rows
             w.horizontal = bool(text_match and w.horizontal_rows and "contradiction" not in row_checks.values())
             w.link_reason = ("non_temporal_source" if not w.valid else
                              "transition_text_unverified" if not text_match else
@@ -549,7 +626,9 @@ class Route:
             if w.valid and w.horizontal and ob.parts is not None:
                 from tools.select_collection_start import stationary_arrival_failure
                 w.static_reference = ob
-                w.static_failure = stationary_arrival_failure(ob, ob, w.horizontal_rows)
+                w.static_reference_time = sequence, at
+                w.record_static_failure(stationary_arrival_failure(ob, ob, w.horizontal_rows),
+                                        ob, sequence, at)
                 w.static_frames = int(w.static_failure is None)
 
     def _arrival_link(self, point):
@@ -590,16 +669,16 @@ class Route:
         two-row skip requires both the previous second-below row and its
         above neighbor to match the new selected/above row.
         """
-        old = self.last
+        witness = self._arrow_witness
+        old = witness.source if witness and witness.key == "DOWN" else self.last
         current = getattr(point.sig, "row", None) if point.row_stable else None
         late_rows = self._down_rows(old, current, point.adjacent_above, tracked=tracked)
         link = self._arrival_link(point)
-        witness = self._arrow_witness
         early_rows = witness.rows if witness and witness.rows else {}
         if witness and witness.skip:
             # Report the actual pair even when the final upper row is absent.
             self.adjacency_detail = witness.skip
-            competing = any(rows[name] == "match" for rows in (early_rows, witness.skip, late_rows)
+            competing = any(rows.get(name) == "match" for rows in (early_rows, witness.skip, late_rows)
                             for name in ("expected", "above"))
             verified = witness.skip["expected"] == "contradiction" and not competing
             self.adjacency_outcome = "verified_skip" if verified else "suspected_skip"
@@ -638,6 +717,21 @@ class Route:
             self.adjacency_outcome = "adjacent_matched"
         else:
             self.adjacency_outcome = "unverified"
+
+    def _art_arrival_ready(self, point, candidate_identity, stationary):
+        w = self._arrow_witness
+        if (w is None or w.key != "DOWN" or w.first is None or w.identity is None
+                or candidate_identity != w.identity or not w.valid or not w.jacket_continuous
+                or w.jacket_first_sequence is None or w.jackets is None
+                or w.jackets.outcome != "one_row" or w.down_status != "destination"
+                or w.skip is not None or w.conflict is not None or not point.row_stable
+                or not (stationary or point.tracking_identity == w.identity)
+                or point.variant_anchor or w.source.variant_anchor):
+            return False
+        if (point.geometry != w.first.geometry or point.slot != w.first.slot
+                or point.levels != w.first.levels or not _nontext_support(w.first.sig, point.sig)):
+            return False
+        return not w.source.sig.same_song(point.sig)
 
     def step(self, ob, *, tracking=None, candidate_identity=None):
         guard(self.finished_reason is None, "route already finished")
@@ -695,7 +789,7 @@ class Route:
             or self.last.tracking_identity is not None
             and point.tracking_identity != self.last.tracking_identity
             and replace(self.last, tracking_identity=None).unchanged(ob, self.variant_policy))
-        if unchanged:
+        if unchanged and not (action == "DOWN" and w is not None and (w.skip or w.conflict is not None)):
             self._last_title_motion = earlier_motion | title_motion
             if action == "DOWN":
                 self.adjacency_outcome = "no_movement"
@@ -724,8 +818,9 @@ class Route:
                         detail.append(when + ": matching horizontal shift in " + ", ".join(sorted(moving)))
                 different = self.last.sig.different_song(point.sig)
                 ordinary_different = different
-                adjacent = self.last.adjacent_below
+                adjacent = w.source.adjacent_below if w is not None and w.key == "DOWN" else self.last.adjacent_below
                 self._assess_down_transition(point,tracked=tracked)
+                art_ready = self._art_arrival_ready(point, candidate_identity, stationary)
                 if self._arrow_witness and self._arrow_witness.skip:
                     raise Halt("song change uncertain; early adjacent rows show a two-row skip "
                                f"({self.adjacency_outcome})")
@@ -743,6 +838,13 @@ class Route:
                           "suspected_skip": "; suspected two-row skip or competing rows",
                           "contradiction": "; observed row contradiction"}.get(
                               self.adjacency_outcome, "")))
+                if art_ready:
+                    # Same-frame three-row displacement, independent fresh
+                    # candidate, stable chart and no known text veto.
+                    different = ordinary_different = True
+                    self.adjacency_outcome = "verified_one_row"
+                    self.adjacency_detail["art_evidence"] = "one_row"
+                    detail = []
                 if not different:
                     # Clipping alone is not measured motion, but absence of
                     # motion alone is not proof of song change. The narrow
@@ -825,6 +927,8 @@ class Route:
                 self._arrow_witness.decision = dict(
                     direct=bool(direct), tracked=bool(same_song) if tracked and not direct else None,
                     tracked_eligible=bool(tracked), bridge=bridged,
+                    chained_bridge=bool(bridged and w.horizontal_intervals is not None
+                                        and w.horizontal_intervals.chained),
                     stationary_bridge=bool(bridged and point.static_arrival_identity is not None),
                     stationary_failure=w.static_failure if w else None)
             same_song = same_song or bridged
