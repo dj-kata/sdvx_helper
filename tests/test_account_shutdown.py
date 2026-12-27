@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from src.accounts import AccountError, Accounts
+from src.portal_exit import PortalExitOutcome, run_exit_portal_upload, exit_warning
 
 
 def load_close_method():
@@ -18,6 +19,8 @@ def load_close_method():
     scope = {
         "logger": logging.getLogger(__name__), "traceback": traceback,
         "AccountError": AccountError, "QApplication": Mock(), "QMessageBox": Mock(),
+        "PortalExitOutcome": PortalExitOutcome, "run_exit_portal_upload": run_exit_portal_upload,
+        "exit_warning": exit_warning,
     }
     exec(compile(ast.Module([fn], type_ignores=[]), "sdvx_helper.pyw", "exec"), scope)
     return scope["closeEvent"], scope
@@ -56,7 +59,8 @@ class AccountShutdownTests(unittest.TestCase):
                 window._developer_api_server = object()
             elif fault == "portal_active":
                 window.config.portal_token = "synthetic"
-                window._portal_pending_results = [object()]
+                window._portal_pending_results = [NS(title="synthetic", difficulty="EXH", score=1, exscore=1, lamp="clear")]
+                window.config.language = "ja"
                 window.result_database.get_total_vf.return_value = 1234
             elif fault == "csv":
                 window.result_database.write_best_csv.side_effect = OSError("CSV failed")

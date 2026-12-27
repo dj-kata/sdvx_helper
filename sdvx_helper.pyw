@@ -57,6 +57,7 @@ from src.official_csv_import import read_score_csv
 from src.rival_data import RivalManager
 from src.portal_cleanup import cleanup_legacy_portal_file
 from src.portal_manager import PortalManager
+from src.portal_exit import PortalExitOutcome, run_exit_portal_upload, exit_warning
 from src.summary_generator import (
     capture_summary_item_from_screen,
     generate_summary,
@@ -2094,6 +2095,7 @@ class MainWindow(MainWindowUI):
         self._account_closing = True
         pending = self.__dict__.get("_account_pending_registry")
         self._account_shutdown_ok = True
+        portal_in_flight = False
 
         def attempt(action):
             try:
@@ -2154,31 +2156,25 @@ class MainWindow(MainWindowUI):
             attempt(lambda: self.result_database.write_daily_play_count_csv(csv_path=csv_path))
             attempt(self._save_summary_image_on_exit)
             if self.config.portal_token and self._portal_pending_results:
-                import threading
                 try:
                     total_vf = self.result_database.get_total_vf()
-                    upload_ok = [True]
-
-                    def _upload():
-                        try:
-                            self.portal_manager.upload_scores(
-                                self.result_database,
-                                results=list(self._portal_pending_results),
-                                player_name=self.config.player_name or 'NONAME',
-                                volforce=f'{total_vf / 1000:.3f}',
-                            )
-                        except Exception:
-                            upload_ok[0] = False
-                            logger.exception("Portal exit upload failed")
-
-                    t = threading.Thread(target=_upload, daemon=False)
-                    t.start()
-                    t.join(timeout=15)
-                    if t.is_alive() or not upload_ok[0]:
-                        self._account_shutdown_ok = False
-                except Exception:
-                    self._account_shutdown_ok = False
-                    logger.exception("Portal exit upload could not finish")
+                    outcome = run_exit_portal_upload(
+                        self.portal_manager, self.result_database,
+                        self._portal_pending_results,
+                        player_name=self.config.player_name or 'NONAME',
+                        volforce=f'{total_vf / 1000:.3f}',
+                    )
+                except Exception as exc:
+                    logger.warning("Could not prepare Portal exit upload: %s", type(exc).__name__)
+                    outcome = PortalExitOutcome("uncertain")
+                # A resolved Portal failure does not prevent a registry change.
+                # A still-running non-daemon upload is bound to the old account;
+                # retain its registry until the process fully exits, then a
+                # fresh switch can be requested. Never auto-retry any outcome.
+                portal_in_flight = outcome.in_flight
+                message = exit_warning(outcome, self.config.language == "ja")
+                if message:
+                    QMessageBox.warning(self, "Portal", message)
 
         if pending is not None:
             attempt(self.result_database.clear_account_broadcasts)
@@ -2189,13 +2185,14 @@ class MainWindow(MainWindowUI):
             logger.warning("Developer API listener did not finish during application shutdown")
         if pending is not None:
             try:
-                if not self._account_shutdown_ok:
+                if not self._account_shutdown_ok or portal_in_flight:
                     raise AccountError("Old account shutdown did not finish")
                 pending.save()
             except Exception as exc:
                 logger.warning("Account switch not saved: %s", type(exc).__name__)
-                QMessageBox.warning(self, "アカウント / Account",
-                                    "切替を保存できませんでした。再起動時は元のアカウントです。 / Switch failed; the original account remains selected.")
+                if not portal_in_flight or not self._account_shutdown_ok:
+                    QMessageBox.warning(self, "アカウント / Account",
+                                        "切替を保存できませんでした。再起動時は元のアカウントです。 / Switch failed; the original account remains selected.")
         logger.info("アプリケーション終了")
         event.accept()
 
