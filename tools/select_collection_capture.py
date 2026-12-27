@@ -523,15 +523,29 @@ class RowEvidence:
         from tools.select_collection_start import _position_shift
         return _position_shift(self.title, current.title) == "unique"
 
-    def compare_row(self, current, *, tracked=False, details=None):
+    def phase_motion(self, current):
+        """Signed, uniquely supported movement between adjacent row samples."""
+        if not (self.same_art(current) and _broad_row_title(self.title)
+                and _broad_row_title(current.title)):
+            return None
+        from tools.select_collection_marquee import translation
+        return translation(self.title, current.title)
+
+    def compare_row(self, current, *, tracked=False, details=None, phase_candidate=None):
         """Three-way comparison: same row, independent conflict, or unknown.
 
         Never equate a failed match with a contradiction. The selected and
         unselected versions may differ slightly (e.g. artwork by difficulty),
         and an edge-heavy title can be clipped but stationary. For that
         title, require position-preserving ink; a matching shifted fragment
-        alone does not identify a row.
+        alone does not identify a row. Pair-only tracked diagnostics may
+        report a candidate phase as unknown; callers deciding movement or
+        persistence must establish actual continuity for that row role.
+        Untracked comparisons (including horizontal neighbor guards) do
+        not relax complete-title contradictions on a common fragment.
         """
+        if phase_candidate is None:
+            phase_candidate = tracked
         if not isinstance(current, RowEvidence) or not (
                 _ink(self.title) and _ink(current.title)):
             if details is not None:
@@ -556,8 +570,9 @@ class RowEvidence:
         # also require independent contrasting artwork and reject common
         # prefix/shifted overlap before calling it a conflict.
         if not clipped and _different_text(self.title, current.title):
-            if art_error <= 8 and art_correlation >= .94 and _row_title_phase_overlap(
-                    self.title, current.title):
+            if (phase_candidate and art_error <= 8 and art_correlation >= .94
+                    and _row_title_phase_overlap(
+                    self.title, current.title)):
                 if details is not None:
                     details["phase_ambiguity"] = True
                 return "unverified"

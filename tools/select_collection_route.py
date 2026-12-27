@@ -209,6 +209,7 @@ class _ArrowWitness:
     down_phase_at: float | None = None
     down_phase_rows: dict | None = None
     down_phase_uncertain: dict | None = None
+    down_phase_direction: dict | None = None
 
     def record_static_failure(self, reason, ob, sequence, at):
         """Retain the actual first failed stationary comparison, not a later rejection."""
@@ -355,6 +356,10 @@ class Route:
 
     @staticmethod
     def _compare_row(a, b, *, tracked=False):
+        from tools.select_collection_capture import RowEvidence
+        if isinstance(a, RowEvidence):
+            # Generic route checks have no role-local phase history.
+            return a.compare_row(b, tracked=tracked, phase_candidate=False)
         compare = getattr(a, "compare_row", None)
         return compare(b, tracked=tracked) if compare is not None else "unverified"
 
@@ -422,37 +427,48 @@ class Route:
     def _down_rows(self, source, current, above, below=None, *, tracked, phase_details=None):
         selected = getattr(source.sig, "row", None) if source.row_stable else None
         def compare(name, a, b, *, tracked=False):
-            if phase_details is not None:
-                from tools.select_collection_capture import RowEvidence
-                if isinstance(a, RowEvidence):
-                    details = {}
-                    result = a.compare_row(b, tracked=tracked, details=details)
-                    if details.get("phase_ambiguity"):
-                        phase_details.add(name)
-                    return result
+            from tools.select_collection_capture import RowEvidence
+            if isinstance(a, RowEvidence):
+                details = {} if phase_details is not None else None
+                # The pair alone cannot relax a complete-title conflict.
+                # Only the fresh operation-scoped classifier can assess
+                # candidate phases in these three mapped row roles.
+                candidate = (phase_details is not None
+                             and name in ("expected", "above", "below"))
+                result = a.compare_row(b, tracked=tracked, details=details,
+                                       phase_candidate=candidate)
+                if candidate and details.get("phase_ambiguity"):
+                    phase_details.add(name)
+                return result
             return self._compare_row(a, b, tracked=tracked)
         return {
             "expected": compare("expected", source.adjacent_below, current, tracked=tracked),
             "above": compare("above", selected, above, tracked=tracked),
             "two_below": compare("two_below", source.adjacent_two_below, current, tracked=tracked),
             "skip_above": compare("skip_above", source.adjacent_below, above),
-            # C was retained before the key, and should now be the lower
-            # nonselected row. Missing or clipped text is not a conflict.
             "below": compare("below", source.adjacent_two_below, below),
         }
 
-    def _down_phase_veto(self, w, rows, j, current, above, below, *, at):
-        """Keep ambiguity local to the same continuously observed list row.
+    def _clear_down_phase(self, w):
+        w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = w.down_phase_direction = None
 
-        A fresh broad title can scroll outside the overlap of its original
-        phase. Only an independently matched one-row layout plus a strict
-        shifted overlap with the immediate previous row may carry *doubt*
-        across such a phase change. Never upgrade unknown text to a match,
-        move a witness between row roles, or clear a recorded conflict.
+    def _down_phase_veto(self, w, rows, j, current, above, below, *, at, phase_candidates):
+        """Treat a partial same-art title overlap as a hypothesis, not a permit.
+
+        A fixed unrelated title can share a word at an edge. Restore the
+        original contradiction by default. An independently matched one-row
+        layout and fresh, role-local observed movement may retain ambiguity
+        only when the successive phases corroborate one another. This cannot
+        mint positive text evidence, clear a prior veto, or change the
+        displacement classification or its original deadline.
         """
         previous_rows, previous_at = w.down_phase_rows, w.down_phase_at
         previous_uncertain = w.down_phase_uncertain or {}
-        w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = None
+        previous_direction = w.down_phase_direction or {}
+        self._clear_down_phase(w)
+        for name in phase_candidates:
+            rows[name] = j.pairs[name]["text"] = "contradiction"
+            j.pairs[name]["phase_candidate"] = True
         if j.outcome != "one_row" or w.skip is not None or w.conflict is not None:
             return
         pairs = {
@@ -461,28 +477,48 @@ class Route:
             "below": (w.source.adjacent_two_below, below),
         }
         from tools.select_collection_capture import RowEvidence
-        latest, uncertain = {}, {}
+        latest, uncertain, directions = {}, {}, {}
+        fresh = previous_rows is not None and 0 < at-previous_at <= .35
         for name, (source, row) in pairs.items():
             if not isinstance(source, RowEvidence) or not source.same_art(row):
                 continue
-            # Record row only; do not synthesize a new positive identity.
             latest[name] = row
-            if j.pairs[name].get("phase_ambiguity"):
-                uncertain[name] = row
-            if (rows[name] == "contradiction" and previous_rows is not None
-                    and 0 < at-previous_at <= .35):
-                old = previous_rows.get(name)
-                if (isinstance(old, RowEvidence)
-                        and (previous_uncertain.get(name) is old
-                             or source.same_position(old) or source.phase_overlap(old))
-                        and (old.phase_step(row)
-                             or previous_uncertain.get(name) is old and old.same_position(row))):
-                    rows[name] = "unverified"
-                    j.pairs[name]["text"] = "unverified"
-                    j.pairs[name]["phase_ambiguity"] = True
-                    uncertain[name] = row
+            old = previous_rows.get(name) if fresh else None
+            if not isinstance(old, RowEvidence) or not old.same_art(row):
+                continue
+            previous_move = previous_direction.get(name)
+            # Stationary publications do not renew a prior movement's
+            # freshness. Keep only recent observed direction; a long
+            # pause cannot be used later to support a new phase hypothesis.
+            prior = (previous_move[0] if previous_move is not None
+                     and 0 < at-previous_move[1] <= .35 else None)
+            pinned = old.same_position(row)
+            movement = None if pinned else old.phase_motion(row)
+            direction = (1 if movement > 0 else -1) if movement else None
+            coherent = direction is not None and prior in (None, direction)
+            if coherent:
+                directions[name] = (direction, at)
+            elif pinned and prior is not None:
+                directions[name] = previous_move
+            if rows[name] != "contradiction":
+                continue
+            known = previous_uncertain.get(name) is old
+            # A prior ambiguously scrolling row may remain pinned at its
+            # last verified position. Otherwise demand actual nonzero
+            # movement, not a second stationary copy of a shared word.
+            admit = known and pinned
+            if coherent:
+                admit |= (known or source.same_position(old)
+                          or (source.phase_overlap(old) and old.phase_step(row))
+                          or (prior == direction
+                              and (source.phase_overlap(old) or name in phase_candidates)))
+            if not admit:
+                continue
+            rows[name] = j.pairs[name]["text"] = "unverified"
+            j.pairs[name]["phase_ambiguity"] = True
+            uncertain[name] = row
         w.down_phase_rows, w.down_phase_at = latest, at
-        w.down_phase_uncertain = uncertain
+        w.down_phase_uncertain, w.down_phase_direction = uncertain, directions
 
     def prepare_down_arrival(self, ob, *, generation, sequence, at, after, passive=False):
         """Classify once against the final operation source, before pinning.
@@ -495,7 +531,7 @@ class Route:
         if w is None or w.key != "DOWN":
             return None
         if not self.arrival_fresh(generation=generation, sequence=sequence, at=at, after=after):
-            w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = None
+            self._clear_down_phase(w)
             return None
         token = sequence, at
         if w.down_token == token:
@@ -509,7 +545,7 @@ class Route:
         if ob.kind != "song" or ob.sig is None or ob.geometry != w.source.geometry:
             if w.jacket_first_sequence is not None:
                 w.jacket_continuous = False
-            w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = None
+            self._clear_down_phase(w)
             if passive:
                 w.passive_state = w.down_status
             return w.down_status
@@ -524,10 +560,9 @@ class Route:
                                getattr(ob, "adjacent_below", None), tracked=True,
                                phase_details=phase_details)
         w.jackets = j = evaluate_rows(source_rows, observation_rows(ob), text_results=rows)
-        for name in phase_details:
-            j.pairs[name]["phase_ambiguity"] = True
         self._down_phase_veto(w, rows, j, current, upper,
-                              getattr(ob, "adjacent_below", None), at=at)
+                              getattr(ob, "adjacent_below", None), at=at,
+                              phase_candidates=phase_details)
         selected = getattr(source.sig, "row", None)
         source_match = (source.slot == ob.slot and source.levels == tuple(ob.levels)
                         and self._compare_row(selected, current, tracked=True) == "match"

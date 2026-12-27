@@ -6,7 +6,7 @@ import numpy as np
 
 from tests import test_select_collection_r40 as generated
 from tools import select_collection_capture as cap
-from tools.select_collection_route import Point, Route
+from tools.select_collection_route import Halt, Point, Route
 
 
 def strip(seed, width):
@@ -78,7 +78,10 @@ class RowPhases(unittest.TestCase):
         self.assertFalse(cap._may_scroll(self.first.title))
         self.assertFalse(cap._may_scroll(self.other.title))
         self.assertTrue(cap._different_text(self.first.title, self.other.title))
-        self.assertEqual(self.first.compare_row(self.other), "unverified")
+        # A pair-only diagnostic may flag a candidate phase. Ordinary
+        # untracked comparisons must not discard a fixed-text contradiction
+        # in the absence of an actual same-row movement history.
+        self.assertEqual(self.first.compare_row(self.other), "contradiction")
         self.assertEqual(self.first.compare_row(self.other, tracked=True), "unverified")
         self.assertFalse(self.first.same_position(self.other))
 
@@ -162,8 +165,14 @@ class RowPhases(unittest.TestCase):
         for row, allowed in ((self.first, True), (self.other, False)):
             route = self.route(source)
             dest = self.destination(row)
+            if not allowed:
+                # Supply actual consecutive scrolling samples in the same
+                # mapped upper row; a one-frame candidate is now a veto.
+                for sequence, x in ((2, 80), (3, 100)):
+                    route.prepare_down_arrival(self.destination(self.row_at(x)),
+                        generation=1, sequence=sequence, at=1+sequence*.1, after=1.01)
             self.assertEqual(route.prepare_down_arrival(
-                dest, generation=1, sequence=2, at=1.2, after=1.01),
+                dest, generation=1, sequence=4, at=1.4, after=1.01),
                 "destination")
             # Model the remaining independent candidate/stability fields;
             # the only difference is the positive vs uncertain upper title.
@@ -174,6 +183,86 @@ class RowPhases(unittest.TestCase):
             w.jacket_continuous = True
             w.jacket_first_sequence = 2
             self.assertEqual(route._art_arrival_ready(point, 19, True), allowed)
+
+    @staticmethod
+    def common_word_pair(row):
+        # Independent generated glyph strips. The only shared component is
+        # one edge word; both whole masks are fixed and have empty margins.
+        word = strip(4981, 90)
+        a = np.zeros_like(row.title)
+        b = np.zeros_like(row.title)
+        a[:, 8:268] = strip(4448, 260)
+        a[:, 278:368] = word
+        b[:, 8:98] = word
+        b[:, 108:368] = strip(9959, 260)
+        return replace(row, title=a), replace(row, title=b)
+
+    def fixed_overlap_case(self, role):
+        original = {
+            "above": self.a.sig.row, "expected": self.a.adjacent_below,
+            "below": self.a.adjacent_two_below}[role]
+        before, after = self.common_word_pair(original)
+        self.assertFalse(cap._may_scroll(before.title))
+        self.assertFalse(cap._may_scroll(after.title))
+        self.assertTrue(cap._different_text(before.title, after.title))
+        # Independently prove the setup is the risky common-edge overlap,
+        # not simply two unrelated masks with no overlap at all.
+        self.assertEqual(before.compare_row(after, tracked=True), "unverified")
+        if role == "above":
+            source = self.source(before)
+            destination = self.destination(after)
+            good = self.destination(before)
+        elif role == "expected":
+            source = replace(self.a, adjacent_below=before)
+            destination = replace(self.destination(self.a.sig.row),
+                                  sig=replace(self.b.sig, row=after))
+            good = replace(destination, sig=replace(destination.sig, row=before))
+        else:
+            source = replace(self.a, adjacent_two_below=before)
+            destination = replace(self.destination(self.a.sig.row), adjacent_below=after)
+            good = replace(destination, adjacent_below=before)
+        return source, destination, good
+
+    def test_single_fixed_overlap_latches_in_all_mapped_rows(self):
+        for role in ("expected", "above", "below"):
+            for passive in (False, True):
+                with self.subTest(role=role, passive=passive):
+                    source, bad, good = self.fixed_overlap_case(role)
+                    route = self.route(source)
+                    w = route._arrow_witness
+                    self.assertEqual(route.prepare_down_arrival(
+                        bad, generation=1, sequence=2, at=1.2, after=1.01,
+                        passive=passive), "contradiction")
+                    self.assertEqual(w.conflict, 2)
+                    self.assertFalse(w.arrived)
+                    self.assertIsNone(w.first)
+                    route.prepare_down_arrival(good, generation=1, sequence=3,
+                        at=1.3, after=1.01, passive=passive)
+                    self.assertEqual(w.conflict, 2)
+
+    def test_stationary_source_echo_cannot_supply_phase_motion(self):
+        source, bad, _ = self.fixed_overlap_case("below")
+        route = self.route(source)
+        # An arbitrary amount of old-layout time supplies no motion in the
+        # new mapped lower row. It must not authorize a partial word match.
+        for i in range(2, 6):
+            route.prepare_down_arrival(source, generation=1, sequence=i,
+                at=1+i*.04, after=1.01)
+        self.assertEqual(route.prepare_down_arrival(bad, generation=1,
+            sequence=6, at=1.3, after=1.01), "contradiction")
+        self.assertEqual(route._arrow_witness.conflict, 6)
+
+    def test_horizontal_difficulty_change_cannot_ignore_common_word(self):
+        before, after = self.common_word_pair(self.a.adjacent_below)
+        source = replace(self.a, adjacent_below=before)
+        dest = replace(source, slot=(source.slot+1)%4, adjacent_below=after)
+        route = Route("all", 2)
+        route.last = replace(Point.from_observation(source), row_stable=True)
+        route.waiting = "RIGHT"
+        route.before_arrow("RIGHT", source, generation=1, sequence=1, at=1.)
+        with self.assertRaisesRegex(Halt, "neighboring row contradiction"):
+            route.observe_arrival(dest, generation=1, sequence=2, at=1.2, after=1.01)
+        self.assertFalse(route._arrow_witness.valid)
 
     def test_wrong_lower_and_skip_remain_vetoes(self):
         source = self.source(self.first)
