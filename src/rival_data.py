@@ -360,6 +360,7 @@ class RivalManager(QObject):
     CACHE_PATH = os.path.join('out', 'rival_scores.sdvxh')
 
     rivals_loaded = Signal()
+    storage_recovery_failed = Signal()
 
     def __init__(self, parent=None, *, db_path=None, legacy_cache_path=None):
         super().__init__(parent)
@@ -449,7 +450,8 @@ class RivalManager(QObject):
     @contextmanager
     def _cache_transaction(self):
         # Never take over pending work on this separate SQLite connection.
-        if self._closing or self._storage_unsafe or self.storage_is_busy:
+        if (QThread.currentThread() != self.thread() or self._closing
+                or self._storage_unsafe or self.storage_is_busy):
             raise RuntimeError("Rival cache storage is not available")
         try:
             yield
@@ -462,6 +464,7 @@ class RivalManager(QObject):
             except BaseException:
                 self._storage_unsafe = True
                 logger.exception("Rival cache rollback failed; writes and account changes are disabled")
+                self.storage_recovery_failed.emit()
                 raise
             raise
 
@@ -573,7 +576,7 @@ class RivalManager(QObject):
 
     def delete_cached_rival(self, rival_name: str):
         """指定ライバルをメモリとSQLiteキャッシュから削除する。"""
-        if self._storage_unsafe:
+        if self._storage_unsafe or QThread.currentThread() != self.thread():
             return
         if self._active_csv_names is not None:
             self._active_csv_names.discard(rival_name)

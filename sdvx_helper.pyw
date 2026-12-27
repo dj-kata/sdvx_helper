@@ -162,6 +162,9 @@ class MainWindow(MainWindowUI):
             parent=self, db_path=self._account_paths.rival_db,
             legacy_cache_path=RivalManager.CACHE_PATH if self.config.account_id == DEFAULT_ID else None,
         )
+        self.rival_manager.storage_recovery_failed.connect(
+            self._on_rival_storage_recovery_failed, Qt.QueuedConnection,
+        )
         self.rival_manager.load_cache(
             self.config.rivals,
             include_portal=bool(self.config.portal_token),
@@ -710,6 +713,24 @@ class MainWindow(MainWindowUI):
         self.result_database.broadcast_stats_data()
         logger.info(f"楽曲DB再読み込み完了: {len(self.song_database)} 曲")
 
+    def _rival_storage_blocks_results(self):
+        paths = getattr(self, "_account_paths", None)
+        rival = getattr(self, "rival_manager", None)
+        return (getattr(rival, "storage_is_unsafe", False) is True
+                and paths is not None and paths.score_db == paths.rival_db)
+
+    def _rival_recovery_message(self):
+        jp = self.config.language == "ja"
+        if self._rival_storage_blocks_results():
+            return ("共有DBのライバル処理の復旧に失敗しました。書込みを停止しました。再起動してください。" if jp else
+                    "Shared database rival recovery failed. Result writes stopped; restart the app.")
+        return ("ライバルDBの復旧に失敗しました。アカウント切替前に再起動してください。" if jp else
+                "Rival database recovery failed. Restart before switching accounts.")
+
+    @Slot()
+    def _on_rival_storage_recovery_failed(self):
+        self.statusBar().showMessage(self._rival_recovery_message(), 0)
+
     def _account_busy(self):
         import threading
         if any(t.name in ("SDVXAccountJob", "SDVXSummary", "DiscordWebhookThread",
@@ -758,6 +779,8 @@ class MainWindow(MainWindowUI):
         jp = self.config.language == "ja"
         try:
             if not self._can_change_account():
+                if getattr(self.rival_manager, "storage_is_unsafe", False) is True:
+                    raise AccountError(self._rival_recovery_message())
                 raise AccountError("処理中またはプレー未確定です。" if jp else
                                    "Wait until processing and the current play finish.")
             candidate.validate()
@@ -788,6 +811,10 @@ class MainWindow(MainWindowUI):
     def open_account_dialog(self):
         jp = self.config.language == "ja"
         if not self._can_change_account():
+            if getattr(self.rival_manager, "storage_is_unsafe", False) is True:
+                QMessageBox.warning(self, "アカウント" if jp else "Account",
+                                    self._rival_recovery_message())
+                return
             QMessageBox.warning(self, "アカウント" if jp else "Account",
                                 "プレー・データ処理を終了してから操作してください。" if jp else
                                 "Finish the play and other data operations first.")
@@ -1159,7 +1186,8 @@ class MainWindow(MainWindowUI):
     def main_loop(self):
         """メインループ - 100ms毎に呼ばれる"""
         if (self.__dict__.get("_account_closing", False)
-                or self.result_database.storage_is_unsafe is True):
+                or self.result_database.storage_is_unsafe is True
+                or self._rival_storage_blocks_results() is True):
             return
         api = self.__dict__.get("_developer_api_state")
         try:

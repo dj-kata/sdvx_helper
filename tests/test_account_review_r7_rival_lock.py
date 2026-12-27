@@ -4,6 +4,8 @@ from contextlib import closing
 from pathlib import Path
 import pickle
 import sqlite3
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -132,3 +134,44 @@ class RivalConnectionRecoveryTests(unittest.TestCase):
         self.assertFalse(h.window._can_change_account(h.app))
         rival.db.rollback()
         self.assertTrue(h.window._can_change_account(h.app))
+
+    def test_recovery_notice_and_shared_store_result_gate(self):
+        h, rival = self.start()
+        notices = []
+        rival.storage_recovery_failed.connect(lambda: notices.append(True))
+        with patch.object(rival.db, "commit", side_effect=sqlite3.OperationalError("locked")), patch.object(
+                rival.db, "rollback", side_effect=OSError("failed")):
+            rival.delete_cached_rival("Old")
+        self.assertEqual(notices, [True])
+        h.app._account_paths = SimpleNamespace(score_db=Path("same.db"), rival_db=Path("same.db"))
+        h.app.config.language = "en"
+        h.app._rival_storage_blocks_results.side_effect = lambda: h.window._rival_storage_blocks_results(h.app)
+        h.app._rival_recovery_message.side_effect = lambda: h.window._rival_recovery_message(h.app)
+        self.assertTrue(h.window._rival_storage_blocks_results(h.app))
+        h.window._on_rival_storage_recovery_failed(h.app)
+        self.assertIn("Result writes stopped", h.app.statusBar.return_value.showMessage.call_args.args[0])
+        with patch.object(h.app, "_sync_result_capture_input") as called:
+            h.app.main_loop()
+            called.assert_not_called()
+        h.app._account_paths.rival_db = Path("distinct.db")
+        self.assertFalse(h.window._rival_storage_blocks_results(h.app))
+        h.window._on_rival_storage_recovery_failed(h.app)
+        self.assertIn("Restart before switching", h.app.statusBar.return_value.showMessage.call_args.args[0])
+        # A distinct healthy personal store must not be disabled by the rival cache.
+        with patch.object(h.app, "_sync_result_capture_input", side_effect=RuntimeError("stop test")) as called:
+            h.app.main_loop()
+            called.assert_called_once_with()
+        rival.db.rollback()
+
+    def test_other_qt_thread_cannot_start_rival_cache_sql(self):
+        h, rival = self.start()
+        rival._configured_csv_names = set()
+        results = []
+        with patch.object(rival.db, "execute", wraps=rival.db.execute) as sql:
+            worker = threading.Thread(target=lambda: results.append(rival._delete_stale_cache_rows()))
+            worker.start()
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(results, [False])
+            sql.assert_not_called()
+        self.assertFalse(rival.db.in_transaction)
