@@ -708,8 +708,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                                    origin=selection_track is not None
                                                           and selection_track.reference is ob)
                         witness = walk.route._arrow_witness
-                        switching = (witness is not None and witness.key != "DOWN"
-                                     and not witness.arrived and ob.kind != "song")
+                        switching = (witness is not None and not witness.arrived
+                                     and (witness.key == "DOWN" or ob.kind != "song"))
                     if active_track is None:
                         original_position = True
                     elif active_track is selection_track or active_track.tracked_authorized:
@@ -1084,8 +1084,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if checkpoints or intermediate:
                 continue
             timing.mark("wait_start")
-            # Count recognition of an unreadable switch frame towards
-            # the polling period. Never shift the acquisition deadline.
+            # Count recognition of transition frames towards the polling
+            # period. Down can still be awaiting a destination while a
+            # readable source echo is shown. Do not add a full extra wait
+            # after costly recognition, or shift the acquisition deadline.
             delay = .05 - (clock()-poll_end) if switching else .05
             if delay > 0:
                 sleep(delay)
