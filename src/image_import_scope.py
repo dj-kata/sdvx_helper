@@ -7,7 +7,9 @@ selection. Unknown/foreign/conflicting entries require explicit approval.
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
+import io
 import os
 from pathlib import Path
 import re
@@ -67,6 +69,7 @@ class FileIdentity:
     mtime_ns: int
     ctime_ns: int
     links: int
+    sha256: str = ""
 
     @classmethod
     def from_stat(cls, resolved, info):
@@ -76,9 +79,59 @@ class FileIdentity:
                    info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
 
 
-def file_identity(path):
+def _path_identity(path):
     resolved = str(Path(path).resolve())
     return FileIdentity.from_stat(resolved, Path(path).stat())
+
+
+def _read_identity(path, *, retain=False, cancelled=lambda: False):
+    """Fingerprint an actual open stream without equating unlike stat APIs.
+
+    Windows path stat and CRT handle stat can report different file IDs,
+    link counts and timestamp precision. Compare each API with itself
+    before/after reading, and bind approval to the exact content digest.
+    """
+    before = _path_identity(path)
+    digest = hashlib.sha256()
+    data = io.BytesIO() if retain else None
+    count = 0
+    with Path(path).open("rb") as stream:
+        opened = FileIdentity.from_stat(before.resolved, os.fstat(stream.fileno()))
+        if opened.size != before.size:
+            raise OSError("Image size changed")
+        while True:
+            if cancelled():
+                raise OSError("Image import cancelled")
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            count += len(chunk)
+            # Never read an unbounded growing file.
+            if count > before.size:
+                raise OSError("Image size changed")
+            digest.update(chunk)
+            if data is not None:
+                data.write(chunk)
+        if (count != before.size
+            or FileIdentity.from_stat(before.resolved, os.fstat(stream.fileno())) != opened
+            or _path_identity(path) != before):
+            raise OSError("Image changed while reading")
+    if data is not None:
+        data.seek(0)
+    return replace(before, sha256=digest.hexdigest()), data
+
+
+def file_identity(path, *, cancelled=lambda: False):
+    return _read_identity(path, cancelled=cancelled)[0]
+
+
+def verified_image_stream(path, expected, *, cancelled=lambda: False):
+    """Decode only the exact bytes approved in the unchanged batch plan."""
+    actual, buffer = _read_identity(path, retain=True, cancelled=cancelled)
+    if actual != expected:
+        buffer.close()
+        raise OSError("Image changed since selection")
+    return buffer
 
 
 @dataclass(frozen=True)
@@ -195,7 +248,7 @@ def scan_image_import(scope, folder, *, exact_paths=None, cancelled=lambda: Fals
         if path.parent != folder or path.suffix.lower() not in _IMAGE_EXTENSIONS:
             continue
         try:
-            identity = file_identity(path)
+            identity = file_identity(path, cancelled=cancelled)
         except (OSError, RuntimeError, ValueError):
             continue
         # Avoid selecting two aliases of the same file in one batch.

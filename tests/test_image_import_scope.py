@@ -18,7 +18,8 @@ from src.accounts import Accounts, DEFAULT_ID, AccountError
 from src.classes import detect_mode, difficulty, clear_lamp
 from src.config_dialog import ConfigDialog, ImageImportWorker, _ImageImportSelectionDialog
 from src.database_sqlite import SQLiteDatabase
-from src.image_import_scope import ImageImportScope, scan_image_import
+from src.image_import_scope import ImageImportScope, scan_image_import, verified_image_stream
+from src import image_import_scope
 
 
 class Fixture:
@@ -175,6 +176,64 @@ class ImageImportScopeTests(unittest.TestCase):
         self.assertEqual(reader.update_screen.call_count, 2)
         self.assertEqual({Path(r.image_path).resolve() for r in bound.added}, {self.default, self.a_image})
         self.assertNotIn(self.b_image, {Path(r.image_path).resolve() for r in bound.added})
+
+    def test_windows_handle_stat_may_differ_from_path_stat(self):
+        bound = self.bound(self.a.id)
+        worker, reader = self.worker(bound)
+        real_fstat = os.fstat
+        def handle_stat(fd):
+            info = real_fstat(fd)
+            # Windows CRT handle stat may expose different device/inode,
+            # link count and timestamp precision than path stat.
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=0, st_ino=0,
+                st_nlink=1, st_size=info.st_size,
+                st_mtime_ns=(info.st_mtime_ns // 1_000_000_000) * 1_000_000_000,
+                st_ctime_ns=(info.st_ctime_ns // 1_000_000_000) * 1_000_000_000)
+        with patch("os.fstat", side_effect=handle_stat):
+            worker.run()
+        self.assertEqual(reader.update_screen.call_count, 2)
+        self.assertEqual({Path(r.image_path).resolve() for r in bound.added},
+                         {self.default, self.a_image})
+
+    def test_same_metadata_different_bytes_cannot_pass_approval(self):
+        bound = self.bound(self.a.id)
+        plan = self.plan(bound)
+        entry = next(e for e in plan.automatic if e.path == self.a_image)
+        metadata = image_import_scope._path_identity(entry.path)
+        payload = bytearray(entry.path.read_bytes())
+        payload[-1] ^= 1  # change exact bytes with same size
+        entry.path.write_bytes(payload)
+        # Even if a filesystem exposes unchanged path metadata, the
+        # bytes actually opened must match the approved digest.
+        with patch.object(image_import_scope, "_path_identity", return_value=metadata):
+            with self.assertRaises(OSError):
+                verified_image_stream(entry.path, entry.identity)
+
+    def test_file_changed_after_ocr_cannot_be_saved(self):
+        bound = self.bound(self.a.id)
+        worker, reader = self.worker(bound)
+        data = reader.read_from_result.return_value
+        metadata = image_import_scope._path_identity(self.a_image)
+        original = image_import_scope._path_identity
+        def metadata_for(path):
+            return metadata if Path(path) == self.a_image else original(path)
+        changed = False
+        def result():
+            nonlocal changed
+            if not changed:
+                # default sorts first; change only the file currently
+                # being OCRed on the second call below.
+                changed = True
+            else:
+                payload = bytearray(self.a_image.read_bytes())
+                payload[-1] ^= 1
+                self.a_image.write_bytes(payload)
+            return data
+        reader.read_from_result.side_effect = result
+        with patch.object(image_import_scope, "_path_identity", side_effect=metadata_for):
+            worker.run()
+        self.assertEqual(reader.update_screen.call_count, 2)
+        self.assertEqual({Path(r.image_path).resolve() for r in bound.added}, {self.default})
 
     def test_explicit_manual_selection_and_persisted_reference(self):
         bound = self.bound(DEFAULT_ID)

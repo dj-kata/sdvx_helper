@@ -29,7 +29,7 @@ from src.result import OneResult
 from src.classes import detect_mode
 from src.result_image import expand_result_info_area
 from src.image_import_scope import (
-    ImageImportScope, scan_image_import, confirmed_entries, file_identity, FileIdentity,
+    ImageImportScope, scan_image_import, confirmed_entries, file_identity, verified_image_stream,
 )
 from src.accounts import AccountError
 from src.portal_uploaded_scores import (
@@ -270,14 +270,10 @@ class ImageImportWorker(QThread):
 
                 try:
                     scope.check_binding(self.result_database)
-                    if file_identity(f) != entry.identity:
-                        continue
-                    # Bind the pixels actually read to the reviewed file.
-                    with f.open("rb") as stream, Image.open(stream) as img:
-                        opened = FileIdentity.from_stat(
-                            entry.identity.resolved, os.fstat(stream.fileno()))
-                        if opened != entry.identity:
-                            continue
+                    # Decode the verified bytes, not a newly opened path.
+                    with verified_image_stream(
+                        f, entry.identity, cancelled=lambda: self._cancelled
+                    ) as stream, Image.open(stream) as img:
                         self.screen_reader.update_screen(expand_result_info_area(img))
                         mode = self.screen_reader.detect_screen()
 
@@ -294,10 +290,8 @@ class ImageImportWorker(QThread):
 
                             if score is None or lamp is None:
                                 continue
-                            if self._cancelled or file_identity(f) != entry.identity:
-                                continue
-                            if FileIdentity.from_stat(
-                                entry.identity.resolved, os.fstat(stream.fileno())
+                            if self._cancelled or file_identity(
+                                f, cancelled=lambda: self._cancelled
                             ) != entry.identity:
                                 continue
                             scope.check_binding(self.result_database)
