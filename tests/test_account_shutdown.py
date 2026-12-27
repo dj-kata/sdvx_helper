@@ -62,6 +62,10 @@ class AccountShutdownTests(unittest.TestCase):
                 window._portal_pending_results = [NS(title="synthetic", difficulty="EXH", score=1, exscore=1, lamp="clear")]
                 window.config.language = "ja"
                 window.result_database.get_total_vf.return_value = 1234
+            elif fault == "storage_poison":
+                window.result_database.storage_is_unsafe = True
+            elif fault == "storage_busy":
+                window.result_database.storage_is_busy = True
             elif fault == "csv":
                 window.result_database.write_best_csv.side_effect = OSError("CSV failed")
             thread = Mock()
@@ -73,6 +77,11 @@ class AccountShutdownTests(unittest.TestCase):
             ):
                 close(window, event)
             self.assertTrue(event.accept.called)
+            if fault in ("storage_poison", "storage_busy"):
+                window.result_database.write_best_csv.assert_not_called()
+                window.result_database.write_daily_play_count_csv.assert_not_called()
+                window._save_summary_image_on_exit.assert_not_called()
+                window.portal_manager.upload_scores.assert_not_called()
             expected = other.id if fault is None else "default"
             self.assertEqual(Accounts(accounts.path).active_id, expected)
             self.assertEqual(scope["QMessageBox"].warning.called, fault is not None)
@@ -82,7 +91,7 @@ class AccountShutdownTests(unittest.TestCase):
 
     def test_failures_leave_original_account(self):
         for fault in ("config_read", "config_save", "rival_stop", "db_stop", "api_stop",
-                      "portal_active", "csv", "registry_save"):
+                      "portal_active", "csv", "registry_save", "storage_poison", "storage_busy"):
             with self.subTest(fault=fault):
                 self.run_switch(fault)
 

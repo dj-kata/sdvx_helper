@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bz2
+from contextlib import contextmanager
 import csv
 import datetime
 import functools
@@ -75,6 +76,10 @@ def _ws_broadcast(ws_method_name: str):
     return decorator
 
 
+class BatchRecoveryError(RuntimeError):
+    """The result store cannot be used safely until the app is restarted."""
+
+
 class ResultDatabase:
     """全リザルトを保存・検索するクラス。SQLite3 をバックエンドに使用。"""
 
@@ -102,6 +107,10 @@ class ResultDatabase:
         self.ws_server = None
         self.ws_loop = None
         self._mobile_api_lock = threading.RLock()
+        self._result_batch_owner = None
+        self._result_batch_explicit = False
+        self._result_batch_failed = False
+        self._storage_unsafe = False
         self._session_image_dir: TemporaryDirectory | None = None
         self._session_images: dict[str, OneResult] = {}
         self.mobile_receipt_start_time: int | None = None
@@ -268,7 +277,138 @@ class ResultDatabase:
 
     # ─── 登録 ─────────────────────────────────────────────────────────────────
 
+    @property
+    def storage_is_unsafe(self):
+        return self._storage_unsafe
+
+    @property
+    def storage_is_busy(self):
+        with self._mobile_api_lock:
+            return self._result_batch_owner is not None or self.db.in_transaction
+
+    def _require_storage(self):
+        if self._storage_unsafe:
+            raise BatchRecoveryError(
+                "スコアDBの復旧に失敗しました。書込み・アカウント切替を停止しました。再起動してください。 / "
+                "Score DB recovery failed. Writes and account changes are disabled; restart the app."
+            )
+
+    def _require_idle_storage(self):
+        self._require_storage()
+        if self._result_batch_owner is not None or self.db.in_transaction:
+            raise sqlite3.OperationalError("Another result transaction is active")
+
+    def _begin_result_batch(self, *, explicit):
+        self._require_idle_storage()
+        self._result_batch_owner = threading.current_thread()
+        self._result_batch_explicit = explicit
+        self._result_batch_failed = False
+
+    def _clear_result_batch(self):
+        self._result_batch_owner = None
+        self._result_batch_explicit = False
+        self._result_batch_failed = False
+
+    def _recover_result_batch(self):
+        """Only the owning batch can call this. Re-read durable SQLite rows."""
+        try:
+            self.db.rollback()
+            if self.db.in_transaction:
+                raise RuntimeError("SQLite transaction remains after rollback")
+            self._reload_result_cache()
+        except Exception as exc:
+            self._storage_unsafe = True
+            logger.exception("Result batch recovery failed; writes are disabled")
+            raise BatchRecoveryError(
+                "スコアDBの復旧に失敗しました。書込み・アカウント切替を停止しました。再起動してください。 / "
+                "Score DB recovery failed. Writes and account changes are disabled; restart the app."
+            ) from exc
+        finally:
+            self._clear_result_batch()
+
+    def _finish_result_batch(self):
+        if self._result_batch_owner is not threading.current_thread():
+            raise sqlite3.OperationalError("Another result transaction is active")
+        try:
+            if self._result_batch_failed:
+                raise sqlite3.OperationalError("Result batch has a failed write")
+            self.db.commit()
+        except BaseException:
+            self._recover_result_batch()
+            raise
+        else:
+            self._clear_result_batch()
+
+    @contextmanager
+    def result_batch(self):
+        """Reserve one owner without holding UI/read locks through long imports.
+
+        On cancellation the caller exits normally and commits completed rows.
+        On exception, rollback only this batch and reconstruct durable caches.
+        """
+        with self._mobile_api_lock:
+            self._begin_result_batch(explicit=True)
+        try:
+            yield
+        except BaseException:
+            with self._mobile_api_lock:
+                self._recover_result_batch()
+            raise
+        else:
+            with self._mobile_api_lock:
+                self._finish_result_batch()
+
     def add(self, result: OneResult, commit: bool = True) -> bool:
+        with self._mobile_api_lock:
+            self._require_storage()
+            if commit:
+                self._require_idle_storage()
+                return self._add_result_locked(result, commit=True)
+            # Retain the legacy same-thread add(commit=False)/commit() API.
+            created = self._result_batch_owner is None
+            if created:
+                self._begin_result_batch(explicit=False)
+            elif self._result_batch_owner is not threading.current_thread():
+                raise sqlite3.OperationalError("Another result transaction is active")
+            if self._result_batch_failed:
+                raise sqlite3.OperationalError("Result batch has a failed write")
+            if self._result_batch_explicit:
+                try:
+                    return self._add_result_locked(result, commit=False)
+                except BaseException:
+                    self._result_batch_failed = True
+                    raise
+            # The legacy API preserves earlier staged rows on a failed add.
+            # A savepoint cannot be the outer transaction (RELEASE would commit).
+            try:
+                if not self.db.in_transaction:
+                    self.db.execute("BEGIN")
+                self.db.execute("SAVEPOINT result_batch_row")
+            except BaseException:
+                # Without an established savepoint we cannot safely keep
+                # using the batch; all preceding data belongs to this owner.
+                self._recover_result_batch()
+                raise
+            try:
+                added = self._add_result_locked(result, commit=False)
+                self.db.execute("RELEASE result_batch_row")
+            except BaseException:
+                # Preserve preceding rows for this implicit caller only.
+                try:
+                    self.db.execute("ROLLBACK TO result_batch_row")
+                    self.db.execute("RELEASE result_batch_row")
+                    self._reload_result_cache()
+                except Exception:
+                    self._recover_result_batch()
+                    raise
+                if created:
+                    self._recover_result_batch()
+                raise
+            if created and not added:
+                self._recover_result_batch()
+            return added
+
+    def _add_result_locked(self, result: OneResult, commit: bool) -> bool:
         """リザルトを DB に追加する。
 
         Args:
@@ -368,6 +508,7 @@ class ResultDatabase:
                         self.db.rollback()
                     except Exception:
                         logger.exception("Result transaction rollback failed")
+                        self._storage_unsafe = True
                 raise
             result.id = last_id
 
@@ -388,37 +529,27 @@ class ResultDatabase:
 
     def import_score_bests(self, results: list[OneResult]) -> int:
         """CSVのベストを選曲画面で取得したベストと同じルールで取り込む。"""
-        with self._mobile_api_lock:
-            try:
-                added = sum(self.add(result, commit=False) for result in results)
-                self.db.commit()
-            except Exception:
-                self.db.rollback()
-                self._invalidate_best_caches()
-                self.load()
-                raise
-        return added
+        with self.result_batch():
+            return sum(self.add(result, commit=False) for result in results)
 
     def delete(self, result: OneResult) -> bool:
         """リザルトを DB とメモリキャッシュから削除する。"""
-        try:
-            row_id = getattr(result, "id", None)
-            if row_id is not None:
-                self.db.delete_personal_result(row_id)
-                self.db.commit()
-
-            with self._mobile_api_lock:
+        with self._mobile_api_lock:
+            try:
+                self._require_idle_storage()
+                row_id = getattr(result, "id", None)
+                if row_id is not None:
+                    self.db.delete_personal_result(row_id)
+                    self.db.commit()
                 if result in self.results:
                     self.results.remove(result)
                 self._remove_from_result_index(result)
                 self._invalidate_best_caches()
-
-                # ベストキャッシュ再点検
                 self._refresh_best_cache(result.title, result.difficulty)
-            return True
-        except Exception as e:
-            logger.error(f"削除失敗: {e}")
-            return False
+                return True
+            except Exception as e:
+                logger.error(f"削除失敗: {e}")
+                return False
 
     def _refresh_best_cache(self, title: str, diff: difficulty):
         """特定の譜面のベスト情報を再集計してキャッシュを更新する。"""
@@ -448,55 +579,85 @@ class ResultDatabase:
         self._display_bests_cache_signature = None
 
     def commit(self):
-        """SQLite の変更を確定する。"""
+        """Commit only the current thread's implicit batch, never another's."""
         with self._mobile_api_lock:
-            self.db.commit()
+            self._require_storage()
+            if self._result_batch_owner is not None:
+                if self._result_batch_explicit:
+                    raise sqlite3.OperationalError("Explicit result batch owns commit")
+                self._finish_result_batch()
+            else:
+                self._require_idle_storage()
+                self.db.commit()
 
-    # ─── 永続化 ───────────────────────────────────────────────────────────────
+    # ─── 永続化 ────────────────────────────────────────────────────────────────
 
     def load(self):
         """SQLite からリザルトをロードする。初回は playlog.sdvxh からの移行。"""
-        # 1. 移行チェック
-        if self._legacy_store and os.path.exists(_PLAYLOG_PATH):
-            self._migrate_from_bz2pkl()
-        self._normalize_v1_titles_in_sqlite()
+        with self._mobile_api_lock:
+            self._require_idle_storage()
+            if self._legacy_store and os.path.exists(_PLAYLOG_PATH):
+                self._migrate_from_bz2pkl()
+            self._normalize_v1_titles_in_sqlite()
+            try:
+                self._reload_result_cache()
+            except Exception as e:
+                logger.error(f"DBロード失敗: {e}\n{traceback.format_exc()}")
+                if self._strict_load:
+                    raise
 
-        # 2. SQLite から全ロード
-        try:
-            rows = self.db.get_all_personal_results()
-            self.results = []
-            self._results_by_chart = {}
-            for r in rows:
-                res = OneResult(
-                    title=r["title"],
-                    difficulty=difficulty(r["difficulty"]),
-                    lamp=clear_lamp(r["lamp"]),
-                    score=r["score"],
-                    exscore=r["exscore"],
-                    level=r["level"],
-                    timestamp=r["timestamp"],
-                    detect_mode=detect_mode(r["detect_mode"])
-                    if r["detect_mode"] is not None
-                    else None,
-                    bestscore=r["bestscore"],
-                    bestexscore=r["bestexscore"],
-                    image_path=r["image_path"] if "image_path" in r.keys() else None,
-                )
-                res.id = r["id"]
-                self.results.append(res)
-                self._add_to_result_index(res)
+    def _reload_result_cache(self):
+        """Strict, read-only reconstruction, also used after batch rollback.
 
-            # ベストキャッシュの初期構築
-            self._bests_cache = self.get_all_best_results(use_cache=False)
-            self._bests_cache_signature = self._best_cache_signature(False)
-            self._display_bests_cache_signature = None
-            logger.info(
-                f"DBロード完了: {len(self.results)} 件 (ベストキャッシュ: {len(self._bests_cache)} 譜面)"
+        Build all replacements before publishing; no migration or title writes.
+        """
+        rows = self.db.get_all_personal_results()
+        results = []
+        by_chart = {}
+        previous = {getattr(r, "id", None): r for r in self.results if getattr(r, "id", None) is not None}
+        by_id = {}
+        for r in rows:
+            res = OneResult(
+                title=r["title"], difficulty=difficulty(r["difficulty"]),
+                lamp=clear_lamp(r["lamp"]), score=r["score"], exscore=r["exscore"],
+                level=r["level"], timestamp=r["timestamp"],
+                detect_mode=detect_mode(r["detect_mode"]) if r["detect_mode"] is not None else None,
+                bestscore=r["bestscore"], bestexscore=r["bestexscore"],
+                image_path=r["image_path"] if "image_path" in r.keys() else None,
             )
-        except Exception as e:
-            logger.error(f"DBロード失敗: {e}\n{traceback.format_exc()}")
-            if self._strict_load:
-                raise
+            res.id = r["id"]
+            old = previous.get(res.id)
+            # Keep an unchanged committed object and its live session-image
+            # identity, not objects from rolled-back rows.
+            if old is not None and all(
+                    getattr(res, k) == getattr(old, k) for k in vars(res)
+                    if k != "session_image_id"):
+                res = old
+            results.append(res)
+            by_id[res.id] = res
+            if res.chart_id:
+                by_chart.setdefault(res.chart_id, []).append(res)
+        bests = self._build_best_results(results, False)
+        display = self._build_best_results(results, True)
+        session_images = {}
+        for image_id, old in self._session_images.items():
+            row_id = getattr(old, "id", None)
+            # A live image without a DB row has independent session meaning.
+            if row_id is None:
+                session_images[image_id] = old
+            elif row_id in by_id and by_id[row_id] == old:
+                row = by_id[row_id]
+                row.session_image_id = image_id
+                session_images[image_id] = row
+        self.results = results
+        self._results_by_chart = by_chart
+        self._session_images = session_images
+        self._invalidate_best_caches()
+        self._bests_cache = bests
+        self._display_bests_cache = display
+        self._bests_cache_signature = self._best_cache_signature(False)
+        self._display_bests_cache_signature = self._best_cache_signature(True)
+        logger.info(f"DBロード完了: {len(self.results)} 件 (ベストキャッシュ: {len(bests)} 譜面)")
 
     def _migrate_from_bz2pkl(self):
         """旧 playlog.sdvxh (bz2pkl) から SQLite へデータを移行する"""
@@ -621,21 +782,25 @@ class ResultDatabase:
 
     def save(self):
         """全リザルトを保存（SQLite化後は逐次保存のため、互換性のために維持）。"""
-        self.db.commit()
+        with self._mobile_api_lock:
+            self._require_idle_storage()
+            self.db.commit()
 
     def update_result_image_path(self, result: OneResult, image_path: str) -> bool:
         """登録済みリザルトへ保存済みリザルト画像のパスを書き込む。"""
         row_id = getattr(result, "id", None)
         if row_id is None:
             return False
-        try:
-            result.image_path = image_path
-            self.db.update_personal_result_image_path(row_id, image_path)
-            self.db.commit()
-            return True
-        except Exception:
-            logger.error(f"リザルト画像パス更新失敗:\n{traceback.format_exc()}")
-            return False
+        with self._mobile_api_lock:
+            try:
+                self._require_idle_storage()
+                self.db.update_personal_result_image_path(row_id, image_path)
+                self.db.commit()
+                result.image_path = image_path
+                return True
+            except Exception:
+                logger.error(f"リザルト画像パス更新失敗:\n{traceback.format_exc()}")
+                return False
 
     def load_rivals(self):
         """以前のライバルデータロードロジックを統合 (SQLite化に伴い不要だが互換性のため維持)"""
@@ -813,12 +978,13 @@ class ResultDatabase:
         chart_id: str = None,
     ) -> List[OneResult]:
         """指定譜面の全リザルトを返す（play / detect 含む）。"""
-        key = chart_id
-        if key is None and title is not None and diff is not None:
-            key = calc_chart_id(title, diff)
-        if key is None:
-            return []
-        return list(self._results_by_chart.get(key, []))
+        with self._mobile_api_lock:
+            key = chart_id
+            if key is None and title is not None and diff is not None:
+                key = calc_chart_id(title, diff)
+            if key is None:
+                return []
+            return list(self._results_by_chart.get(key, []))
 
     def _add_to_result_index(self, result: OneResult):
         """譜面単位の検索用インデックスへリザルトを追加する。"""
@@ -889,17 +1055,30 @@ class ResultDatabase:
         Returns:
             Dict[(title, difficulty), OneBestData]
         """
-        cache_signature = self._best_cache_signature(include_unlisted)
-        if use_cache:
-            if include_unlisted:
-                if self._display_bests_cache_signature == cache_signature:
-                    return self._display_bests_cache
-            elif self._bests_cache_signature == cache_signature:
-                return self._bests_cache
+        with self._mobile_api_lock:
+            cache_signature = self._best_cache_signature(include_unlisted)
+            if use_cache:
+                if include_unlisted:
+                    if self._display_bests_cache_signature == cache_signature:
+                        return self._display_bests_cache
+                elif self._bests_cache_signature == cache_signature:
+                    return self._bests_cache
 
+            bests = self._build_best_results(self.results, include_unlisted)
+
+            if use_cache:
+                if include_unlisted:
+                    self._display_bests_cache = bests
+                    self._display_bests_cache_signature = cache_signature
+                else:
+                    self._bests_cache = bests
+                    self._bests_cache_signature = cache_signature
+            return bests
+
+    def _build_best_results(self, results, include_unlisted):
         bests: Dict[Tuple[str, difficulty], OneBestData] = {}
 
-        for result in self.results:
+        for result in results:
             if result.detect_mode in (
                 detect_mode.play,
                 detect_mode.detect,
@@ -934,13 +1113,6 @@ class ResultDatabase:
                 bests[key].display_difficulty = cdiff
             bests[key].update(result)
 
-        if use_cache:
-            if include_unlisted:
-                self._display_bests_cache = bests
-                self._display_bests_cache_signature = cache_signature
-            else:
-                self._bests_cache = bests
-                self._bests_cache_signature = cache_signature
         return bests
 
     def get_vf_ranking(self, top_n: int = VF_TOP_N) -> List[OneBestData]:

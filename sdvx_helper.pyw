@@ -733,6 +733,9 @@ class MainWindow(MainWindowUI):
         return False
 
     def _can_change_account(self):
+        if (self.result_database.storage_is_unsafe is True
+                or self.result_database.storage_is_busy is True):
+            return False
         if not can_change_account(
                 self.current_mode,
                 unfinished=self._account_unfinished or bool(self.__dict__.get("_account_pending_result_keys")),
@@ -915,9 +918,16 @@ class MainWindow(MainWindowUI):
             self.score_viewer.refresh_data()
 
     def _on_any_data_imported(self):
-        """何らかのデータ（alllog / images）がインポートされた際の処理"""
+        """インポート完了または復旧後、確定したDBの表示を再配信する。"""
+        if self.result_database.storage_is_unsafe is True:
+            return
         if self.score_viewer is not None and self.score_viewer.isVisible():
             self.score_viewer.refresh_data()
+        self.result_database.broadcast_stats_data()
+        self.result_database.broadcast_vf_data()
+        self.result_database.broadcast_today_results_data(self.start_time_with_offset)
+        if self.current_title and self.current_diff:
+            self.result_database.broadcast_cursong_data(self.current_title, self.current_diff)
 
     def _apply_config_changes(self, previous_config=None):
         """設定変更を全モジュールに反映。APIのみの変更は配信し直さない。"""
@@ -1144,7 +1154,8 @@ class MainWindow(MainWindowUI):
 
     def main_loop(self):
         """メインループ - 100ms毎に呼ばれる"""
-        if self.__dict__.get("_account_closing", False):
+        if (self.__dict__.get("_account_closing", False)
+                or self.result_database.storage_is_unsafe is True):
             return
         api = self.__dict__.get("_developer_api_state")
         try:
@@ -2131,6 +2142,12 @@ class MainWindow(MainWindowUI):
         pending = self.__dict__.get("_account_pending_registry")
         self._account_shutdown_ok = True
         portal_in_flight = False
+        # A recovery failure or unresolved batch must never publish its
+        # memory caches, send Portal data or commit a next-account choice.
+        storage_safe = (self.result_database.storage_is_unsafe is not True
+                        and self.result_database.storage_is_busy is not True)
+        if not storage_safe:
+            self._account_shutdown_ok = False
 
         def attempt(action):
             try:
@@ -2185,7 +2202,7 @@ class MainWindow(MainWindowUI):
                 if attempt(self.save_window_geometry) is not True:
                     self._account_shutdown_ok = False
                     config_ok = False
-        if config_ok:
+        if config_ok and storage_safe:
             csv_path = self.config.csv_export_path or None
             attempt(lambda: self.result_database.write_best_csv(csv_path=csv_path))
             attempt(lambda: self.result_database.write_daily_play_count_csv(csv_path=csv_path))

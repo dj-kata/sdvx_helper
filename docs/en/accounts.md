@@ -80,6 +80,8 @@ When importing a result-image folder, only images linked exclusively to the curr
 
 The common `out/` presentation files (OBS receipt and selection images) are regenerated for the active score store. With account management enabled, only DB-linked result images contribute to receipts, including linked images in different folders. New account image filenames include their internal ID to avoid collisions in a common folder.
 
+Cancelling an import of a v1 `alllog.pkl` or result images still commits the rows successfully processed before cancellation. If the final database save fails, the app rolls back the import and restores history, personal bests and VF from committed data. Check the import result after an error and retry if necessary. If the app reports that recovery itself failed, writes and account switching are disabled. Fully close the app and restart using the same account.
+
 ## Backup, restore and upgrade
 
 - **Fully close SDVX Helper before copying files.** Keep `accounts.json` (if present), `config.json`, `sdvx_helper.db`, `accounts/` and `out/` together. Include any companion database files.
