@@ -104,8 +104,12 @@ class MovementTrace:
 
     def _quality(self):
         w = self.w
+        first_arrival = getattr(w,"quality_arrival_time",None)
         return dict(state=getattr(w,"quality_state","not_evaluated"),
-                    first_arrival=self._token(getattr(w,"quality_arrival_time",None)),
+                    reason=getattr(w,"quality_reason",None),
+                    first_arrival=self._token(first_arrival),
+                    within_arrival_deadline=(first_arrival[1]-w.at <= .40
+                                             if first_arrival is not None else None),
                     refined_candidate=self._token(getattr(w,"quality_refined_time",None)),
                     ready_at=w.settled_at if getattr(w,"quality_point",None) is not None
                              and w.decision is not None else None,

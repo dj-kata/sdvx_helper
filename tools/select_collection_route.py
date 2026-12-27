@@ -188,6 +188,7 @@ class _ArrowWitness:
     quality_reference: object | None = None
     quality_point: Point | None = None
     quality_state: str = "not_evaluated"
+    quality_reason: str | None = None
     quality_arrival_time: tuple | None = None
     quality_refined_time: tuple | None = None
     endpoint_source: Point | None = None
@@ -707,8 +708,28 @@ class Route:
                     else:
                         intervals.observe(echo, sequence, at, self._compare_row,
                                           destination=False)
+        quality_new = False
+        if (w.key != "DOWN" and w.quality_reference is None
+                and ob.kind == "song" and ob.sig is not None and ob.parts is not None
+                and not w.source.variant_anchor
+                and ob.slot == w.source.slot + (1 if w.key == self.up else -1)
+                and tuple(ob.levels) == w.source.levels and ob.geometry == w.source.geometry):
+            # Quality is a veto-only observation independent of the 400ms
+            # *positive* movement-link window. A late source echo may have
+            # already expired the link; its first actual destination still
+            # needs this comparison before any direct/tracked save can run.
+            from tools.select_collection_quality import center, detail_refinement
+            w.quality_reference = ob
+            w.quality_arrival_time = (sequence, at)
+            coarse = detail_refinement(center(ob), w.quality_source)
+            w.quality_state = "pending" if coarse else "ordinary"
+            w.quality_reason = ("coarse_relative_to_pre_send" if coarse else
+                                "comparison_unavailable" if w.quality_source is None else
+                                "not_coarse_relative_to_pre_send")
+            quality_new = True
         if w.arrived:
-            if w.key != "DOWN" and w.quality_reference is not None and w.quality_point is None:
+            if (w.key != "DOWN" and not quality_new and w.quality_reference is not None
+                    and w.quality_point is None):
                 from tools.select_collection_quality import same_quality_pixels, refinement_proven
                 from tools.select_collection_start import stationary_arrival_failure
                 ref = w.quality_reference
@@ -724,7 +745,9 @@ class Route:
                                   if current_origin else "quality_continuity_lost")
                         if reason:
                             w.quality_state = "rejected"
-                            w.link_reason = "quality_continuity_lost"
+                            w.quality_reason = reason
+                            if w.link_reason != "arrival_expired":
+                                w.link_reason = "quality_continuity_lost"
                             raise Halt("unconfirmed destination image quality: " + reason)
                         # No credit from the coarse reference, even if held.
                         return
@@ -739,6 +762,7 @@ class Route:
                             and refinement_proven(ref,ob,w.quality_source,w.horizontal_rows)):
                         w.quality_point = Point.from_observation(ob)
                         w.quality_state = "refined"
+                        w.quality_reason = "independently_proven_refinement"
                         w.quality_refined_time = (sequence,at)
                         w.static_reference = ob
                         w.static_reference_time = (sequence,at)
@@ -746,7 +770,9 @@ class Route:
                         return "quality_refined"
                     if w.quality_state == "pending":
                         w.quality_state = "rejected"
-                        w.link_reason = "quality_refinement_unverified"
+                        w.quality_reason = "refinement_not_proven"
+                        if w.link_reason != "arrival_expired":
+                            w.link_reason = "quality_refinement_unverified"
                         raise Halt("unconfirmed destination image quality: refinement not proven")
             if w.static_reference is not None and w.static_failure is None:
                 from tools.select_collection_start import stationary_arrival_failure
@@ -842,12 +868,6 @@ class Route:
                              "readable_source_echo_conflict" if echo_conflict else
                              "transition_text_unverified" if not text_match else
                              "no_matching_neighbor" if not w.horizontal_rows else "linked")
-            if w.valid and ob.parts is not None and not w.source.variant_anchor:
-                from tools.select_collection_quality import center,detail_refinement
-                w.quality_reference = ob
-                w.quality_arrival_time = (sequence,at)
-                w.quality_state = ("pending" if detail_refinement(center(ob),w.quality_source)
-                                   else "ordinary")
             if (w.valid and w.horizontal and ob.parts is not None
                     and w.quality_state != "pending"):
                 from tools.select_collection_start import stationary_arrival_failure
@@ -1025,6 +1045,14 @@ class Route:
         if action not in (None, "DOWN") and w is not None:
             guard(w.quality_state not in ("pending","rejected"),
                   "unconfirmed destination image quality")
+            # Independent last-save veto: never let an ordinary first
+            # image followed by a coarse image pass an alternative direct,
+            # tracked, or deadline-expired authorization path.
+            from tools.select_collection_quality import center, detail_refinement
+            if detail_refinement(center(ob), w.quality_source):
+                w.quality_state = "rejected"
+                w.quality_reason = "coarse_save_candidate"
+                raise Halt("unconfirmed destination image quality: coarse save candidate")
             if w.quality_point is not None:
                 guard(w.valid and w.static_failure is None and w.static_frames >= 3
                       and stationary and candidate_identity == w.identity,

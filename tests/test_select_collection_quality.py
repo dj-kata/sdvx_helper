@@ -241,3 +241,100 @@ class DetailRefinementTests(unittest.TestCase):
         self.assertEqual(route.step(final,candidate_identity=ident),(True,"RIGHT"))
         self.assertTrue(w.decision["direct"])
         self.assertFalse(w.decision["bridge"])
+
+    def quality_route(self):
+        saved=self.detector.observe(self.image(0))
+        route=Route("all",1)
+        point=replace(Point.from_observation(saved),row_stable=True)
+        route.last=point;route.starts=[point];route.visited={0:point};route.waiting="RIGHT"
+        route.last_checked_frame=(1,.05)
+        route.before_arrow("RIGHT",saved,generation=1,sequence=2,at=.10)
+        return route,saved
+
+    def test_late_coarse_is_quality_veto_never_link(self):
+        coarse=self.detector.observe(self.image(1,low(self.art)))
+        for milliseconds in (399,401,406,425):
+            with self.subTest(milliseconds=milliseconds):
+                route,source=self.quality_route()
+                ident=object()
+                t=.10+milliseconds/1000
+                route.observe_arrival(source,generation=1,sequence=3,at=.272,after=.15)
+                route.observe_arrival(coarse,generation=1,sequence=4,at=t,after=.15,
+                                      identity=ident,origin=True)
+                w=route._arrow_witness
+                self.assertEqual(w.quality_state,"pending")
+                self.assertEqual(w.quality_arrival_time,(4,t))
+                self.assertEqual(w.quality_reason,"coarse_relative_to_pre_send")
+                if milliseconds > 400:
+                    self.assertIsNone(w.first)
+                    self.assertIsNone(w.identity)
+                    self.assertEqual(w.link_reason,"arrival_expired")
+                    with self.assertRaisesRegex(Halt,"quality"):
+                        route.observe_arrival(coarse,generation=1,sequence=5,at=t+.16,
+                                              after=.15,identity=ident)
+                    self.assertEqual(w.link_reason,"arrival_expired")
+                    self.assertEqual(w.quality_arrival_time,(4,t))
+                with self.assertRaisesRegex(Halt,"quality"):
+                    route.step(coarse,candidate_identity=ident)
+
+    def test_source_echo_expiry_does_not_skip_first_actual_destination(self):
+        for coarse in (True,False):
+            with self.subTest(coarse=coarse):
+                route,source=self.quality_route()
+                # Already expired when a readable original-slot echo arrives.
+                route.observe_arrival(source,generation=1,sequence=3,at=.52,after=.15)
+                w=route._arrow_witness
+                self.assertEqual(w.link_reason,"arrival_expired")
+                self.assertIsNone(w.quality_arrival_time)
+                dest=self.detector.observe(self.image(1,low(self.art) if coarse else self.art))
+                ident=object()
+                route.observe_arrival(dest,generation=1,sequence=4,at=.65,after=.15,
+                                      identity=ident,origin=True)
+                self.assertEqual(w.quality_arrival_time,(4,.65))
+                self.assertIsNone(w.first)
+                self.assertIsNone(w.identity)
+                self.assertEqual(w.link_reason,"arrival_expired")
+                if coarse:
+                    self.assertEqual(w.quality_state,"pending")
+                    with self.assertRaisesRegex(Halt,"quality"):
+                        route.step(dest,candidate_identity=ident)
+                else:
+                    self.assertEqual(w.quality_state,"ordinary")
+                    # Independent direct same-song still valid; no new link.
+                    self.assertEqual(route.step(dest,candidate_identity=ident),(True,"RIGHT"))
+                    self.assertTrue(w.decision["direct"])
+                    self.assertFalse(w.decision["bridge"])
+
+    def test_late_coarse_refinement_cannot_create_new_arrival_proof(self):
+        route,source=self.quality_route()
+        coarse=self.detector.observe(self.image(1,low(self.art)))
+        fine=self.detector.observe(self.image(1))
+        ident=object()
+        route.observe_arrival(source,generation=1,sequence=3,at=.272,after=.15)
+        route.observe_arrival(coarse,generation=1,sequence=4,at=.525,after=.15,
+                              identity=ident,origin=True)
+        with self.assertRaisesRegex(Halt,"refinement not proven"):
+            route.observe_arrival(fine,generation=1,sequence=5,at=.685,after=.15,
+                                  identity=ident)
+        w=route._arrow_witness
+        self.assertEqual(w.quality_state,"rejected")
+        self.assertEqual(w.quality_arrival_time,(4,.525))
+        self.assertIsNone(w.quality_refined_time)
+        self.assertIsNone(w.identity)
+        self.assertEqual(w.link_reason,"arrival_expired")
+
+    def test_final_coarse_veto_after_ordinary_late_arrival(self):
+        route,source=self.quality_route()
+        fine=self.detector.observe(self.image(1))
+        coarse=self.detector.observe(self.image(1,low(self.art)))
+        ident=object()
+        route.observe_arrival(source,generation=1,sequence=3,at=.272,after=.15)
+        route.observe_arrival(fine,generation=1,sequence=4,at=.525,after=.15,
+                              identity=ident,origin=True)
+        self.assertEqual(route._arrow_witness.quality_state,"ordinary")
+        route.observe_arrival(coarse,generation=1,sequence=5,at=.685,after=.15,
+                              identity=ident)
+        with self.assertRaisesRegex(Halt,"coarse save candidate"):
+            route.step(coarse,candidate_identity=ident)
+        self.assertEqual(route._arrow_witness.link_reason,"arrival_expired")
+        self.assertEqual(route._arrow_witness.quality_reason,"coarse_save_candidate")
