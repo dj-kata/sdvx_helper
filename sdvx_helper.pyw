@@ -105,6 +105,9 @@ class MainWindow(MainWindowUI):
         self.accounts = accounts if accounts is not None else Accounts()
         self._account_closing = False
         self._account_unfinished = False
+        # Failed writes survive capture resets and later plays. Only the
+        # successful settlement of that same result may remove its marker.
+        self._account_pending_result_keys = set()
         self._account_config_dialog = None
         self._account_pending_registry = None
         self._account_paths = self.accounts.paths()
@@ -730,8 +733,10 @@ class MainWindow(MainWindowUI):
         return False
 
     def _can_change_account(self):
-        if not can_change_account(self.current_mode, unfinished=self._account_unfinished,
-                                  busy=self._account_busy()):
+        if not can_change_account(
+                self.current_mode,
+                unfinished=self._account_unfinished or bool(self.__dict__.get("_account_pending_result_keys")),
+                busy=self._account_busy()):
             return False
         # Selection is rechecked after any nested modal event loop. Do not
         # start recognizing a game while tearing down this account.
@@ -1250,8 +1255,12 @@ class MainWindow(MainWindowUI):
         logger.info(f"モード変更: {old.name} → {new.name}")
         if new == detect_mode.play or new.is_result_screen():
             self._account_unfinished = True
-        elif new == detect_mode.select and self.__dict__.get("_result_registered", False):
-            self._account_unfinished = False
+        elif new == detect_mode.select:
+            # A positively recognized selection ends an abandoned play or
+            # unreadable result. An init miss/disconnect alone does not.
+            # A validated result whose DB write failed remains unresolved,
+            # even if a later independent play was successfully saved.
+            self._account_unfinished = bool(self.__dict__.get("_account_pending_result_keys"))
         if old == detect_mode.detect and new != detect_mode.detect and not self.detect_read_done:
             elapsed = time.time() - self.detect_enter_time if self.detect_enter_time else 0.0
             logger.warning(
@@ -1305,6 +1314,7 @@ class MainWindow(MainWindowUI):
 
     def _reset_result_capture(self):
         """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
+        self._account_result_epoch = object()
         self._result_spout_token = None
         self.result_timestamp: int | None = None
         self.result_data_pre: tuple | None = None
@@ -1722,7 +1732,15 @@ class MainWindow(MainWindowUI):
         )
         should_include_summary = self._should_include_summary_result(is_result_updated)
 
+        pending = self.__dict__.setdefault("_account_pending_result_keys", set())
+        # This marker identifies the candidate before attempting a durable DB
+        # write. A different capture epoch must never settle an older failure.
+        pending_key = (self.__dict__.setdefault("_account_result_epoch", object()),
+                       result.timestamp, title, diff, score, exscore, lamp)
+        pending.add(pending_key)
         added = self.result_database.add(result)
+        # add() has committed, or returned its existing no-new-row result.
+        pending.discard(pending_key)
         self._last_handled_result_key = (title, diff, score, exscore, lamp)
         self._result_registered = True
         if api is not None:
@@ -1733,7 +1751,12 @@ class MainWindow(MainWindowUI):
                 previous=(pre_score, pre_exscore, pre_lamp), updated=is_result_updated,
             )
         if added:
+            # Keep the existing settlement and notification order. A failed
+            # final save still vetoes switching, without making the handled
+            # result eligible for a duplicate automatic insertion.
+            pending.add(pending_key)
             self.result_database.save()
+            pending.discard(pending_key)
             self.play_count += 1
             if is_result_updated:
                 self._portal_pending_results.append(result)
