@@ -154,6 +154,9 @@ class PortalManager:
 
     def __init__(self, token: str = '', *, history_path: str | Path | None = None):
         self.token = token
+        # MainWindow appends only newly settled bests. Keep the list identity
+        # stable and retire its contents when the destination changes.
+        self.pending_results = []
         self._history_path = Path(history_path).absolute() if history_path is not None else None
         self.master_db: list = []
         self._uploaded_scores_mng: Optional[ManageUploadedScores] = None
@@ -194,14 +197,20 @@ class PortalManager:
                 self._uploaded_scores_mng = ManageUploadedScores(self._history_path)
             return self._uploaded_scores_mng
 
-    def update_token(self, token: str, *, history_path=None):
+    def update_token(self, token: str, *, history_path=None) -> int:
+        """Apply a persisted destination and report excluded automatic uploads."""
         with self._history_init_lock:
             if history_path is not None:
                 path = Path(history_path).absolute()
                 if path != self._history_path:
                     self._history_path = path
                     self._uploaded_scores_mng = None
+            excluded = 0
+            if token != self.token:
+                excluded = len(self.pending_results)
+                self.pending_results.clear()
             self.token = token
+            return excluded
 
     def _request_context(self):
         # Keep the response bound to the same history even after a settings edit.

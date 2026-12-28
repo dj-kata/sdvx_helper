@@ -207,7 +207,7 @@ class MainWindow(MainWindowUI):
         self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
-        self._portal_pending_results = []      # 今回の起動中に自己ベスト更新したPortal送信対象
+        self._portal_pending_results = self.portal_manager.pending_results
 
         self.rival_manager.rivals_loaded.connect(
             self._on_rival_data_changed, Qt.QueuedConnection

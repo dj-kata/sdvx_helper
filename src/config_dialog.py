@@ -1813,6 +1813,14 @@ class ConfigDialog(QDialog):
                                 else "Could not save settings.")
             return
         if self.portal_manager is not None:
-            self.portal_manager.update_token(self.config.portal_token, history_path=self.config.portal_history)
+            excluded = self.portal_manager.update_token(
+                self.config.portal_token, history_path=self.config.portal_history)
+            if excluded:
+                QMessageBox.information(
+                    self, "Portal",
+                    (f"トークンを変更したため、変更前の未送信記録 {excluded} 件は終了時に送信しません。"
+                     "ローカルの記録は残ります。" if self.config.language == "ja" else
+                     f"Portal token changed. {excluded} pending result(s) from before the change "
+                     "will not be uploaded on exit. Your local scores are unchanged."))
         logger.info("設定を保存しました")
         super().accept()

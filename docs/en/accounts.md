@@ -57,6 +57,8 @@ For example, if B temporarily switches to default's shared store, B sees default
 
 New independent stores start without credentials or rivals. Sharing uses the selected store’s settings. Edits affect everyone using it. Any separate settings and histories from earlier test builds remain in place and become available again when you switch back to your own store. Configure Discord and CSV destinations per account.
 
+Changing or clearing the Portal token excludes earlier pending scores from automatic uploads, even if you restore the original token. Local scores are kept.
+
 Save a changed Portal token before uploading. Each token uses separate history. Restoring the original token restores access to its history. Exit uploads skip identical records already sent. Manual full uploads still include all best scores.
 
 !!! warning "Check before enabling external integrations"
