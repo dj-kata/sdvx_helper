@@ -8,7 +8,7 @@ another key.  No operation retries or automatic restart are performed.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import isfinite
 import os
 from pathlib import Path
@@ -210,6 +210,11 @@ class _ArrowWitness:
     down_phase_rows: dict | None = None
     down_phase_uncertain: dict | None = None
     down_phase_direction: dict | None = None
+    # A measured, internally inconsistent interval is negative evidence
+    # for this mapped role for the entire arrow. It survives a gap, pinned
+    # repetition or a later coherent interval, unlike positive phase history.
+    # Only a new operation can discard it.
+    down_phase_breaks: dict = field(default_factory=dict)
 
     def record_static_failure(self, reason, ob, sequence, at):
         """Retain the actual first failed stationary comparison, not a later rejection."""
@@ -452,7 +457,7 @@ class Route:
     def _clear_down_phase(self, w):
         w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = w.down_phase_direction = None
 
-    def _down_phase_veto(self, w, rows, j, current, above, below, *, at, phase_candidates):
+    def _down_phase_veto(self, w, rows, j, current, above, below, *, sequence, at, phase_candidates):
         """Treat a partial same-art title overlap as a hypothesis, not a permit.
 
         A fixed unrelated title can share a word at an edge. Restore the
@@ -482,9 +487,29 @@ class Route:
         for name, (source, row) in pairs.items():
             if not isinstance(source, RowEvidence) or not source.same_art(row):
                 continue
+            if name in w.down_phase_breaks:
+                j.pairs[name]["phase_history_break"] = dict(w.down_phase_breaks[name])
+                continue
             latest[name] = row
             old = previous_rows.get(name) if fresh else None
-            if not isinstance(old, RowEvidence) or not old.same_art(row):
+            linked = isinstance(old, RowEvidence) and old.same_art(row)
+            # Check every measurable interval, not just frames that already
+            # contradict the source. The source itself is a negative-only
+            # comparison when no recent mapped row is available.
+            basis = old if linked else source
+            pinned = basis.same_position(row)
+            movement = None if pinned else basis.phase_motion(row)
+            agrees = bool(movement and basis.phase_interior_agrees(row, movement))
+            if movement and not agrees:
+                w.down_phase_breaks.setdefault(name, dict(
+                    sequence=sequence, at=at, from_at=previous_at if linked else w.at))
+            if name in w.down_phase_breaks:
+                j.pairs[name]["phase_history_break"] = dict(w.down_phase_breaks[name])
+                # No positive history from this interval can weaken a
+                # later recognizable contradiction. Ambiguous observations
+                # remain ambiguous; do not latch a hard conflict by fiat.
+                continue
+            if not linked:
                 continue
             previous_move = previous_direction.get(name)
             # Stationary publications do not renew a prior movement's
@@ -492,8 +517,6 @@ class Route:
             # pause cannot be used later to support a new phase hypothesis.
             prior = (previous_move[0] if previous_move is not None
                      and 0 < at-previous_move[1] <= .35 else None)
-            pinned = old.same_position(row)
-            movement = None if pinned else old.phase_motion(row)
             direction = (1 if movement > 0 else -1) if movement else None
             coherent = direction is not None and prior in (None, direction)
             if coherent:
@@ -511,7 +534,7 @@ class Route:
             # step alike), independently check the aligned glyph interior;
             # the translation estimator tolerates localized substitutions.
             admit = known and pinned
-            if coherent and old.phase_interior_agrees(row, movement):
+            if coherent and agrees:
                 admit |= (known or source.same_position(old)
                           or (source.phase_overlap(old) and old.phase_step(row))
                           or (prior == direction
@@ -565,7 +588,7 @@ class Route:
                                phase_details=phase_details)
         w.jackets = j = evaluate_rows(source_rows, observation_rows(ob), text_results=rows)
         self._down_phase_veto(w, rows, j, current, upper,
-                              getattr(ob, "adjacent_below", None), at=at,
+                              getattr(ob, "adjacent_below", None), sequence=sequence, at=at,
                               phase_candidates=phase_details)
         selected = getattr(source.sig, "row", None)
         source_match = (source.slot == ob.slot and source.levels == tuple(ob.levels)
