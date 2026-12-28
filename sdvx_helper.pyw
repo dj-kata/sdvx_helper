@@ -369,21 +369,24 @@ class MainWindow(MainWindowUI):
 
             from PIL import Image
 
+            # Saved-image OCR is not a live capture. Keep the live frame,
+            # orientation, failure counts and diagnostics untouched.
+            saved_reader = ScreenReader(self.song_database)
             for path in candidates:
                 try:
                     with Image.open(path) as img:
-                        self.screen_reader.update_screen(expand_result_info_area(img))
-                        if not self.screen_reader.detect_screen().is_result_screen():
+                        saved_reader.update_screen(expand_result_info_area(img))
+                        if not saved_reader.detect_screen().is_result_screen():
                             skipped_non_result += 1
                             continue
 
                         mtime = int(path.stat().st_mtime)
-                        data = self.screen_reader.read_from_result()
+                        data = saved_reader.read_from_result()
                         if not self._should_include_saved_summary_image(data, mtime):
                             skipped_no_update += 1
                             continue
 
-                        screen = self.screen_reader.corrected_screen
+                        screen = saved_reader.corrected_screen
                         if screen is None:
                             continue
                         item = capture_summary_item_from_screen(screen, mtime)
@@ -855,7 +858,7 @@ class MainWindow(MainWindowUI):
         dialog = ConfigDialog(self.config, self.result_database,
                               rival_manager=self.rival_manager,
                               portal_manager=self.portal_manager,
-                              screen_reader=self.screen_reader, parent=self)
+                              parent=self)
         self._account_config_dialog = dialog
         dialog.result_images_import_requested.connect(self._on_result_images_imported)
         dialog.import_finished.connect(self._on_any_data_imported)

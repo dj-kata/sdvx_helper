@@ -28,6 +28,7 @@ from src.funcs import load_ui_text, convert_difficulty, convert_lamp
 from src.result import OneResult
 from src.classes import detect_mode
 from src.result_image import expand_result_info_area
+from src.screen_reader import ScreenReader
 from src.image_import_scope import (
     ImageImportScope, scan_image_import, confirmed_entries, file_identity, verified_image_stream,
 )
@@ -196,12 +197,19 @@ class ImageImportWorker(QThread):
     error    = Signal(str)
     selection_required = Signal(object)
 
-    def __init__(self, folder_path: str, result_database, screen_reader, *,
+    def __init__(self, folder_path: str, result_database, screen_reader=None, *,
                  prompt_for_unverified=False):
         super().__init__()
         self.folder_path     = folder_path
         self.result_database = result_database
-        self.screen_reader   = screen_reader
+        # All mutable capture state belongs to this import job. Saved
+        # screenshots are corrected/upright or need their own auto-detected
+        # orientation, never the live OBS/direct/Spout capture orientation.
+        # The result DB's song master uses snapshot reads; it is safe to
+        # share for result recognition. An explicit reader supports isolated
+        # offline test adapters only, not a live application reader.
+        self.screen_reader = (ScreenReader(result_database.song_database)
+                              if screen_reader is None else screen_reader)
         self._cancelled      = False
         self._prompt_for_unverified = prompt_for_unverified
         self._selection_ready = threading.Event()
@@ -465,13 +473,12 @@ class ConfigDialog(QDialog):
 
     def __init__(self, config: Config, result_database=None,
                  rival_manager=None, portal_manager=None,
-                 screen_reader=None, parent=None):
+                 parent=None):
         super().__init__(parent)
         self.config = config
         self.result_database: ResultDatabase = result_database
         self.rival_manager: RivalManager = rival_manager
         self.portal_manager: PortalManager = portal_manager
-        self.screen_reader = screen_reader
         self.ui: UIText = load_ui_text(config)
         self._alllog_worker = None
         self._img_worker = None
@@ -1436,7 +1443,7 @@ class ConfigDialog(QDialog):
             QMessageBox.warning(self, self.ui.message.warning_title, "有効なフォルダを指定してください")
             return
         
-        if self.screen_reader is None:
+        if self.result_database is None or getattr(self.result_database, "song_database", None) is None:
             QMessageBox.warning(self, self.ui.message.warning_title, "認識エンジンが準備できていません")
             return
 
@@ -1447,7 +1454,7 @@ class ConfigDialog(QDialog):
         self._img_cancel_btn.setVisible(True)
 
         self._img_worker = ImageImportWorker(
-            path, self.result_database, self.screen_reader, prompt_for_unverified=True
+            path, self.result_database, prompt_for_unverified=True
         )
         self._img_worker.selection_required.connect(self._on_img_import_selection, Qt.QueuedConnection)
         self._img_worker.progress.connect(self._on_img_import_progress)
