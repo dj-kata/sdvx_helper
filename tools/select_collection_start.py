@@ -313,7 +313,7 @@ def _glow_erases_detail(dim, bright, light):
     return False
 
 
-def _glow_preserves_digits(before, after, index):
+def _glow_preserves_digits(before, after, index, *, departed=False):
     """Corroborate a selected-frame pulse independently of both glyphs.
 
     The exterior strip supplies direction, channel amplitudes and scale.
@@ -374,6 +374,28 @@ def _glow_preserves_digits(before, after, index):
     tail = rim & np.logical_and.accumulate(strength > 0, axis=0)
     if np.any(strong & ~tail):
         return False
+    if departed:
+        # A weak change can cross the binary stroke boundary without
+        # exceeding the strong-delta limit. In a departed slot this is
+        # potential glyph damage, not necessarily the old tab's fade.
+        # Outside the measured corner light require an uninterrupted
+        # raw-RGB path from the exterior strip, corroborated by a
+        # neighboring column whose binary class remains unchanged.
+        crossing = (low < .5*85) & (high >= .5*85)
+        edge = band[-1].max(axis=1) > 0
+        flow = np.logical_and.accumulate(
+            np.vstack((edge, strength > 0)), axis=0)[1:]
+        stable_flow = np.logical_and.accumulate(
+            np.vstack((edge, (strength > 0) & ~crossing)), axis=0)[1:]
+        adjacent = np.zeros_like(crossing)
+        adjacent[:, 1:] |= (stable_flow[:, :-1]
+                            & (strength[:, 1:] <= strength[:, :-1])
+                            & np.all(digits[:, 1:] <= digits[:, :-1]+1, axis=2))
+        adjacent[:, :-1] |= (stable_flow[:, 1:]
+                             & (strength[:, :-1] <= strength[:, 1:])
+                             & np.all(digits[:, :-1] <= digits[:, 1:]+1, axis=2))
+        if np.any(crossing & ~((light & tail & flow) | (flow & adjacent))):
+            return False
     # A strong change cannot have a different color from the pulse
     # across a whole neighborhood. Individual channels can clip locally.
     unsupported = strong & (digits[:, :, channels].min(axis=2) + 1 < strength/2)
@@ -439,7 +461,7 @@ def _departed_glow_fades(before, after, index):
     x = DIGIT_X[index]
     box = (x, 20-DIGIT_HEIGHT//5, x+2*DIGIT_WIDTH, 20+DIGIT_HEIGHT)
     a, b = (np.asarray(im.crop(box).convert("RGB"), dtype=np.int16) for im in (before, after))
-    return bool(np.all(b <= a) and _glow_preserves_digits(before, after, index))
+    return bool(np.all(b <= a) and _glow_preserves_digits(before, after, index, departed=True))
 
 
 def digit_failures(reference, current, *, locations=None, fading_slot=None):
