@@ -1,0 +1,147 @@
+"""One-shot handoff gates, with real registry IO and no external services."""
+import contextlib
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+from src import account_restart as ar
+from src.accounts import Accounts
+from test_account_review_r11_preflight import load_accept_method
+
+
+class RestartTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.registry = Accounts(self.root / "accounts.json")
+        self.other = self.registry.add("日本語 B")
+        self.registry.save()
+        self.choice = self.registry.copy()
+        self.choice.select(self.other.id)
+        self.trace = self.enterContext(patch.object(ar, "trace"))
+        self.spawn = self.enterContext(patch.object(ar, "spawn"))
+        self.spawn.return_value.poll.return_value = None
+        self.h = Mock()
+        self.h.event.side_effect = lambda key, name, *args: name
+        self.h.process.return_value = ("old", 78)
+        self.h.clean_exit.return_value = True
+        self.h.wait.return_value = 0
+        self.lock = self.enterContext(patch.object(ar, "session_lock")).return_value
+        self.lock.tryLock.return_value = True
+
+    def waiter(self, *results):
+        self.h.wait.side_effect = results
+        with contextlib.chdir(self.root):
+            return ar._wait(self.h, "a"*32, ar.fingerprint(self.choice.serialized()), 42, 78,
+                            ar.time.monotonic() + 40)
+
+    def test_exit_then_lock_then_exactly_one_launch(self):
+        self.choice.save()
+        def assert_released(*args):
+            self.lock.unlock.assert_called_once()
+            self.assertEqual(args[0], ar.RESUME)
+            self.assertEqual(self.h.wait.call_count, 2)
+        self.spawn.side_effect = assert_released
+        self.assertTrue(self.waiter(1, 0, 0))
+        self.h.clean_exit.assert_called_once_with("old")
+        self.spawn.assert_called_once()
+        self.assertEqual(Accounts(self.registry.path).active_id, self.other.id)
+
+    def test_pid_reuse_is_rejected_before_ready(self):
+        self.h.process.return_value = ("different", 79)
+        self.assertFalse(self.waiter())
+        self.h.signal.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_abort_uncommitted_exit_and_expiry(self):
+        for result in (0, 2, None):
+            self.assertFalse(self.waiter(result))
+        self.spawn.assert_not_called()
+        self.lock.tryLock.assert_not_called()
+
+    def test_exit_timeout_and_crash_do_not_launch(self):
+        self.choice.save()
+        with self.assertRaises(TimeoutError):
+            self.waiter(1, None)
+        self.h.clean_exit.return_value = False
+        with self.assertRaises(OSError):
+            self.waiter(1, 0)
+        self.lock.tryLock.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_manual_launch_or_changed_registry_wins(self):
+        self.lock.tryLock.return_value = False
+        with self.assertRaises(OSError):
+            self.waiter(1, 0)
+        self.lock.unlock.assert_not_called()
+        self.lock.tryLock.return_value = True
+        with self.assertRaises(OSError):
+            self.waiter(1, 0)
+        self.assertEqual(Accounts(self.registry.path).active_id, "default")
+        self.spawn.assert_not_called()
+
+    def test_spawn_failure_or_missing_child_ack_never_retries(self):
+        self.choice.save()
+        self.spawn.side_effect = OSError
+        with self.assertRaises(OSError):
+            self.waiter(1, 0)
+        self.spawn.assert_called_once()
+        self.spawn.reset_mock(side_effect=True)
+        with self.assertRaises(TimeoutError):
+            self.waiter(1, 0, None)
+        self.spawn.assert_called_once()
+        self.assertEqual(Accounts(self.registry.path).active_id, self.other.id)
+
+    def test_expired_invalid_and_consumed_resume(self):
+        self.assertIsNone(ar.dispatch([]))
+        with patch.object(ar, "Handles") as handles:
+            handles.return_value.__enter__.return_value = self.h
+            args = [ar.RESUME, "a"*32, "b"*64, str(ar.time.monotonic()+10)]
+            for bad in (args[:-1], args[:-1]+["0"], args+["command"], args[:-1]+["nan"]):
+                with self.assertRaises(SystemExit):
+                    ar.dispatch(bad)
+            handles.assert_not_called()
+            self.h.wait.side_effect = [0, None]
+            self.assertEqual(ar.dispatch(args), args[2])
+            with self.assertRaises(SystemExit):
+                ar.dispatch(args)
+            self.h.signal.assert_called_once_with("claimed")
+
+    def test_entry_points_and_missing_interpreter(self):
+        with patch.object(sys, "frozen", False, create=True):
+            self.assertEqual(ar.command(), [sys.executable, str(Path.cwd() / "sdvx_helper.pyw")])
+        with patch.object(sys, "frozen", True, create=True):
+            self.assertEqual(ar.command(), [sys.executable])
+        with patch.object(sys, "executable", str(self.root / "missing.exe")):
+            with self.assertRaises(OSError):
+                ar.command()
+
+    def test_exact_snapshot_and_atomic_save_failure(self):
+        before = self.registry.path.read_bytes()
+        expected = self.choice.serialized()
+        with patch("src.accounts.os.replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.choice.save()
+        self.assertEqual(self.registry.path.read_bytes(), before)
+        self.choice.save()
+        self.assertEqual(self.registry.path.read_bytes(), expected)
+
+    def test_missing_waiter_or_late_preparation_prevents_close(self):
+        accept, scope = load_accept_method()
+        scope["account_restart"] = ar
+        w = NS(_account_closing=False, _account_pending_registry=None, config=NS(language="en"),
+               _can_change_account=Mock(return_value=True), accounts=self.registry, close=Mock(),
+               refresh_account_menu=Mock())
+        with contextlib.chdir(self.root), patch.object(ar, "Handles") as handles:
+            handles.return_value.process.return_value = ("old", 78)
+            self.spawn.side_effect = OSError
+            accept(w, self.choice)
+            self.spawn.side_effect = None
+            handles.return_value.wait.return_value = None
+            accept(w, self.choice)
+            self.assertEqual(scope["QMessageBox"].warning.call_count, 2)
+            self.assertEqual(self.spawn.call_count, 2)
+        w.close.assert_not_called()
+        self.assertEqual(Accounts(self.registry.path).active_id, "default")

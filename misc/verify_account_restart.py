@@ -83,7 +83,7 @@ def switch(hwnd, pid, index):
     post(hwnd, 0x200, 0, pos)
     post(hwnd, 0x201, 1, pos)
     post(hwnd, 0x202, 0, pos)
-    menu = find(pid, lambda _, kind: "QMenu" in kind, "account menu")
+    menu = find(pid, lambda _, kind: "QWindowPopup" in kind or "QMenu" in kind, "account menu")
     press(menu, 0x24)  # Home
     for _ in range(index):
         press(menu, 0x28)
