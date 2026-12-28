@@ -879,7 +879,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                                    sequence=sample.sequence,at=sample.at,
                                                    after=walk._after,identity=arrival_identity,
                                                    origin=selection_track is not None
-                                                          and selection_track.reference is ob)
+                                                          and selection_track.reference is ob,
+                                                   diagnose_departed_glow=diagnose_one)
                         witness = walk.route._arrow_witness
                         if quality_change == "quality_refined":
                             # Only the operation's separately proved artwork

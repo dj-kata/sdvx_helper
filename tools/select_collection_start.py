@@ -313,6 +313,24 @@ def _glow_erases_detail(dim, bright, light):
     return False
 
 
+def _departed_crossing_support(band, digits, crossing, light, tail):
+    """Raw column path and unchanged-class neighboring support for a fade."""
+    strength = digits.max(axis=2)
+    edge = band[-1].max(axis=1) > 0
+    flow = np.logical_and.accumulate(
+        np.vstack((edge, strength > 0)), axis=0)[1:]
+    stable_flow = np.logical_and.accumulate(
+        np.vstack((edge, (strength > 0) & ~crossing)), axis=0)[1:]
+    adjacent = np.zeros_like(crossing)
+    adjacent[:, 1:] |= (stable_flow[:, :-1]
+                        & (strength[:, 1:] <= strength[:, :-1])
+                        & np.all(digits[:, 1:] <= digits[:, :-1]+1, axis=2))
+    adjacent[:, :-1] |= (stable_flow[:, 1:]
+                         & (strength[:, :-1] <= strength[:, 1:])
+                         & np.all(digits[:, :-1] <= digits[:, 1:]+1, axis=2))
+    return flow, adjacent, (light & tail & flow) | (flow & adjacent)
+
+
 def _glow_preserves_digits(before, after, index, *, departed=False):
     """Corroborate a selected-frame pulse independently of both glyphs.
 
@@ -382,19 +400,9 @@ def _glow_preserves_digits(before, after, index, *, departed=False):
         # raw-RGB path from the exterior strip, corroborated by a
         # neighboring column whose binary class remains unchanged.
         crossing = (low < .5*85) & (high >= .5*85)
-        edge = band[-1].max(axis=1) > 0
-        flow = np.logical_and.accumulate(
-            np.vstack((edge, strength > 0)), axis=0)[1:]
-        stable_flow = np.logical_and.accumulate(
-            np.vstack((edge, (strength > 0) & ~crossing)), axis=0)[1:]
-        adjacent = np.zeros_like(crossing)
-        adjacent[:, 1:] |= (stable_flow[:, :-1]
-                            & (strength[:, 1:] <= strength[:, :-1])
-                            & np.all(digits[:, 1:] <= digits[:, :-1]+1, axis=2))
-        adjacent[:, :-1] |= (stable_flow[:, 1:]
-                             & (strength[:, :-1] <= strength[:, 1:])
-                             & np.all(digits[:, :-1] <= digits[:, 1:]+1, axis=2))
-        if np.any(crossing & ~((light & tail & flow) | (flow & adjacent))):
+        _, _, crossing_supported = _departed_crossing_support(
+            band, digits, crossing, light, tail)
+        if np.any(crossing & ~crossing_supported):
             return False
     # A strong change cannot have a different color from the pulse
     # across a whole neighborhood. Individual channels can clip locally.
@@ -462,6 +470,70 @@ def _departed_glow_fades(before, after, index):
     box = (x, 20-DIGIT_HEIGHT//5, x+2*DIGIT_WIDTH, 20+DIGIT_HEIGHT)
     a, b = (np.asarray(im.crop(box).convert("RGB"), dtype=np.int16) for im in (before, after))
     return bool(np.all(b <= a) and _glow_preserves_digits(before, after, index, departed=True))
+
+
+def departed_glow_evidence(reference, current, index):
+    """Numeric, advisory comparison of a real pair, never an acceptance gate.
+
+    Coordinates are local to levels.png (not screen or saved-art coordinates).
+    Measure the binary crossings and the raw-RGB continuity test separately,
+    even when another part of the full glow proof rejects this pair.
+    """
+    try:
+        before, after = reference.parts["levels"], current.parts["levels"]
+        width, top, depth = 2 * DIGIT_WIDTH, 20, DIGIT_HEIGHT // 5
+        left = DIGIT_X[index]
+        box = (left, top-depth, left+width, top+DIGIT_HEIGHT)
+        if (before.size != after.size or before.mode != "RGB" or after.mode != "RGB"
+                or before.width < box[2] or before.height < box[3]):
+            return {"state": "unavailable"}
+        a, b = (np.asarray(im.crop(box), dtype=np.int16) for im in (before, after))
+        signed = a-b
+        monotonic = bool(np.all(signed >= 0))
+        digit_equal = all(np.array_equal(cap.digit_crop(before, cap.SLOTS[index], place),
+                                         cap.digit_crop(after, cap.SLOTS[index], place))
+                          for place in ("tens", "ones"))
+        result = dict(state="measured", digit_unchanged=digit_equal,
+                      raw_unchanged=not bool(signed.any()), monotonic=monotonic,
+                      brighter_pixels=int(np.count_nonzero(np.any(signed < 0, axis=2))),
+                      darker_pixels=int(np.count_nonzero(np.any(signed > 0, axis=2))),
+                      fade_proof=_departed_glow_fades(before, after, index),
+                      exterior_peak=None, crossings=None, unsupported=None, columns=None)
+        if not monotonic:
+            return result  # Do not describe reversed/mixed changes as fading flow.
+        band, digits = signed[:depth], signed[depth:]
+        strength = digits.max(axis=2)
+        scale = band.max(axis=(0, 1))
+        peak = scale.max()
+        y, x = np.indices(strength.shape)
+        distance = np.minimum.reduce((y, x, width-1-x, DIGIT_HEIGHT-1-y))
+        radius = DIGIT_WIDTH // 2
+        rim = ((y < radius) & ((x < radius) | (x >= width-radius))
+               & (distance < DIGIT_WIDTH/8))
+        light = (strength >= .25 * peak) & rim
+        tail = rim & np.logical_and.accumulate(strength > 0, axis=0)
+        low, high = (np.clip(im[depth:].min(axis=2)-155, 0, 85) for im in (b, a))
+        crossing = (low < .5*85) & (high >= .5*85)
+        flow, adjacent, supported = _departed_crossing_support(band, digits, crossing, light, tail)
+        columns = []
+        for col in np.flatnonzero(crossing.any(axis=0)):
+            rows = np.flatnonzero(crossing[:, col])
+            # The first gap is measured from the last row of the exterior
+            # band; a later zero below the crossing is not its explanation.
+            raw_path = np.r_[bool(band[-1, col].any()), strength[:rows[-1]+1, col] > 0]
+            gaps = np.flatnonzero(~raw_path)
+            columns.append(dict(x=int(left+col),
+                                crossing_y=[int(top+row) for row in rows],
+                                flow_missing_y=[int(top+row) for row in rows if not flow[row, col]],
+                                neighbor_missing_y=[int(top+row) for row in rows if not adjacent[row, col]],
+                                unsupported_y=[int(top+row) for row in rows if not supported[row, col]],
+                                first_zero_y=int(top-1+gaps[0]) if gaps.size else None))
+        result.update(exterior_peak=[int(value) for value in scale],
+                      crossings=int(crossing.sum()), unsupported=int((crossing & ~supported).sum()),
+                      columns=columns)
+        return result
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return {"state": "unavailable"}
 
 
 def digit_failures(reference, current, *, locations=None, fading_slot=None):

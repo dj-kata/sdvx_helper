@@ -187,6 +187,7 @@ class _ArrowWitness:
     quality_source: object | None = None
     quality_reference: object | None = None
     quality_previous: object | None = None
+    quality_previous_time: tuple | None = None
     quality_fading_slot: int | None = None
     quality_fade_seen: bool = False
     quality_checks: dict = field(default_factory=dict)
@@ -893,7 +894,8 @@ class Route:
         self.prepare_down_arrival(ob, generation=generation, sequence=sequence,
                                   at=at, after=after, passive=True)
 
-    def observe_arrival(self, ob, *, generation, sequence, at, after, identity=None, origin=False):
+    def observe_arrival(self, ob, *, generation, sequence, at, after, identity=None, origin=False,
+                        diagnose_departed_glow=False):
         """Only the first arrival can authorize a link. Any fresh pair can veto."""
         w = self._arrow_witness
         if w is None or not self.arrival_fresh(generation=generation,sequence=sequence,
@@ -964,7 +966,7 @@ class Route:
             # needs this comparison before any direct/tracked save can run.
             from tools.select_collection_quality import center, detail_refinement
             w.quality_reference = w.quality_previous = ob
-            w.quality_arrival_time = (sequence, at)
+            w.quality_arrival_time = w.quality_previous_time = (sequence, at)
             coarse = detail_refinement(center(ob), w.quality_source)
             w.quality_state = "pending" if coarse else "ordinary"
             w.quality_reason = ("coarse_relative_to_pre_send" if coarse else
@@ -1000,6 +1002,22 @@ class Route:
                 # The previous genuine publication must also corroborate
                 # the direction; returning to an earlier glow is not a new
                 # monotonic fade. Other digit changes keep their usual guards.
+                if diagnose_departed_glow:
+                    # Numeric diagnostics only. The fixed arrival and the
+                    # last accepted coarse frame are distinct references;
+                    # neither can authorize a fade that failed the other.
+                    checks["departed_glow_comparisons"] = None
+                    if fading is not None:
+                        from tools.select_collection_start import departed_glow_evidence
+                        def evidence(reference, token):
+                            return dict(sequence=token[0], at=token[1],
+                                        comparison=departed_glow_evidence(reference, ob, fading))
+                        first = evidence(ref, w.quality_arrival_time)
+                        previous = (first.copy() if w.quality_previous_time == w.quality_arrival_time
+                                    else evidence(w.quality_previous, w.quality_previous_time))
+                        checks["departed_glow_comparisons"] = dict(
+                            slot=fading, observed=dict(sequence=sequence, at=at),
+                            first=first, previous=previous)
                 if fading is not None:
                     strict_failures = digit_failures(w.quality_previous, ob)
                     failures = (digit_failures(w.quality_previous, ob, fading_slot=fading)
@@ -1028,6 +1046,7 @@ class Route:
                                 w.link_reason = "quality_continuity_lost"
                             raise Halt("unconfirmed destination image quality: " + reason)
                         w.quality_previous = ob
+                        w.quality_previous_time = (sequence, at)
                         w.quality_fading_slot = fading
                         # No credit from the coarse reference, even if held.
                         return
