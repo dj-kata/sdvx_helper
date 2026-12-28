@@ -58,7 +58,7 @@ Portal が受け付ける配布用のアプリ共通値を、前後空白・改�
 | Dry Run | 実値を一時コピーのみに使用。Artifact・タグ作成・公開なし |
 | 正式リリース | 登録済み Secret を自動使用し、検証済み ZIP を添付してタグと Release を公開 |
 
-**Dry Run** と **正式リリース** は main 限定です。
+**Dry Run** と **正式リリース** は main 限定です。通常ビルドも同梱対象は厳密に小文字の main のみです（Actions の文字列比較は大文字小文字を区別しないため、Python の計画段階でも完全一致を確認します）。
 不明な値、空文字、旧入力の混入は拒否されます。未指定時は通常ビルドです。
 配布前検証は **Dry Run** を選びます。検証用 ZIP はダウンロードできません。
 Windows ジョブの **Stage the distributable Portal client value for trusted builds or dry run** で

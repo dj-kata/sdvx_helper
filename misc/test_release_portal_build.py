@@ -71,12 +71,19 @@ def evaluate(expression, context):
             return token[1:-1]
         return context[token]
 
+    def equals(left, right):
+        # GitHub Actions ignores case when comparing strings. The trusted
+        # Python plan must retain the exact-case main/ref check.
+        if isinstance(left, str) and isinstance(right, str):
+            return left.casefold() == right.casefold()
+        return left == right
+
     def compare():
         left = primary()
         if accept("=="):
-            return left == primary()
+            return equals(left, primary())
         if accept("!="):
-            return left != primary()
+            return not equals(left, primary())
         return left
 
     def conjunction():
@@ -135,6 +142,8 @@ class PortalWorkflowTests(unittest.TestCase):
             ("workflow_dispatch", main, normal, True, True, True, False),
             ("workflow_dispatch", main, {}, True, True, True, False),
             ("workflow_dispatch", "refs/heads/feature", normal, False, False, True, False),
+            ("workflow_dispatch", "refs/heads/Main", normal, False, False, True, False),
+            ("push", "refs/heads/MAIN", {}, False, False, True, False),
             ("workflow_dispatch", "refs/tags/" + fixtures.VERSION, normal, False, False, True, False),
             ("push", "refs/heads/feature", {}, False, False, True, False),
             ("pull_request", "refs/pull/3/merge", pr, False, False, True, False),
@@ -175,6 +184,8 @@ class PortalWorkflowTests(unittest.TestCase):
             ("workflow_dispatch", "refs/heads/main\n", {}),
             ("workflow_dispatch", "refs/heads/main", {"inputs": {"mode": "unknown"}}),
             ("workflow_dispatch", "refs/heads/other", {"inputs": {"mode": "Dry Run"}}),
+            ("workflow_dispatch", "refs/heads/Main", {"inputs": {"mode": "Dry Run"}}),
+            ("workflow_dispatch", "refs/heads/Main", {"inputs": {"mode": "正式リリース"}}),
             ("workflow_dispatch", "refs/heads/other", {"inputs": {"mode": "正式リリース"}}),
             ("push", "refs/tags/" + fixtures.VERSION, fixtures.tag_event(deleted=True)),
         ):
@@ -184,7 +195,6 @@ class PortalWorkflowTests(unittest.TestCase):
         for event, ref in (("pull_request", "refs/pull/1/merge"),
                            ("pull_request", "refs/heads/main"),
                            ("pull_request_target", "refs/heads/main"),
-                           ("workflow_dispatch", "refs/heads/Main"),
                            ("workflow_dispatch", "refs/heads/main-other"),
                            ("push", "refs/heads/feature")):
             with self.subTest(event=event, ref=ref):

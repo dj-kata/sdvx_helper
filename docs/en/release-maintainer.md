@@ -62,7 +62,7 @@ and choose **Run workflow** on a reviewed **main** commit. The single mode dropd
 | Dry Run | Verify the configured value in a temporary copy. No Artifact, tag or release |
 | 正式リリース (formal release) | Automatically use the configured Secret, create the tag and publish the verified ZIP |
 
-Dry Run and formal release are allowed only on main. An unknown or empty value
+Dry Run and formal release are allowed only on main. Normal build inclusion likewise requires exactly lowercase main: the Python plan performs a case-sensitive check because Actions string comparisons ignore case. An unknown or empty value
 or legacy inputs are rejected; an omitted mode defaults to normal build.
 For a private check choose **Dry Run**. There is no downloadable ZIP. Look for
 `Portal dry run PASS` in **Stage the distributable Portal client value for trusted builds or dry run**.
