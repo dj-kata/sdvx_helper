@@ -50,6 +50,7 @@ on:
       - 'misc/release_windows.py'
       - 'misc/test_release_windows.py'
       - 'misc/test_release_dry_run.py'
+      - 'misc/test_release_portal_build.py'
       - '.github/workflows/bundled-calibration.yml'
 permissions:
   contents: read
@@ -113,24 +114,29 @@ jobs:
           $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP 'sdvx-dry-venv'
           uv sync --locked --python 3.12
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Stage the distributable Portal client value for release or dry run
+      - name: Stage the distributable Portal client value for trusted builds or dry run
         id: portal
         if: >-
-          success() && ((github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag') ||
-          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-           ((inputs.mode == '正式リリース' && steps.plan.outputs.mode == 'manual') ||
-            (inputs.mode == 'Dry Run' && steps.plan.outputs.mode == 'dry-run'))))
+          success() && steps.plan.outputs.portal_value_required == 'true' &&
+          ((github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.mode == 'tag') ||
+          (github.ref == 'refs/heads/main' &&
+           ((github.event_name == 'push' && steps.plan.outputs.mode == 'verify') ||
+            (github.event_name == 'workflow_dispatch' &&
+             (steps.plan.outputs.mode == 'verify' ||
+              (inputs.mode == '正式リリース' && steps.plan.outputs.mode == 'manual') ||
+              (inputs.mode == 'Dry Run' && steps.plan.outputs.mode == 'dry-run'))))))
         env:
           SDVX_PORTAL_DISTRIBUTABLE_VALUE: ${{ secrets.SDVX_PORTAL_DISTRIBUTABLE_VALUE }}
           EXPECTED_NOTES_DIGEST: ${{ steps.plan.outputs.notes_digest }}
           PLAN_MODE: ${{ steps.plan.outputs.mode }}
+          PLAN_PORTAL_REQUIRED: ${{ steps.plan.outputs.portal_required }}
         shell: pwsh
         run: |
           if ($env:PLAN_MODE -eq 'dry-run') {
             $python = Join-Path $env:RUNNER_TEMP 'sdvx-dry-venv/Scripts/python.exe'
             if (!(Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Dry run interpreter missing' }
             & $python -B -m misc.release_windows dry-run
-          } elseif ($env:PLAN_MODE -in @('manual', 'tag')) {
+          } elseif ($env:PLAN_PORTAL_REQUIRED -eq 'true' -and $env:PLAN_MODE -in @('verify', 'manual', 'tag')) {
             uv run --isolated --no-project --no-env-file --python 3.12 python -B -m misc.stage_portal_distribution
           } else {
             throw "Invalid Portal staging mode"
@@ -140,6 +146,10 @@ jobs:
         if: (inputs.mode == 'Dry Run' || steps.plan.outputs.mode == 'dry-run') && (steps.plan.outputs.mode != 'dry-run' || steps.portal.outcome != 'success')
         shell: pwsh
         run: throw 'Portal dry run did not run'
+      - name: Require completed Portal package staging
+        if: success() && steps.plan.outputs.portal_required == 'true' && steps.portal.outcome != 'success'
+        shell: pwsh
+        run: throw 'Required Portal client staging did not run'
       - name: Package and verify the Windows distribution
         if: >-
           success() && inputs.mode != 'Dry Run' && (steps.plan.outputs.mode == 'verify' ||
@@ -176,6 +186,8 @@ jobs:
         env:
           MODE: ${{ steps.plan.outputs.mode }}
           COMMIT: ${{ steps.plan.outputs.commit }}
+          TARGET_REF: ${{ github.ref }}
+          PORTAL_REQUIRED: ${{ steps.plan.outputs.portal_required }}
           VERSION: ${{ steps.plan.outputs.version }}
           PLAN_RESULT: ${{ steps.plan.outcome }}
           REGRESSION: ${{ steps.regression.outcome }}
@@ -195,28 +207,46 @@ jobs:
             'tag' { 'タグリリース' }
             default { '未確定' }
           }
-          $portal = Outcome $env:PORTAL
+          $portal = 'not verified'
+          $included = 'not verified'
           $package = Outcome $env:PACKAGE
-          if ($env:MODE -eq 'dry-run') { $package = $portal }
-          if ($env:MODE -eq 'verify') {
-            $portal = "synthetic package: $(Outcome $env:PACKAGE)"
-          } elseif ($env:MODE -in @('manual', 'tag')) {
-            $portal = "staging: $portal; package checks: $(Outcome $env:PACKAGE)"
+          $artifact = Outcome $env:ARTIFACT
+          if ($artifact -eq 'success') { $artifact = 'Uploaded' }
+          if ($env:MODE -eq 'dry-run') {
+            $included = 'No Artifact (temporary validation only)'
+            $package = Outcome $env:PORTAL
+            $portal = $package
+          } elseif ($env:PORTAL_REQUIRED -eq 'true') {
+            $portal = "staging: $(Outcome $env:PORTAL); ZIP checks: $package"
+            if ($env:PORTAL -eq 'success' -and $env:PACKAGE -eq 'success') {
+              $included = 'Included'
+              $portal = 'PASS'
+            }
+          } elseif ($env:MODE -eq 'verify' -and $env:PORTAL_REQUIRED -eq 'false') {
+            if ($env:PACKAGE -eq 'success') {
+              $included = 'Not included'
+              $portal = 'Synthetic Portal verification: PASS'
+            } else {
+              $portal = 'Synthetic Portal verification: not verified'
+            }
           }
+          if ($package -eq 'success') { $package = 'PASS' }
           $release = if ($env:MODE -in @('manual', 'tag')) {
-            'not published by this job; see the publish job'
-          } else { 'not published' }
+            'Not published by this job; see the publish job'
+          } elseif ($env:PLAN_RESULT -eq 'success') { 'Not requested' } else { 'Not published' }
           @(
             '## SDVX Helper build'
             "- Mode: $mode"
             "- Plan: $(Outcome $env:PLAN_RESULT)"
+            "- Ref: $env:TARGET_REF"
             "- Commit: $env:COMMIT"
             "- Version: $env:VERSION"
             "- Regression: $(Outcome $env:REGRESSION)"
             "- Windows exe build: $(Outcome $env:FREEZE)"
+            "- Portal client: $included"
             "- Portal verification: $portal"
-            "- Package verification: $package"
-            "- Artifact upload: $(Outcome $env:ARTIFACT)"
+            "- ZIP verification: $package"
+            "- Artifact: $artifact"
             "- Release: $release"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 

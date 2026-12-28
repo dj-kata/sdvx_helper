@@ -388,12 +388,13 @@ class PublicationTests(unittest.TestCase):
         tag_ref = f"refs/tags/{VERSION}"
         cases = [
             ("pull_request", "refs/pull/1/merge", False, {}, False),
-            ("push", "refs/heads/main", False, {}, False),
-            ("workflow_dispatch", "refs/heads/main", False, {"inputs": {"mode": "通常ビルド"}}, False),
+            ("push", "refs/heads/main", False, {}, True),
+            ("workflow_dispatch", "refs/heads/main", False, {"inputs": {"mode": "通常ビルド"}}, True),
+            ("workflow_dispatch", "refs/heads/feature", False, {"inputs": {"mode": "通常ビルド"}}, False),
             ("workflow_dispatch", "refs/heads/main", True, {"inputs": {"mode": "正式リリース"}}, True),
             ("push", tag_ref, False, tag_event(after=commit), True),
         ]
-        for event, ref, requested, payload, publishing in cases:
+        for event, ref, requested, payload, portal_required in cases:
             for has_client, data in ((False, without), (True, with_client)):
                 with self.subTest(event=event, requested=requested, has_client=has_client):
                     self.path.write_bytes(data)
@@ -410,7 +411,7 @@ class PublicationTests(unittest.TestCase):
                          "--archive", str(self.path)], cwd=work, env=env,
                         capture_output=True, text=True, encoding="utf-8")
                     self.assertNotIn(client_value, result.stdout + result.stderr)
-                    if has_client == publishing:
+                    if has_client == portal_required:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn("digest=" + sha256(data).hexdigest(), output.read_text())
                         self.assertIn("Current updater: asset selection", result.stdout)
@@ -427,7 +428,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_workflow_input_is_forwarded_to_verification_and_secret_only_to_staging(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/bundled-calibration.yml").read_text(encoding="utf-8")
-        staging = workflow.split("- name: Stage the distributable Portal client value for release or dry run", 1)[1].split("- name: Package and verify", 1)[0]
+        staging = workflow.split("- name: Stage the distributable Portal client value for trusted builds or dry run", 1)[1].split("- name: Package and verify", 1)[0]
         package = workflow.split("- name: Package and verify the Windows distribution", 1)[1].split("- uses: actions/upload-artifact", 1)[0]
         self.assertIn("steps.plan.outputs.mode == 'tag'", staging)
         self.assertIn("steps.plan.outputs.mode == 'manual'", staging)
@@ -622,20 +623,20 @@ class PublicationTests(unittest.TestCase):
 
     def test_existing_updater_accepts_verified_filename_and_version(self):
         check_updater(self.path, VERSION, self.digest, NOTES.decode("utf-8"))
-        self.assertEqual(verify_package(self.path, VERSION, publishing=True), self.digest)
+        self.assertEqual(verify_package(self.path, VERSION, portal_required=True), self.digest)
 
     def test_corrupt_crc_private_data_and_missing_archive_fail_verification(self):
         self.make_zip(extra={"sdvx_helper/lib/data.bin": b"CRC_TEST_DATA"})
         damaged = self.path.read_bytes().replace(b"CRC_TEST_DATA", b"CRC_BAD__DATA")
         self.path.write_bytes(damaged)
         with self.assertRaises((BadZipFile, AssertionError)):
-            verify_package(self.path, VERSION, publishing=True)
+            verify_package(self.path, VERSION, portal_required=True)
         self.make_zip(extra={"sdvx_helper/config.json": b"{}"})
         with self.assertRaises(AssertionError):
-            verify_package(self.path, VERSION, publishing=True)
+            verify_package(self.path, VERSION, portal_required=True)
         self.path.unlink()
         with self.assertRaises(ReleaseError):
-            verify_package(self.path, VERSION, publishing=True)
+            verify_package(self.path, VERSION, portal_required=True)
 
     def test_upload_transport_uses_exact_inner_bytes_and_fixed_release_id(self):
         api = GitHub("test/repo", "test-token")

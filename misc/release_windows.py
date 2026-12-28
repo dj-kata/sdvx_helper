@@ -1,7 +1,7 @@
 """Build/publish gates for the *same* tested Windows package.
 
 Only the publish subcommand mutates GitHub; it runs in the separate write job.
-A formal ZIP requires the distributable Portal client resource.
+Trusted main builds and formal ZIPs require the distributable Portal client resource.
 """
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
@@ -59,10 +59,21 @@ class Plan:
     commit: str
     version: str
     event_after: str = ""
+    normal_main: bool = False
 
     @property
     def publishing(self):
         return self.mode in {"manual", "tag"}
+
+    @property
+    def portal_required(self):
+        """The uploaded ZIP must include the resource; independent of publishing."""
+        return self.normal_main or self.publishing
+
+    @property
+    def portal_value_required(self):
+        """Dry Run uses the value only inside a disposable, never-uploaded copy."""
+        return self.portal_required or self.mode == "dry-run"
 
 
 # Conservative UTF-8 byte limit, below the Release body API limit.
@@ -145,12 +156,30 @@ def check_notes(plan, notes, expected_digest):
 MANUAL_MODES = {"通常ビルド": "verify", "Dry Run": "dry-run", "正式リリース": "manual"}
 
 
+def valid_build_ref(event_name, ref):
+    """Recognize full GitHub refs, never a PR's base branch or user input.
+
+    GitHub supplies the event/ref context. Reject invalid or unexpected
+    ref kinds as a second gate rather than treating them as normal builds.
+    """
+    if not isinstance(ref, str):
+        return False
+    if event_name == "pull_request":
+        return re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", ref) is not None
+    parts = ref.split("/")
+    return (len(parts) >= 3 and parts[:2] in (["refs", "heads"], ["refs", "tags"])
+            and all(part and not part.startswith(".") and not part.endswith(".lock") for part in parts)
+            and not ref.endswith(".") and ".." not in ref and "@{" not in ref
+            and not any(ord(c) <= 32 or ord(c) == 127 or c in "~^:?*[\\" for c in ref))
+
+
 def plan_for(event_name, ref, event, commit, version):
     require(SHA.fullmatch(commit), "invalid checked-out commit")
     require(FORMAL.fullmatch(version), "not a formal version")
     require(isinstance(event, dict), "invalid workflow event")
     require(event_name in {"push", "pull_request", "workflow_dispatch"},
             "unexpected workflow event")
+    require(valid_build_ref(event_name, ref), "invalid workflow ref")
     inputs = event.get("inputs", {})
     require(isinstance(inputs, dict), "invalid workflow inputs")
     if event_name == "workflow_dispatch":
@@ -165,7 +194,7 @@ def plan_for(event_name, ref, event, commit, version):
             require(ref == "refs/heads/main", "Portal dry run requires manual dispatch on main")
         elif mode == "manual":
             require(ref == "refs/heads/main", "select main for manual publishing")
-        return Plan(mode, commit, version)
+        return Plan(mode, commit, version, normal_main=(mode == "verify" and ref == "refs/heads/main"))
     require(not inputs, "manual inputs require workflow_dispatch")
     if event_name == "push" and ref.startswith("refs/tags/"):
         require(event.get("ref") == ref and event.get("created") is True
@@ -175,7 +204,8 @@ def plan_for(event_name, ref, event, commit, version):
         after = event.get("after", "")
         require(SHA.fullmatch(after) and after != "0" * 40, "invalid push SHA")
         return Plan("tag", commit, version, after)
-    return Plan("verify", commit, version)
+    return Plan("verify", commit, version,
+                normal_main=(event_name == "push" and ref == "refs/heads/main"))
 
 
 class GitHub:
@@ -325,20 +355,20 @@ def check_updater(path, version, digest, body=""):
     print("Current updater: asset selection and extracted version matched (mock Release).")
 
 
-def verify_package(path, version, *, smoke=False, publishing=False, body=""):
+def verify_package(path, version, *, smoke=False, portal_required=False, body=""):
     from misc import verify_bundled_distribution as verifier
 
     digest = package_digest(path, version)
-    verifier.inspect(path, portal_required=publishing)
+    verifier.inspect(path, portal_required=portal_required)
     if smoke:
         verifier.check_update_copy(path)
         verifier.smoke(path)
         verifier.smoke(path, unrelated=True)
-        if not publishing:
+        if not portal_required:
             verifier.smoke(path, unrelated=True, cleanup_case="different")
             verifier.smoke(path, unrelated=True, cleanup_case="invalid")
     check_updater(path, version, digest, body)
-    if smoke and not publishing:
+    if smoke and not portal_required:
         verify_formal_copy(path, version, body)
     require(package_digest(path, version) == digest, "package changed during verification")
     return digest
@@ -379,7 +409,7 @@ def verify_disposable_package(root, version, body, value):
                 "Invalid Portal resource in temporary ZIP")
         resource = archive.read(entries[0])
         require(decode_client(resource) == value, "Portal resource mismatch in temporary ZIP")
-    require(verify_package(formal, version, publishing=True, body=body, smoke=True) == original_digest,
+    require(verify_package(formal, version, portal_required=True, body=body, smoke=True) == original_digest,
             "Temporary ZIP changed after matching Portal resource")
 
 
@@ -553,7 +583,9 @@ def main():
     if args.command == "plan":
         ref = check_remote(plan, GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])) if plan.publishing else ""
         output(mode=plan.mode, commit=plan.commit, version=plan.version, tag_object=ref,
-               notes_digest=notes.digest)
+               notes_digest=notes.digest,
+               portal_required=str(plan.portal_required).lower(),
+               portal_value_required=str(plan.portal_value_required).lower())
     elif args.command == "dry-run":
         check_notes(plan, notes, os.environ.get("EXPECTED_NOTES_DIGEST", ""))
         dry_run(plan, notes, value)
@@ -561,7 +593,7 @@ def main():
         require(plan.mode != "dry-run", "use the dedicated dry-run command")
         check_notes(plan, notes, os.environ.get("EXPECTED_NOTES_DIGEST", ""))
         digest = verify_package(args.archive, plan.version, smoke=args.smoke,
-                                publishing=plan.publishing, body=notes.body)
+                                portal_required=plan.portal_required, body=notes.body)
         # Check again after the build/verification stage; pass only the hash.
         check_notes(plan, committed_notes(plan), notes.digest)
         output(digest=digest, notes_digest=notes.digest)
