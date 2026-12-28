@@ -644,6 +644,18 @@ class Route:
                 # exhibited attenuation there.
                 corroborated = {side: samples[1][1] for side, samples in edge_samples.items()
                                 if len(samples) >= 2}
+                # When an interrupted chain leaves neither a direct nor
+                # cumulative position, we cannot check the residual. An
+                # endpoint's newly widened attenuation must not erase an
+                # already observed row contradiction without independent
+                # evidence covering its full extent. This is unresolved,
+                # not proof of glyph loss, and only vetoes the proposed
+                # relaxation of an existing contradiction below.
+                if shift is None and any(
+                        extent > corroborated.get(side, 0)
+                        for endpoint in (source_edges, current_edges)
+                        for side, extent in endpoint.items()):
+                    return "unresolved"
                 attested = tuple({side: min(extent, corroborated[side])
                                   for side, extent in endpoint.items() if side in corroborated}
                                  for endpoint in (source_edges, current_edges))
