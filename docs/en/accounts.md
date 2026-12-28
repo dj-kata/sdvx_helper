@@ -13,9 +13,16 @@ Changing a display name does not change the internal ID or move existing data. L
 
 ## Switch accounts
 
-Select an account from the **Account** menu, confirm your choice and restart the application. You can also choose **Switch to this account → OK** in Manage accounts. The check mark in the menu and the display name/color in the main window identify the active account. The last selected account is restored on the next startup.
+Select an account from the **Account** menu, check the account name and choose **Yes**. The app saves your settings and restarts automatically. You can also choose **Switch to this account → OK** in Manage accounts. The check mark in the menu and the display name/color in the main window identify the active account. The last selected account is restored on the next startup.
 
-For safety, the initial version of this feature switches accounts by restarting the app. Switching or changing score storage is unavailable during play, result processing, CSV imports, unsaved play data or other background activity that could interfere with data integrity. Wait until the app is idle (for example, at song selection) before making a change. If an error is shown, check your data location and try again. If the correct database cannot be loaded, the app will not silently substitute another account's database.
+Changes to the active account, including its score store or display name, also restart the app after confirmation. Cancelling, editing other accounts and quitting normally do not restart it. Wait for the new window to open while the old process finishes.
+
+!!! warning "If the app does not reopen"
+    - If the switch could not be saved, the previous account remains selected.
+    - If the switch was saved but startup failed, the saved selection is retained. Check for an existing window. Once the old app has fully exited, start the app once from the same working directory. Leave the lock file intact.
+    - For repeated failures, check `log/startup.log` in the working directory for startup stages and elapsed seconds. Keep configuration files private because they may contain credentials.
+
+Switching or changing score storage is unavailable during play, result processing, CSV imports, unsaved play data or other background activity that could interfere with data integrity. Wait until the app is idle (for example, at song selection) before making a change. If an error is shown, check your data location and try again. If the correct database cannot be loaded, the app will not silently substitute another account's database.
 
 After switching, check the active account and scores in the main window and [Score Viewer](scores.md) before playing. Reconnect OBS, the mobile score viewer and any local API clients after the app starts.
 
