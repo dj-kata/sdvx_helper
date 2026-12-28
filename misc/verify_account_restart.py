@@ -64,15 +64,9 @@ def post(hwnd, msg, key=0, detail=0):
     assert ctypes.windll.user32.PostMessageW(hwnd, msg, key, detail)
 
 
-def press(hwnd, key):
-    scan = ctypes.windll.user32.MapVirtualKeyW(key, 0)
-    post(hwnd, 0x100, key, 1 | scan << 16)
-    post(hwnd, 0x101, key, 0xc0000001 | scan << 16)
-
-
-def switch(hwnd, pid, index):
+def switch(hwnd, pid, index, profiles):
     # Measure the same Fusion menu on this runner (font and DPI dependent).
-    from PySide6.QtWidgets import QMenuBar
+    from PySide6.QtWidgets import QMenuBar, QMenu
     bar = QMenuBar()
     for name in ("&File", "&Tool", "Account"):
         action = bar.addMenu(name).menuAction()
@@ -84,10 +78,17 @@ def switch(hwnd, pid, index):
     post(hwnd, 0x201, 1, pos)
     post(hwnd, 0x202, 0, pos)
     menu = find(pid, lambda _, kind: "QWindowPopup" in kind or "QMenu" in kind, "account menu")
-    press(menu, 0x24)  # Home
-    for _ in range(index):
-        press(menu, 0x28)
-    press(menu, 0x0d)
+    model = QMenu()
+    for profile in profiles:
+        model.addAction(profile.name).setCheckable(True)
+    model.addSeparator()
+    model.addAction("Manage accounts…")
+    model.resize(model.sizeHint())
+    y = model.actionGeometry(model.actions()[index]).center().y()
+    pos = 40 | (int(y * scale) << 16)
+    post(menu, 0x200, 0, pos)
+    post(menu, 0x201, 1, pos)
+    post(menu, 0x202, 0, pos)
     confirm = find(pid, lambda title, _: title == "Account", "switch confirmation")
     # Windows Fusion orders Yes, No at the bottom right. Target the
     # button directly; hosted runners do not guarantee keyboard focus.
@@ -157,7 +158,7 @@ def sessions(work, cmd):
             proc, _ = handles.process(pid)
             assert (work / LOCK).read_text(encoding="utf-8").splitlines()[0] == str(pid)
             active = Accounts(work / "accounts.json")
-            assert active.active_id == expected
+            assert active.active_id == expected, (n, sequence.index(active.active_id))
             hwnd = find(pid, lambda title, _: title.endswith(" — " + active.active.name), "active window")
             cfg = Config(str(work / "config.json"), account_paths=active.paths())
             assert cfg.monitor_source_name == "source-" + active.active.name
@@ -178,7 +179,7 @@ def sessions(work, cmd):
             else:
                 eventually(lambda: any(int(p) == pid and stage == "music-check-finished"
                                        for _, p, _, stage in events(work)), 15, "initial background job")
-                switch(hwnd, pid, list(reg.profiles).index(sequence[n + 1]))
+                switch(hwnd, pid, list(reg.profiles).index(sequence[n + 1]), reg.profiles.values())
             if handles.wait(35, proc) != 0 or not handles.clean_exit(proc):
                 print("Remaining windows:", [kind for _, _, kind in windows(pid)])
                 raise AssertionError("old session did not exit cleanly")

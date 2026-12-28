@@ -233,3 +233,48 @@ class RestartTests(unittest.TestCase):
                 request.finish(normal)
                 request.finish(True)
                 handles.signal.assert_called_once_with(signal)
+
+    def test_failed_new_session_cannot_restore_or_replace_selection(self):
+        import ast
+        import logging
+        from src.accounts import AccountError
+
+        source = Path("sdvx_helper.pyw").read_text(encoding="utf-8")
+        fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        scope = dict(sys=sys, account_restart=ar, Accounts=Accounts, AccountError=AccountError,
+                     logger=logging.getLogger(__name__), QApplication=Mock(), QMessageBox=Mock(),
+                     MainWindow=Mock(side_effect=OSError), cleanup_legacy_portal_file=Mock(return_value=False),
+                     _resume_digest=ar.fingerprint(self.choice.serialized()))
+        exec(compile(ast.Module([fn], type_ignores=[]), "sdvx_helper.pyw", "exec"), scope)
+        with contextlib.chdir(self.root):
+            # A manual process changed the selection during the gap before lock acquisition.
+            scope["main"]()
+            scope["MainWindow"].assert_not_called()
+            self.assertEqual(Accounts().active_id, "default")
+            self.choice.save()
+            self.lock.tryLock.return_value = False
+            scope["main"]()
+            scope["MainWindow"].assert_not_called()
+            self.lock.tryLock.return_value = True
+            scope["main"]()
+            scope["MainWindow"].assert_called_once()
+            self.assertEqual(Accounts().active_id, self.other.id)
+            self.spawn.assert_not_called()
+
+    def test_active_store_change_uses_the_same_handoff(self):
+        accept, scope = load_accept_method()
+        scope["account_restart"] = Mock()
+        self.choice.save()
+        candidate = self.choice.copy()
+        candidate.edit(self.other.id, self.other.name, self.other.color, share_with="default")
+        w = NS(_account_closing=False, _account_pending_registry=None, config=NS(language="ja"),
+               _can_change_account=Mock(return_value=True), accounts=self.choice, close=Mock(return_value=False),
+               refresh_account_menu=Mock())
+        launcher = scope["account_restart"].Restart
+        launcher.return_value.saved = False
+        with contextlib.chdir(self.root):
+            accept(w, candidate)
+        launcher.assert_called_once_with(candidate)
+        w.close.assert_called_once()
+        launcher.return_value.finish.assert_called_once_with(False)
+        self.assertEqual(Accounts(self.registry.path).active.store_id, self.other.id)
