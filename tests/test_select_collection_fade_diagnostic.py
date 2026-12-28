@@ -11,7 +11,8 @@ from PIL import Image
 
 from tests.test_select_collection_departed_contour import contour_pair
 from tests.test_select_collection_integration import FakeClock, Keys
-from tests.test_select_collection_quality import DetailRefinementTests, low
+from tests import test_select_collection_quality as quality
+from tests.test_select_collection_quality import low
 from tools import select_collection as app, select_collection_capture as cap
 from tools.select_collection_route import Halt, Point, Route
 from tools.select_collection_start import departed_glow_evidence, _departed_glow_fades
@@ -36,8 +37,8 @@ def diagnostic(a, b, slot):
 class FadeDiagnostic(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        DetailRefinementTests.setUpClass()
-        cls.fixture = DetailRefinementTests()
+        quality.DetailRefinementTests.setUpClass()
+        cls.fixture = quality.DetailRefinementTests()
 
     def test_rounding_gap_keeps_fixed_and_previous_evidence_separate(self):
         for slot in range(4):
