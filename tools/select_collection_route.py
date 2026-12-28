@@ -552,10 +552,20 @@ class Route:
                     if not linked or (basis.title == source.title).all():
                         merge_edges(source_edges, before)
                     current_edges = dict(after)
-                    for side in before.keys() | after.keys():
-                        # At most one corroborating interval per side;
-                        # stationary repeats cannot manufacture a mask.
-                        edge_samples[side] = edge_samples.get(side, 0) + 1
+                    for endpoint, endpoint_at in ((before, previous_at if linked else w.at),
+                                                    (after, at)):
+                        for side, extent in endpoint.items():
+                            # Evidence is a measured width at a particular
+                            # physical pane endpoint, not a count of side
+                            # hits. Only distinct attenuated acquisitions can
+                            # corroborate newly covered columns. In particular
+                            # adjacent intervals sharing a frame cannot use
+                            # that same endpoint twice. Keep the two widest
+                            # distinct witnesses; repeats do not add credit.
+                            samples = dict(edge_samples.get(side, ()))
+                            samples[endpoint_at] = max(samples.get(endpoint_at, 0), extent)
+                            edge_samples[side] = tuple(sorted(samples.items(),
+                                key=lambda sample: (sample[1], sample[0]), reverse=True)[:2])
                     # A disconnected residual can extend an exact endpoint
                     # witness through a partially visible edge, but cannot
                     # ratchet the reusable footprint farther into the glyphs.
@@ -578,11 +588,15 @@ class Route:
                 # exempt when actual attenuation was witnessed for the
                 # exact source/current masks in this uninterrupted history.
                 shift = source.phase_motion(row)
-                # A single newly attenuated edge could be the first glyph
-                # of a different title. Only transport endpoint evidence
-                # after another actual interval corroborated that side.
-                attested = tuple({side: extent for side, extent in endpoint.items()
-                                  if edge_samples.get(side, 0) >= 2}
+                # Corroborate the *extent*, not just the side: an older
+                # narrow mask cannot explain a wider last-frame erasure.
+                # Two distinct endpoint acquisitions must cover every
+                # excused column, and the exact endpoint must actually have
+                # exhibited attenuation there.
+                corroborated = {side: samples[1][1] for side, samples in edge_samples.items()
+                                if len(samples) >= 2}
+                attested = tuple({side: min(extent, corroborated[side])
+                                  for side, extent in endpoint.items() if side in corroborated}
                                  for endpoint in (source_edges, current_edges))
                 return bool(shift and not source.phase_alignment(
                     row, shift, endpoint_edges=attested)[0])
