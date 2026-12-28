@@ -23,7 +23,7 @@ class PhaseTravel(unittest.TestCase):
     setup_route = history.PhaseHistory.setup_route
     feed = staticmethod(history.PhaseHistory.feed)
 
-    def phases(self, role, mirror=False):
+    def phases(self, role, mirror=False, *, seed=1008):
         base = {"above": self.fixture.a.sig.row,
                 "expected": self.fixture.a.adjacent_below,
                 "below": self.fixture.a.adjacent_two_below}[role]
@@ -31,7 +31,7 @@ class PhaseTravel(unittest.TestCase):
         # Natural blank intervals at the source and final right boundary
         # make both observations appear complete. Only the last pane loses
         # its first complete visible component outside the fixed left mask.
-        raw = generated.strip(1008, 950)
+        raw = generated.strip(seed, 950)
         positions = (1, 43, 81, 121)
         raw[:, positions[0]+376:positions[0]+404] = 0
         raw[:, positions[-1]+376:positions[-1]+404] = 0
@@ -63,11 +63,20 @@ class PhaseTravel(unittest.TestCase):
         return rows, bad, sign
 
     def test_known_long_travel_stops_erasure_and_keeps_normal_phase(self):
+        self.check_long_travel(seed=1008)
+
+    def test_cumulative_residual_stops_erasure_missed_by_previous_route(self):
+        # This different independent strip reaches a complete final glyph
+        # loss even though each local alignment is accepted. The old route
+        # therefore passed both the erased and the intact control.
+        self.check_long_travel(seed=1032)
+
+    def check_long_travel(self, *, seed):
         for role in ("above", "expected", "below"):
             for mirror in (False, True):
                 for passive in (False, True):
-                    with self.subTest(role=role, mirror=mirror, passive=passive):
-                        rows, bad, sign = self.phases(role, mirror)
+                    with self.subTest(role=role, mirror=mirror, passive=passive, seed=seed):
+                        rows, bad, sign = self.phases(role, mirror, seed=seed)
                         route, ob = self.setup_route(role, rows[0])
                         w = route._arrow_witness
                         for seq, row in enumerate(rows[1:3], 2):
