@@ -27,15 +27,18 @@ def valid_id(value):
     return isinstance(value, str) and (value == DEFAULT_ID or _ID.fullmatch(value) is not None)
 
 
+def _json_bytes(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def write_json_atomic(path, data):
     """Commit a complete UTF-8 document or leave the previous file intact."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data if isinstance(data, bytes) else _json_bytes(data))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -249,8 +252,13 @@ class Accounts:
             current = None
         if current != self._original:
             raise AccountError("Account registry changed; reopen the dialog")
-        write_json_atomic(self.path, {
+        raw = self.serialized()
+        write_json_atomic(self.path, raw)
+        # No fallible read after the atomic commit point.
+        self._original = raw
+
+    def serialized(self):
+        return _json_bytes({
             "version": 1, "active_id": self.active_id,
             "profiles": [asdict(p) for p in self.profiles.values()],
         })
-        self._original = self.path.read_bytes()

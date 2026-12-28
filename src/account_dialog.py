@@ -10,6 +10,23 @@ from PySide6.QtWidgets import (
 from src.accounts import AccountError, DEFAULT_ID
 
 
+def restart_prompt(name, japanese):
+    return (f"アカウント『{name}』の設定を適用します。\n設定を保存してアプリケーションを自動で再起動します。よろしいですか？"
+            if japanese else
+            f"Apply the settings for account “{name}”?\nThe application will save settings and restart automatically.")
+
+
+def confirm_restart(parent, name, japanese):
+    box = QMessageBox(parent)
+    box.setWindowTitle("アカウント" if japanese else "Account")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setText(restart_prompt(name, japanese))
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    return box.exec() == QMessageBox.StandardButton.Yes
+
+
 class _Localized:
     def tr_text(self, japanese, english):
         return japanese if self.japanese else english
@@ -179,8 +196,8 @@ class AccountDialog(QDialog, _Localized):
         self.resize(680, 360)
         layout = QVBoxLayout(self)
         layout.addWidget(self._label(t(
-            "編集内容はOKで確定します。使用中のアカウントの変更・切替には再起動が必要です。",
-            "Apply changes with OK. Changing or switching the active account requires a restart."
+            "編集内容はOKで確定します。使用中のアカウントの変更・切替時は自動で再起動します。",
+            "Apply changes with OK. Changing or switching the active account automatically restarts the app."
         )))
         self.table = QTableWidget(0, 4, self)
         self.table.setHorizontalHeaderLabels([
@@ -301,9 +318,6 @@ class AccountDialog(QDialog, _Localized):
     def accept(self):
         if (self.accounts.active_id != self._original_active_id or
                 self.accounts.active != self._original_active):
-            if not self._confirm(self.tr_text(
-                "使用中のアカウント設定が変わります。確定するとアプリを終了します。手動で再起動してください。確定しますか？",
-                "The active account configuration has changed. Apply and close the app? Restart it manually to use the new settings."
-            )):
+            if not self._confirm(restart_prompt(self.accounts.active.name, self.japanese)):
                 return
         super().accept()

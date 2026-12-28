@@ -1,4 +1,3 @@
-import time
 import threading
 import traceback
 import functools
@@ -190,24 +189,25 @@ class OBSWebSocketManager(QObject):
         logger.info("Disconnecting from OBS WebSocket")
         
         # 監視スレッドを停止
-        self.stop_monitor()
-        
+        stopped = self.stop_monitor() is not False
+
         # 接続を切断
         if self.client:
             try:
                 self.client.disconnect()
-            except:
-                pass
+            except Exception:
+                stopped = False
             self.client = None
 
         self.is_connected = False
         self._scene_collection_applied = False
         if self.ui:
             self._emit_status(self.ui.obs.status_disconnected, False)
-    
+        return stopped
+
     def start_monitor(self):
         """接続監視スレッドを開始"""
-        if self.monitor_running:
+        if self.monitor_running or (self.monitor_thread and self.monitor_thread.is_alive()):
             return
         
         self.monitor_running = True
@@ -224,7 +224,7 @@ class OBSWebSocketManager(QObject):
     
     def stop_monitor(self):
         """接続監視スレッドを停止"""
-        if not self.monitor_running:
+        if not self.monitor_running and self.monitor_thread is None:
             return
         
         self.monitor_running = False
@@ -232,6 +232,8 @@ class OBSWebSocketManager(QObject):
         
         if self.monitor_thread:
             self.monitor_thread.join(timeout=2.0)
+            if self.monitor_thread.is_alive():
+                return False
             self.monitor_thread = None
         
         logger.info("Connection monitor thread stopped")
@@ -251,7 +253,7 @@ class OBSWebSocketManager(QObject):
             try:
                 # 設定チェック
                 if not self.config:
-                    time.sleep(check_interval)
+                    self.stop_event.wait(check_interval)
                     continue
                 
                 # 接続状態チェック
@@ -265,7 +267,7 @@ class OBSWebSocketManager(QObject):
                         if self.max_reconnect_attempts > 0 and consecutive_failures >= self.max_reconnect_attempts:
                             logger.error(f"Max reconnection attempts reached: {self.max_reconnect_attempts}")
                             self._emit_status(f"{self.ui.obs.status_reconnect_failed}（{self.max_reconnect_attempts}回試行）", False)
-                            time.sleep(check_interval)
+                            self.stop_event.wait(check_interval)
                             continue
                         
                         # 再接続試行
@@ -300,14 +302,14 @@ class OBSWebSocketManager(QObject):
                             # logger.debug(f"Reconnection failed: {e}")
                             
                             # 次の再接続まで待機
-                            time.sleep(self.reconnect_interval)
+                            self.stop_event.wait(self.reconnect_interval)
                             continue
                 
             except Exception as e:
                 logger.error(f"Monitor thread error: {e}\n{traceback.format_exc()}")
             
             # 次のチェックまで待機
-            time.sleep(check_interval)
+            self.stop_event.wait(check_interval)
         
         logger.info("Monitor thread terminated")
     

@@ -26,6 +26,10 @@ on:
       - 'release-notes/**'
       - '.gitattributes'
       - 'sdvx_helper.pyw'
+      - 'src/account_restart.py'
+      - 'src/accounts.py'
+      - 'misc/verify_account_restart.py'
+      - 'tests/test_account_restart.py'
       - 'setup.py'
       - 'Makefile'
       - 'src/play_calibration_resource.py'
@@ -77,6 +81,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: uv run --isolated --no-project --python 3.12 python -B -m misc.release_windows plan
+      - name: Windows source account restart
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: uv run --isolated --locked --python 3.12 python -B -m misc.verify_account_restart
       - name: Windows fixed-dependency regressions
         id: regression
         shell: pwsh
@@ -147,6 +155,10 @@ jobs:
           uv run --isolated --locked --python 3.12 python -B -m misc.release_windows verify --archive $archive --smoke
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PACKAGE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Windows account restart (normal ZIP)
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: uv run --isolated --locked --python 3.12 python -B -m misc.verify_account_restart "$env:PACKAGE_ARCHIVE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: artifact
         if: >-

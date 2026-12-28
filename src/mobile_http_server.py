@@ -63,6 +63,7 @@ class MobileScoreHTTPServer:
             self.httpd.server_close()
         except Exception as e:
             logger.error(f"スマホ向けHTTPサーバ停止エラー: {e}")
+            return False
         finally:
             self.httpd = None
             self.thread = None
