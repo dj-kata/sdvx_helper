@@ -13,15 +13,15 @@ If the output directory already contains known credential or user data files,
 the build stops without deleting them. Use a fresh output directory to
 protect existing settings and databases.
 
-Formal releases add `portal-client.dat` next to the executable after freezing.
+Formal releases and ordinary CI builds on main add `portal-client.dat` next to the executable after freezing.
 A format marker, CRC32 and Base64 keep the literal application value out of
-plain sight. The value is recoverable. CRC32 detects accidental damage only.
+plain sight. The value is recoverable. Treat a normal main Artifact as a distribution. PRs and ordinary builds outside main omit the resource, and disposable synthetic verification packages are not uploaded. CRC32 detects accidental damage only.
 Users configure their personal tokens at runtime. A corrupt resource disables
 signed requests. Frozen builds recheck the resource before signing each upload
 or deletion. Once detected in a process, a missing or damaged resource cannot
 fall back to legacy credentials. Restoring a valid resource permits requests
 again. Compatibility with older and validation builds initially lacking the
-resource remains. At startup the Windows release automatically removes a
+resource remains. At startup the bundled Windows executable automatically removes a
 matching `portal_secret.txt` next to the executable, including manually placed
 copies. Missing or invalid bundled data leaves the old file untouched.
 See the [release procedure](release-maintainer.md).

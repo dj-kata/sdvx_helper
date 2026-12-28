@@ -6,22 +6,22 @@ does not bump a version, create a tag, or publish a release.
 
 ## Interim Portal support
 
-For a tag push, manual release or manual dry run, the post-freeze staging step alone receives
+For ordinary main pushes, manual normal builds on main, tag pushes, manual releases and manual dry runs, the post-freeze staging step alone receives
 the Actions secret `SDVX_PORTAL_DISTRIBUTABLE_VALUE`. Supply the Portal-compatible
 client value on one line without leading or trailing spaces. **It is recoverable
 from every distribution.** Never supply user tokens or keys requiring confidentiality.
 Configure it in repository **Settings → Secrets and variables → Actions → New repository secret**
-before the first actual publication. Actions secrets keep the input out of source
+before the first build requiring the configured value. Actions secrets keep the input out of source
 control and ordinary logs. This change
 does not revoke previously distributed values.
 
-- Missing or invalid input stops publication. Checks cover format, corruption and
+- Missing or invalid input or failed staging stops the build before Artifact upload or publication, without falling back to synthetic or resource-free output. Checks cover format, corruption and
   accidental UTF-8 and UTF-16 plaintext copies. They cannot verify Portal acceptance.
 - Both the formal Artifact and Release contain the same `sdvx_helper/portal-client.dat`.
-  PRs, ordinary main pushes, manual normal builds and normal local builds omit it.
+  Ordinary main pushes and manual normal builds on main also include it in their Artifact. PRs (including forks), manual normal builds outside main and normal local builds omit it.
   The ordinary verification smoke test uses synthetic data in a disposable extracted copy;
-  CI also repackages a temporary formal copy and checks it without uploading it.
-- On startup, the Windows release automatically removes `portal_secret.txt` beside
+  CI for resource-free builds also repackages a temporary formal copy and checks it without uploading it.
+- On startup, the bundled Windows executable automatically removes `portal_secret.txt` beside
   the executable if its contents match the valid bundled value, allowing one trailing
   LF or CRLF. This includes manually placed copies with the same content. Different
   values, links and files in other working directories are left alone. Startup continues
@@ -58,14 +58,14 @@ and choose **Run workflow** on a reviewed **main** commit. The single mode dropd
 
 | Mode (`mode`) | Result |
 | --- | --- |
-| 通常ビルド (normal build, default) | Use synthetic data and upload a verification artifact without the resource |
+| 通常ビルド (normal build, default) | On main, upload the resource in the Artifact. Outside main, verify synthetic data temporarily and upload an Artifact without the resource |
 | Dry Run | Verify the configured value in a temporary copy. No Artifact, tag or release |
 | 正式リリース (formal release) | Automatically use the configured Secret, create the tag and publish the verified ZIP |
 
 Dry Run and formal release are allowed only on main. An unknown or empty value
 or legacy inputs are rejected; an omitted mode defaults to normal build.
 For a private check choose **Dry Run**. There is no downloadable ZIP. Look for
-`Portal dry run PASS` in **Stage the distributable Portal client value for release or dry run**.
+`Portal dry run PASS` in **Stage the distributable Portal client value for trusted builds or dry run**.
 The publish job is skipped. This checks the configured value against the ZIP resource,
 scans for plaintext, starts the extracted executable, checks resource loading and
 subscribes to the local API. Normal failures also remove the temporary copy.
@@ -78,9 +78,30 @@ This does not test Portal acceptance or publishing permissions. A real release
 builds again. Repeat the dry run if the commit or configured value changes.
 
 Run names show the mode and branch, tag or PR number. The build summary reports
-regression, build, validation and upload outcomes. Check the separate publish job
+the ref, commit, Portal inclusion and verification, ZIP validation, upload and whether release was requested. Check the separate publish job
 summary for the actual publication result. If it fails or is cancelled, inspect
 the tag and draft/release state before retrying.
+
+### Test an ordinary main build on Windows
+
+After merging, use the main push run or select **通常ビルド** on main.
+No version bump or release-note update is required for ordinary builds
+(existing committed version/note format checks still apply).
+No tag or Release is created.
+
+1. Check the run summary: `Portal client: Included`, `ZIP verification: PASS`,
+   `Artifact: Uploaded` and `Release: Not requested`; confirm the main commit SHA.
+2. Download the Artifact and extract its inner `sdvx_helper.zip` into a fresh
+   isolated folder. Confirm `sdvx_helper/portal-client.dat` next to the executable;
+   do not display or share the file contents.
+3. Start the isolated executable and confirm Portal integration is available.
+   Do not overwrite existing personal settings or databases. Actual Portal network
+   acceptance is a separate user test.
+4. Check that no new tag or Release was created.
+
+PR Windows CI uses only synthetic values; verification of the configured value
+remains a separate post-merge check. Since a normal main Artifact contains a
+recoverable distributable value, use **Dry Run** for a check without distributing it.
 
 ## Method A: push a tag in PowerShell
 
@@ -115,7 +136,7 @@ The configured distributable Secret is used automatically.
 The version is read from the commit at startup; no version entry is needed.
 The corresponding committed `release-notes/v.X.Y.Z.md` supplies the Release body.
 After verification the run creates a new tag at that commit and publishes in the
-same run. The default normal build only builds, verifies and uploads an Artifact.
+same run. The default normal build only builds, verifies and uploads an Artifact; on main it includes the Portal resource.
 **Choose 通常ビルド for the first run after merging this workflow.**
 
 ## Package and recovery

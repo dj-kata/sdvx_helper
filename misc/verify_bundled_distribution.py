@@ -279,7 +279,7 @@ def check_update_copy(zip_path):
     """
     with ZipFile(zip_path) as archive:
         profile = archive.read(f"sdvx_helper/{BUNDLED_PROFILE_NAME}")
-        # Verification artifacts deliberately omit the resource. Use synthetic
+        # Non-main verification artifacts deliberately omit the resource. Use synthetic
         # bytes for the isolated updater-copy check, never for the artifact.
         resource_path = f"sdvx_helper/{CLIENT_FILE}"
         client = (archive.read(resource_path) if resource_path in archive.namelist()
@@ -328,7 +328,7 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--portal-required", action="store_true",
-                        help="verify a formal package containing the distributable resource")
+                        help="verify a trusted main or formal package containing the distributable resource")
     args = parser.parse_args()
     inspect(args.archive, portal_required=args.portal_required)
     if args.smoke:

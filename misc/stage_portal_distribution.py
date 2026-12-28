@@ -1,4 +1,4 @@
-"""Add the public client resource to a fresh formal release stage only."""
+"""Add the distributable client resource to a fresh trusted package stage."""
 import os
 from pathlib import Path
 
