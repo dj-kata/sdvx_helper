@@ -107,6 +107,8 @@ class MovementTrace:
         first_arrival = getattr(w,"quality_arrival_time",None)
         return dict(state=getattr(w,"quality_state","not_evaluated"),
                     reason=getattr(w,"quality_reason",None),
+                    checks=getattr(w,"quality_checks",{}),
+                    arrival_checks=getattr(w,"quality_arrival_checks",{}),
                     first_arrival=self._token(first_arrival),
                     within_arrival_deadline=(first_arrival[1]-w.at <= .40
                                              if first_arrival is not None else None),

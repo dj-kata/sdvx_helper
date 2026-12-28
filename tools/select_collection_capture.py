@@ -424,10 +424,27 @@ def _shared_title_extent(a, b):
         return True
     # Check every entire visible overlap (beyond the ordinary bounded
     # marquee-shift detector), including the case where one is a substring.
+    # Compute the existing overlap ink/energy predicates with column
+    # prefix sums instead of rescanning the same pixels at every shift.
+    # The candidate offsets, integer residual and every threshold below
+    # remain identical to _ink + _similar_text_position.
+    def prefix(mask):
+        return (np.r_[0, np.cumsum(mask.sum(axis=0), dtype=np.int64)],
+                np.r_[0, np.cumsum((mask > 20).sum(axis=0), dtype=np.int64)])
+    ae, ac = prefix(a)
+    be, bc = prefix(b)
     for shift in range(64-b.shape[1], a.shape[1]-63):
         left, right = max(shift, 0), min(a.shape[1], shift+b.shape[1])
-        x, y = a[:, left:right], b[:, left-shift:right-shift]
-        if _ink(x) and _ink(y) and _similar_text_position(x, y):
+        bl, br = left-shift, right-shift
+        ex, ey = int(ae[right]-ae[left]), int(be[br]-be[bl])
+        if (ex < 1000 or ey < 1000 or ac[right]-ac[left] < 12
+                or bc[br]-bc[bl] < 12):
+            continue
+        energy = ex + ey
+        if abs(ex-ey) >= .22*energy:
+            continue  # triangle inequality: the exact residual cannot pass
+        delta = np.abs(a[:, left:right]-b[:, bl:br])
+        if delta.sum() < .22*energy and np.count_nonzero(delta > 78) < 22:
             return True
     return False
 
@@ -1732,9 +1749,14 @@ def _classify(image, calibration, geometry, *, verified=None):
     if (verified is not None and verified.kind == "song" and verified.geometry == geometry
             and verified.parts is not None
             and all(parts[k] == verified.parts[k] for k in ("levels", "difficulty"))):
-        if not _song_visible(image) or title_features(images) is None:
-            return Observation("unknown", "title evidence missing", geometry)
-        return _song(image, geometry, parts, verified.slot, verified.levels, verified.reason)
+        if not _song_visible(image):
+            result = Observation("unknown", "song title, level or thumbnail not established", geometry)
+        elif title_features(images) is None:
+            result = Observation("unknown", "selected chart or title evidence conflicts or is missing", geometry)
+        else:
+            result = _song(image, geometry, parts, verified.slot, verified.levels, verified.reason)
+        result._panel_ocr_reused = True
+        return result
 
     measured = analyze_images(images, calibration)
     levels, details = tuple(measured["levels"]), measured["level_details"]
@@ -1815,10 +1837,37 @@ class Detector:
         self.calibration, self.rotate, self.flip_y = calibration, rotate, flip_y
         self.last = None
         self._echo_observation = self._echo_pixels = self._echo_configuration = None
+        self._echo_panels = None
 
     def observe(self, image):
+        return self._observe_verified(image, None)
+
+    def observe_continuation(self, image, previous):
+        """Fresh classification with byte-exact reuse of *only* measured panels.
+
+        A fully classified immediately previous detector result is required.
+        Changed panels, geometry or configuration take the full OCR path;
+        UI, song, all title and list gates are evaluated on the new pixels.
+        Checkpoint results cannot seed this path.
+        """
+        config = (id(self.calibration), self.rotate, self.flip_y, self.last)
+        verified = (previous if self._echo_observation is previous
+                    and self._echo_configuration == config
+                    and self._echo_panels == self._panel_snapshot(previous) else None)
+        return self._observe_verified(image, verified)
+
+    @staticmethod
+    def _panel_snapshot(ob):
+        if ob is None or ob.parts is None:
+            return None
+        return (ob.geometry, ob.slot, tuple(ob.levels), ob.reason,
+                tuple((im.size, im.mode, im.tobytes())
+                      for im in (ob.parts["levels"], ob.parts["difficulty"])))
+
+    def _observe_verified(self, image, verified):
         self._echo_observation = self._echo_pixels = self._echo_configuration = None
-        result = self._observe(image, None)
+        self._echo_panels = None
+        result = self._observe(image, verified, remember=True)
         if result.kind == "song":
             # Provenance for exact-image Down echo reuse. A fabricated
             # Observation or a checkpoint is not a full recognition.
@@ -1846,9 +1895,10 @@ class Detector:
     def observe_checkpoint(self, image, verified):
         """Catch up with a queued publication without repeating identical panel OCR."""
         self._echo_observation = self._echo_pixels = self._echo_configuration = None
+        self._echo_panels = None
         return self._observe(image, verified)
 
-    def _observe(self, image, verified):
+    def _observe(self, image, verified, *, remember=False):
         if self.flip_y:
             image = ImageOps.flip(image)
         if self.rotate != "auto":
@@ -1876,8 +1926,9 @@ class Detector:
             # merely because a transition temporarily fails the song gate.
             result = _classify(norm, self.calibration, geometry, verified=verified)
             self.last = angle
-            if verified is None and result.kind == "song":
+            if remember and result.kind == "song":
                 self._echo_observation = result
+                self._echo_panels = self._panel_snapshot(result)
                 self._echo_pixels = norm.crop(DETECTOR_EVIDENCE_BOX).tobytes()
                 self._echo_configuration = (id(self.calibration), self.rotate, self.flip_y, self.last)
             return result

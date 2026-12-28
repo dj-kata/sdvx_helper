@@ -186,6 +186,11 @@ class _ArrowWitness:
     # can replace only the *saving* reference within this arrow, once.
     quality_source: object | None = None
     quality_reference: object | None = None
+    quality_previous: object | None = None
+    quality_fading_slot: int | None = None
+    quality_fade_seen: bool = False
+    quality_checks: dict = field(default_factory=dict)
+    quality_arrival_checks: dict = field(default_factory=dict)
     quality_point: Point | None = None
     quality_state: str = "not_evaluated"
     quality_reason: str | None = None
@@ -958,7 +963,7 @@ class Route:
             # already expired the link; its first actual destination still
             # needs this comparison before any direct/tracked save can run.
             from tools.select_collection_quality import center, detail_refinement
-            w.quality_reference = ob
+            w.quality_reference = w.quality_previous = ob
             w.quality_arrival_time = (sequence, at)
             coarse = detail_refinement(center(ob), w.quality_source)
             w.quality_state = "pending" if coarse else "ordinary"
@@ -970,35 +975,79 @@ class Route:
             if (w.key != "DOWN" and not quality_new and w.quality_reference is not None
                     and w.quality_point is None):
                 from tools.select_collection_quality import same_quality_pixels, refinement_proven
-                from tools.select_collection_start import stationary_arrival_failure
+                from tools.select_collection_start import stationary_arrival_failure, digit_failures
                 ref = w.quality_reference
-                current_origin = (previous_at is not None and 0 < at-previous_at <= .40
-                                  and identity is not None and identity == w.identity and w.valid
-                                  and w.static_failure is None
-                                  and (w.horizontal_intervals is None
-                                       or w.horizontal_intervals.echo_conflict is None))
+                checks = dict(fresh_interval=previous_at is not None and 0 < at-previous_at <= .40,
+                              bound_identity=identity is not None and identity == w.identity,
+                              valid=w.valid, static_uncontradicted=w.static_failure is None,
+                              echo_uncontradicted=(w.horizontal_intervals is None
+                                                  or w.horizontal_intervals.echo_conflict is None))
+                current_origin = all(checks.values())
+                checks["current_origin"] = current_origin
+                checks["retained_rows"] = list(w.horizontal_rows)
+                checks["horizontal_link"] = w.horizontal
+                checks["endpoint_first"], checks["endpoint_current"] = None, None
+                checks["refinement"] = None
+                w.quality_checks = checks
+                w.quality_fading_slot = None
+                # A fading old selection is relevant only to a positively
+                # linked horizontal, still-coarse destination. Never relax
+                # ordinary digit continuity or a failed/late arrival.
+                fading = (w.source.slot if current_origin and w.horizontal
+                          and w.horizontal_rows and w.quality_state == "pending"
+                          and _same_selection_geometry(ref, ob) and ob.parts is not None
+                          else None)
+                # The previous genuine publication must also corroborate
+                # the direction; returning to an earlier glow is not a new
+                # monotonic fade. Other digit changes keep their usual guards.
+                if fading is not None:
+                    strict_failures = digit_failures(w.quality_previous, ob)
+                    failures = (digit_failures(w.quality_previous, ob, fading_slot=fading)
+                                if strict_failures else [])
+                    if failures:
+                        if w.quality_fade_seen:
+                            w.quality_state = "rejected"
+                            w.quality_reason = "departed_glow_continuity_lost"
+                            checks["departed_glow_failure"] = failures
+                            raise Halt("unconfirmed destination image quality: departed glow continuity lost")
+                        fading = None
+                    elif strict_failures:
+                        w.quality_fade_seen = True
+                checks["departed_glow_slot"] = fading
+                checks["departed_glow_seen"] = w.quality_fade_seen
                 if same_quality_pixels(ref, ob):
                     if w.quality_state == "pending":
                         reason = (stationary_arrival_failure(ref, ob, w.horizontal_rows,
-                                                            validated_reference=True)
+                                                            validated_reference=True, fading_slot=fading)
                                   if current_origin else "quality_continuity_lost")
+                        checks["stationary_failure"] = reason
                         if reason:
                             w.quality_state = "rejected"
                             w.quality_reason = reason
                             if w.link_reason != "arrival_expired":
                                 w.link_reason = "quality_continuity_lost"
                             raise Halt("unconfirmed destination image quality: " + reason)
+                        w.quality_previous = ob
+                        w.quality_fading_slot = fading
                         # No credit from the coarse reference, even if held.
                         return
                 else:
-                    # New detailed pixels may only replace the *saving*
-                    # reference when independently related to the timely
-                    # first arrival. No new movement link or time deadline.
+                    # Distinguish an unmeasured comparator from its failure.
+                    # The already-saved endpoint is not the final pre-key
+                    # observation. Neither is replaced by a restored jacket.
                     endpoint = w.endpoint_source
-                    direct = bool(endpoint is not None and endpoint.sig.same_song(ref.sig)
-                                  and ob.sig is not None and endpoint.sig.same_song(ob.sig))
-                    if (current_origin and w.horizontal_rows and (w.horizontal or direct)
-                            and refinement_proven(ref,ob,w.quality_source,w.horizontal_rows)):
+                    if endpoint is not None:
+                        checks["endpoint_first"] = bool(endpoint.sig.same_song(ref.sig))
+                        if checks["endpoint_first"] and ob.sig is not None:
+                            checks["endpoint_current"] = bool(endpoint.sig.same_song(ob.sig))
+                    direct = bool(checks["endpoint_first"] and checks["endpoint_current"])
+                    if current_origin and w.horizontal_rows and (w.horizontal or direct):
+                        checks["refinement"] = {}
+                        refined = refinement_proven(ref,ob,w.quality_source,w.horizontal_rows,
+                                                    fading_slot=fading, checks=checks["refinement"])
+                    else:
+                        refined = False
+                    if refined:
                         w.quality_point = Point.from_observation(ob)
                         w.quality_state = "refined"
                         w.quality_reason = "independently_proven_refinement"
@@ -1009,10 +1058,12 @@ class Route:
                         return "quality_refined"
                     if w.quality_state == "pending":
                         w.quality_state = "rejected"
-                        w.quality_reason = "refinement_not_proven"
+                        w.quality_reason = ("refinement_prerequisite_unverified" if checks["refinement"] is None
+                                            else "refinement_not_proven")
                         if w.link_reason != "arrival_expired":
                             w.link_reason = "quality_refinement_unverified"
-                        raise Halt("unconfirmed destination image quality: refinement not proven")
+                        raise Halt("unconfirmed destination image quality: refinement not proven"
+                                   + (" (prerequisite unverified)" if checks["refinement"] is None else ""))
             if w.static_reference is not None and w.static_failure is None:
                 from tools.select_collection_start import stationary_arrival_failure
                 if previous_at is None or at-previous_at > .40:
@@ -1092,6 +1143,8 @@ class Route:
             # available, but cannot certify a historical lineage.
             w.horizontal_rows = tuple(name for name,v in row_checks.items() if v=="match")
             text_match = bool(compare and compare(first.sig))
+            pre_send_match = text_match
+            interval_match = None
             intervals = w.horizontal_intervals
             if intervals is not None and intervals.echoes:
                 interval_match = intervals.observe(first, sequence, at, self._compare_row,
@@ -1107,6 +1160,9 @@ class Route:
                              "readable_source_echo_conflict" if echo_conflict else
                              "transition_text_unverified" if not text_match else
                              "no_matching_neighbor" if not w.horizontal_rows else "linked")
+            w.quality_arrival_checks = dict(pre_send_transition=pre_send_match,
+                                            interval_match=interval_match, rows=row_checks,
+                                            horizontal_link=w.horizontal, reason=w.link_reason)
             if (w.valid and w.horizontal and ob.parts is not None
                     and w.quality_state != "pending"):
                 from tools.select_collection_start import stationary_arrival_failure

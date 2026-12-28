@@ -86,7 +86,7 @@ def same_quality_pixels(reference, current):
             and reference.parts["difficulty"].tobytes() == current.parts["difficulty"].tobytes())
 
 
-def refinement_proven(reference, current, source_center, rows):
+def refinement_proven(reference, current, source_center, rows, *, fading_slot=None, checks=None):
     """Only admit one independently corroborated refinement of this slot.
 
     The existing stationary comparator checks every other constraint,
@@ -94,12 +94,19 @@ def refinement_proven(reference, current, source_center, rows):
     changes can be explained by this separate quality proof.
     """
     from tools.select_collection_start import stationary_arrival_failure
-    failure = stationary_arrival_failure(reference,current,rows,validated_reference=True)
+    if checks is None:
+        checks = {}
+    failure = stationary_arrival_failure(reference,current,rows,validated_reference=True,
+                                         fading_slot=fading_slot)
     permitted = {"jacket center/BEST image changed","difficulty badge image changed"}
-    if not failure or not set(failure.split("; ")) <= permitted:
+    checks["stationary_support"] = bool(failure and set(failure.split("; ")) <= permitted)
+    checks["stationary_failure"] = failure
+    checks["directional_detail"] = checks["source_restored"] = checks["badge_same"] = checks["badge_refined"] = None
+    if not checks["stationary_support"]:
         return False
     a,b = center(reference),center(current)
-    if not detail_refinement(a,b):
+    checks["directional_detail"] = detail_refinement(a,b)
+    if not checks["directional_detail"]:
         return False
     source_restored = (source_center is not None and b.size == source_center.size
                        and b.tobytes() == source_center.tobytes())
@@ -108,5 +115,8 @@ def refinement_proven(reference, current, source_center, rows):
     # Exact return to the already-validated source artwork provides an
     # additional known image. Otherwise independently corroborate the badge
     # refinement too. Different genuine detailed difficulty art is allowed.
-    return ((badge_same and source_restored)
-            or detail_refinement(old_badge,new_badge,badge=True))
+    checks["source_restored"], checks["badge_same"] = source_restored, badge_same
+    if badge_same and source_restored:
+        return True
+    checks["badge_refined"] = detail_refinement(old_badge,new_badge,badge=True)
+    return checks["badge_refined"]

@@ -669,6 +669,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                           else "new" if _sender_fresh(sample, now) else "stale")
             poll_pending = measure_poll
             recognition_ms = arrival_ms = None
+            panel_ocr_reused = False
             exact_echo = False
             if not timing.closed:
                 stage = ("post_save" if timing.saved else "settling" if started else
@@ -767,7 +768,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                          wait_start=prior_wait, requested=.05,
                                          wait_end=clock(), switching=False,
                                          recognition_ms=recognition_ms, arrival_ms=arrival_ms,
-                                         recognition_reused=exact_echo)
+                                         recognition_reused=exact_echo, panel_ocr_reused=panel_ocr_reused)
                         poll_pending = False
                     continue
                 timing.mark("recognition_start")
@@ -795,11 +796,19 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     # came from exactly equal pixels. The new token is
                     # still passed to prepare_down_arrival and Walk.
                     ob = replace(echo_reference.observation)
+                elif (diagnose_one and echo_image is not None and echo_reference is not None
+                        and type(detector) is Detector
+                        and echo_reference.detector is detector
+                        and sample.generation == echo_reference.generation
+                        and sample.sequence > echo_reference.sequence
+                        and sample.at > echo_reference.at):
+                    ob = detector.observe_continuation(echo_image, echo_reference.observation)
                 elif echo_image is not None:
                     ob = detector.observe(echo_image)
                 else:
                     ob = observe(detector, sample, region)
                 if measure_poll:
+                    panel_ocr_reused = not exact_echo and bool(getattr(ob,"_panel_ocr_reused",False))
                     recognition_ms = (clock()-recognition_start)*1000
                     arrival_start = clock()
                 timing.observed(ob)
@@ -888,7 +897,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     if active_track is None:
                         original_position = True
                     elif active_track is selection_track or active_track.tracked_authorized:
-                        original_position = active_track.observe_fresh(ob,sample,now,log=log)
+                        original_position = active_track.observe_fresh(
+                            ob,sample,now,log=log,
+                            fading_slot=(witness.quality_fading_slot
+                                         if active_track is selection_track and witness is not None
+                                         and witness.quality_state == "pending" else None))
                     else:
                         original_position = active_track.observe(ob, now, log=log)
                     if (walk is not None and selection_track is not None
@@ -1114,6 +1127,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 equivalent._source_echo_detector = origin
                                 origin._echo_observation = equivalent
                                 return equivalent, True
+                            if diagnose_one and origin is detector:
+                                # First validate the byte-exact panel
+                                # provenance only on the isolated field
+                                # diagnostic path. Keep ordinary traversal
+                                # and queued-save verification unchanged.
+                                return detector.observe_continuation(image, prior), False
                         return observe(detector, acquisition, region), False
 
                     def send(key, entry):
@@ -1138,6 +1157,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             latest, reused = pre_send_observe(current, ob, sample)
                             if timestamps is not None:
                                 entry["current_recognition_reused"] = reused
+                                entry["current_panel_ocr_reused"] = not reused and bool(getattr(latest,"_panel_ocr_reused",False))
                             stamp("current_recognition_end")
                             verify_selection(active_track,latest,current,"current",entry,ob,sample,key)
                         stamp("current_verification_end")
@@ -1156,6 +1176,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             last_ob, reused = pre_send_observe(final, latest, current)
                             if timestamps is not None:
                                 entry["final_recognition_reused"] = reused
+                                entry["final_panel_ocr_reused"] = not reused and bool(getattr(last_ob,"_panel_ocr_reused",False))
                             stamp("final_recognition_end")
                             verify_selection(active_track,last_ob,final,"final",entry,latest,current,key)
                         stamp("final_verification_end")
@@ -1346,7 +1367,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                      processing_end=clock(), wait_start=None,
                                      requested=None, wait_end=None, switching=switching,
                                      recognition_ms=recognition_ms, arrival_ms=arrival_ms,
-                                     recognition_reused=exact_echo)
+                                     recognition_reused=exact_echo, panel_ocr_reused=panel_ocr_reused)
                     poll_pending = False
                 continue
             timing.mark("wait_start")
@@ -1377,7 +1398,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                  wait_start=before_wait, requested=delay,
                                  wait_end=clock(), switching=switching,
                                  recognition_ms=recognition_ms, arrival_ms=arrival_ms,
-                                 recognition_reused=exact_echo)
+                                 recognition_reused=exact_echo, panel_ocr_reused=panel_ocr_reused)
                 poll_pending = False
             timing.mark("wait_end")
     except _DiagnosticComplete as exc:
@@ -1410,7 +1431,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                  processing_end=terminal_end, wait_start=None,
                                  requested=None, wait_end=None, switching=switching,
                                  terminal=True, recognition_ms=recognition_ms,
-                                 arrival_ms=arrival_ms, recognition_reused=exact_echo)
+                                 arrival_ms=arrival_ms, recognition_reused=exact_echo, panel_ocr_reused=panel_ocr_reused)
             except Exception:
                 log("[WARN] Terminal movement polling diagnostics incomplete")
         try:

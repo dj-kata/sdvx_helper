@@ -429,7 +429,20 @@ class SelectionRejected(Halt):
         self.digits = digits
 
 
-def digit_failures(reference, current, *, locations=None):
+def _departed_glow_fades(before, after, index):
+    """A decreasing, independently witnessed selected-tab illumination.
+
+    Only a route-proven horizontal departure can supply the old slot.
+    The unselected glyph check is otherwise unchanged. The existing glow
+    proof checks both glyphs, exterior illumination, color and occlusion.
+    """
+    x = DIGIT_X[index]
+    box = (x, 20-DIGIT_HEIGHT//5, x+2*DIGIT_WIDTH, 20+DIGIT_HEIGHT)
+    a, b = (np.asarray(im.crop(box).convert("RGB"), dtype=np.int16) for im in (before, after))
+    return bool(np.all(b <= a) and _glow_preserves_digits(before, after, index))
+
+
+def digit_failures(reference, current, *, locations=None, fading_slot=None):
     """Collection continuity only. Decoding, approvals and dedup stay independent."""
     before, after = reference.parts["levels"], current.parts["levels"]
     if before.tobytes() == after.tobytes():
@@ -445,6 +458,13 @@ def digit_failures(reference, current, *, locations=None):
                 continue
             if index != reference.slot or index != current.slot:
                 reason = "unselected digit"
+                if (index == fading_slot and reference.slot == current.slot
+                        and abs(index-current.slot) == 1
+                        and reference.levels == current.levels and reference.levels[index] is not None):
+                    if glow is None:
+                        glow = _departed_glow_fades(before, after, index)
+                    if glow:
+                        reason = None
             elif reference.levels != current.levels or reference.levels[index] is None:
                 reason = "level unavailable or changed"
             else:
@@ -467,7 +487,7 @@ def digit_failures(reference, current, *, locations=None):
     return failures
 
 
-def _raw_stationary_support(reference, current, *, locations=None):
+def _raw_stationary_support(reference, current, *, locations=None, fading_slot=None):
     # A shared jacket alone never permits waiting: this is only one of
     # several independent guards used in addition to both title panes.
     a, b = reference.parts, current.parts
@@ -485,13 +505,13 @@ def _raw_stationary_support(reference, current, *, locations=None):
             reasons.append("jacket center evidence insufficient")
         if a["difficulty"].tobytes() != b["difficulty"].tobytes():
             reasons.append("difficulty badge image changed")
-        reasons.extend(digit_failures(reference, current, locations=locations))
+        reasons.extend(digit_failures(reference, current, locations=locations, fading_slot=fading_slot))
         return list(dict.fromkeys(reasons))
     except (KeyError, TypeError, ValueError, AttributeError):
         return ["raw image evidence unavailable"]
 
 
-def stationary_arrival_failure(reference, current, rows, *, validated_reference=False):
+def stationary_arrival_failure(reference, current, rows, *, validated_reference=False, fading_slot=None):
     """Strict position and independent non-text proof for one new slot.
 
     A capture/tracker identity is not proof of stationary continuity.
@@ -518,7 +538,7 @@ def stationary_arrival_failure(reference, current, rows, *, validated_reference=
     if not all(_same_position(x, y) for x, y in zip(a, b, strict=True)):
         return "destination_title_position_lost"
     if reference.sig.exact_key != current.sig.exact_key:
-        failures = _raw_stationary_support(reference, current)
+        failures = _raw_stationary_support(reference, current, fading_slot=fading_slot)
         if failures:
             return "; ".join(failures)
     return None
@@ -715,14 +735,14 @@ class InitialSelection:
         self._had_provisional = True
         return ready
 
-    def observe_fresh(self, ob, sample, now, *, log):
+    def observe_fresh(self, ob, sample, now, *, log, fading_slot=None):
         # This path is used for an already tracked selection and distinct
         # pre-send/current samples only. Keep the normal Walk stall clock for
         # non-tracked legacy observations.
         self.poll(sample,sample.generation,now,unconfirmed=False)
-        return self.observe(ob,now,log=log)
+        return self.observe(ob,now,log=log,fading_slot=fading_slot)
 
-    def observe(self, ob, now, *, log):
+    def observe(self, ob, now, *, log, fading_slot=None):
         """True = original position or current positive text proof; False = wait."""
         a, b = self.reference, ob
         if self.static_arrival_rows is not None:
@@ -798,7 +818,7 @@ class InitialSelection:
         ambiguous = "ambiguous" in shifts
         if self.deadline is None and ordinary and not (motion or shifted or ambiguous):
             if raw_a and raw_b:
-                failures = digit_failures(a, b, locations=digit_locations)
+                failures = digit_failures(a, b, locations=digit_locations, fading_slot=fading_slot)
                 if failures:
                     raise SelectionRejected("initial selection changed: " + "; ".join(failures)
                                             + "; tracking not evaluated", "digit_changed", digit_locations)
