@@ -40,7 +40,7 @@ from src.define import DETECT_CAPTURE_DELAY
 from src.logger import get_logger
 
 from src.config_dialog import ConfigDialog
-from src.score_viewer import ScoreViewer
+from src.score_viewer import ScoreViewer, PortalDeleteJob
 from src.obs_dialog import OBSControlDialog
 from src.discord_dialog import DiscordConfigDialog
 from src.discord_webhook import (
@@ -192,6 +192,7 @@ class MainWindow(MainWindowUI):
         self.startup_total_vf: int = self.result_database.get_total_vf()
         self.last_saved_song: str = "---"
         self.score_viewer = None
+        self._portal_delete_job = PortalDeleteJob(self)
 
         # 状態変数
         self.detect_enter_time: float = 0.0   # detect状態に入った時刻
@@ -759,6 +760,8 @@ class MainWindow(MainWindowUI):
                       ("_alllog_worker", "_img_worker", "_portal_upload_worker"))
         ):
             return True
+        if getattr(getattr(self, "_portal_delete_job", None), "busy", False) is True:
+            return True
         if self.score_viewer is not None and (
             self.score_viewer.isVisible() or self.score_viewer._delete_worker is not None
             or getattr(self.score_viewer, "_pending_delete_entry", None) is not None
@@ -887,7 +890,14 @@ class MainWindow(MainWindowUI):
 
     def open_score_viewer(self):
         """スコアビューワを開く"""
-        if self.score_viewer is not None and self.score_viewer.isVisible():
+        if self.__dict__.get("_account_closing", False):
+            return
+        if self.score_viewer is not None and (
+            self.score_viewer.isVisible()
+            or getattr(getattr(self, "_portal_delete_job", None), "busy", False) is True
+            or getattr(self.score_viewer, "_pending_delete_entry", None) is not None
+        ):
+            self.score_viewer.show()
             self.score_viewer.raise_()
             self.score_viewer.activateWindow()
             return
@@ -896,6 +906,7 @@ class MainWindow(MainWindowUI):
             rival_manager=self.rival_manager,
             portal_manager=self.portal_manager,
             app_version=f"v.{SWVER}",
+            portal_delete_job=self._portal_delete_job,
         )
         self.score_viewer.show()
 
@@ -2200,6 +2211,18 @@ class MainWindow(MainWindowUI):
             dialog._wait_for_workers()
             event.ignore()
             return
+        portal_job = self.__dict__.get("_portal_delete_job")
+        viewer = self.__dict__.get("score_viewer")
+        if (getattr(portal_job, "busy", False) is True
+                or (viewer is not None
+                    and getattr(viewer, "_pending_delete_entry", None) is not None)):
+            event.ignore()
+            QMessageBox.warning(self, "Portal",
+                "Portal削除処理が完了してから終了してください。 / "
+                "Wait for Portal deletion to finish before closing.")
+            return
+        if portal_job is not None:
+            portal_job.stop_accepting()
         self._account_closing = True
         pending = self.__dict__.get("_account_pending_registry")
         self._account_shutdown_ok = True
