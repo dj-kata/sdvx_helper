@@ -487,8 +487,19 @@ class Route:
         for name, (source, row) in pairs.items():
             if not isinstance(source, RowEvidence) or not source.same_art(row):
                 continue
-            if name in w.down_phase_breaks:
+            def retain_break(from_at):
+                w.down_phase_breaks.setdefault(name, dict(
+                    sequence=sequence, at=at, from_at=from_at))
                 j.pairs[name]["phase_history_break"] = dict(w.down_phase_breaks[name])
+
+            def source_residual():
+                # The reference is retained for negative evidence even
+                # across a local interval with no identifiable translation.
+                shift = source.phase_motion(row)
+                return bool(shift and not source.phase_interior_agrees(row, shift))
+
+            if name in w.down_phase_breaks:
+                retain_break(w.at)
                 continue
             latest[name] = row
             old = previous_rows.get(name) if fresh else None
@@ -501,13 +512,16 @@ class Route:
             movement = None if pinned else basis.phase_motion(row)
             agrees = bool(movement and basis.phase_interior_agrees(row, movement))
             if movement and not agrees:
-                w.down_phase_breaks.setdefault(name, dict(
-                    sequence=sequence, at=at, from_at=previous_at if linked else w.at))
-            if name in w.down_phase_breaks:
-                j.pairs[name]["phase_history_break"] = dict(w.down_phase_breaks[name])
+                retain_break(previous_at if linked else w.at)
                 # No positive history from this interval can weaken a
                 # later recognizable contradiction. Ambiguous observations
                 # remain ambiguous; do not latch a hard conflict by fiat.
+                continue
+            if linked and not pinned and not movement and source_residual():
+                # A same-phase glyph substitution may produce no local
+                # displacement at all. If independently alignable with the
+                # retained source, its internal residual is still evidence.
+                retain_break(w.at)
                 continue
             if not linked:
                 continue
@@ -540,6 +554,13 @@ class Route:
                           or (prior == direction
                               and (source.phase_overlap(old) or name in phase_candidates)))
             if not admit:
+                continue
+            # A clean last step cannot prove that a different glyph was
+            # already present at its start. If the source and current
+            # positions independently yield a measured alignment, that
+            # alignment must not contradict the proposed phase history.
+            if source_residual():
+                retain_break(w.at)
                 continue
             rows[name] = j.pairs[name]["text"] = "unverified"
             j.pairs[name]["phase_ambiguity"] = True

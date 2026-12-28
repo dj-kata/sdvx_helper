@@ -117,6 +117,24 @@ class PhaseHistory(unittest.TestCase):
         self.assertEqual(self.feed(route, ob(bad[1]), 3, 1.10, True), "contradiction")
         self.assertEqual(w.down_phase_breaks["above"]["sequence"], 2)
 
+    def test_same_phase_change_after_clean_motion_is_not_new_anchor(self):
+        for direction in (-1, 1):
+            for passive in (False, True):
+                with self.subTest(direction=direction, passive=passive):
+                    ref, good, bad = self.phases("below", direction)
+                    route, ob = self.setup_route("below", ref)
+                    w = route._arrow_witness
+                    self.assertIsNone(good[0].phase_motion(bad[0]))
+                    self.assertFalse(good[0].same_position(bad[0]))
+                    self.assertEqual(ref.phase_motion(bad[0]), direction)
+                    for seq, row in enumerate((ref, good[0], bad[0]), 2):
+                        self.feed(route, ob(row), seq, 1+seq*.05, passive)
+                    self.assertIsNone(w.conflict)
+                    self.assertEqual(self.feed(route, ob(bad[1]), 5, 1.25, passive),
+                                     "contradiction")
+                    self.assertEqual(w.conflict, 5)
+                    self.assertEqual(w.down_phase_breaks["below"]["sequence"], 4)
+
     def test_valid_small_motion_and_new_operation_are_not_blocked(self):
         ref, good, bad = self.phases("below", -1)
         route, ob = self.setup_route("below", ref)
