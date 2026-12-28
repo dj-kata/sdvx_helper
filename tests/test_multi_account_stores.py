@@ -39,6 +39,29 @@ class MultiAccountTest(unittest.TestCase):
         return OneResult(title=title, difficulty=difficulty.exhaust, lamp=clear_lamp.clear,
                          score=score, exscore=1000, timestamp=timestamp, level=17, detect_mode=mode)
 
+    def test_obs_settings_follow_account_even_on_shared_store(self):
+        ids = list(self.accounts.profiles)
+        self.config_path.write_text('{"obs_control_enabled":true,"monitor_source_name":"legacy"}')
+        expected = {}
+        for i, account_id in enumerate(ids):
+            cfg = self.config(account_id)
+            self.assertEqual(cfg.obs_control_enabled, i == 0)
+            self.assertEqual(cfg.monitor_source_name, "legacy" if not i else "")
+            self.assertEqual(cfg.obs_control_settings, [])
+            expected[account_id] = dict(
+                obs_control_enabled=i % 2 == 0, obs_control_settings=[{"scene": str(i)}],
+                obs_scene_collection=f"group{i}", monitor_source_name=f"monitor{i}",
+                obs_text_source_name=f"text{i}")
+            for key, value in expected[account_id].items():
+                setattr(cfg, key, value)
+            cfg.websocket_port = 4400 + i
+            self.assertTrue(cfg.save_config())
+        for account_id in ids:
+            cfg = self.config(account_id)
+            for key, value in expected[account_id].items():
+                self.assertEqual(getattr(cfg, key), value)
+            self.assertEqual(cfg.websocket_port, 4403)
+
     def test_bidirectional_score_groups_csv_vf_and_edits(self):
         # Use real public bundled master and isolated DBs, no external service.
         with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST):

@@ -51,8 +51,8 @@ For example, if B temporarily switches to default's shared store, B sees default
 
 | Scope | Settings and data |
 | --- | --- |
-| Common to all accounts | OBS connection and control, game capture, Spout, common image settings (format, automatic saving, etc.), recognition, song, jacket and calibration data, overlay configuration, language and window preferences, local API and mobile HTTP server connection settings |
-| Per account | Display name and color, optional image folder override, rivals (including Google Drive shared URLs), player name, today's play-history time range, Portal connection information and upload history, Discord destinations and notification rules, CSV export destination |
+| Common to all accounts | OBS WebSocket connection, game capture, Spout, common image settings (format, automatic saving, etc.), recognition, song, jacket and calibration data, overlay configuration, language and window preferences, local API and mobile HTTP server connection settings |
+| Per account | Display name and color, OBS control (initially off), scene collection, monitor and text sources, optional image folder override, rivals (including Google Drive shared URLs), player name, today's play-history time range, Portal connection information and upload history, Discord destinations and notification rules, CSV export destination |
 | Per score store | Play history, scores, personal bests, clear lamps, VF, summaries and statistics, imported scores |
 
 New accounts do not inherit the existing account's Portal token, player name, rivals, Discord webhook or CSV export destination. Configure them separately after switching, only when needed.

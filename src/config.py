@@ -14,6 +14,8 @@ DEVELOPER_API_CONFIG_KEYS = frozenset(('developer_api_enabled', 'developer_api_p
 # All other public Config attributes remain app-wide. Private destinations
 # must be explicitly initialized for a new account, never inherited.
 ACCOUNT_CONFIG_KEYS = frozenset((
+    'obs_control_enabled', 'obs_control_settings', 'obs_scene_collection',
+    'monitor_source_name', 'obs_text_source_name',
     'portal_token', 'player_name', 'rivals', 'csv_export_path', 'autoload_offset',
     'discord_webhook_url', 'discord_updated_results_only', 'discord_level_filter_enabled',
     'discord_levels', 'discord_lamp_filter_enabled', 'discord_lamps', 'discord_rules',
