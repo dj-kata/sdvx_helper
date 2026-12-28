@@ -27,6 +27,10 @@ def valid_id(value):
     return isinstance(value, str) and (value == DEFAULT_ID or _ID.fullmatch(value) is not None)
 
 
+def _json_bytes(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def write_json_atomic(path, data):
     """Commit a complete UTF-8 document or leave the previous file intact."""
     path = Path(path)
@@ -249,8 +253,13 @@ class Accounts:
             current = None
         if current != self._original:
             raise AccountError("Account registry changed; reopen the dialog")
-        write_json_atomic(self.path, {
+        raw = self.serialized()
+        write_json_atomic(self.path, raw)
+        # No fallible read after the atomic commit point.
+        self._original = raw
+
+    def serialized(self):
+        return _json_bytes({
             "version": 1, "active_id": self.active_id,
             "profiles": [asdict(p) for p in self.profiles.values()],
         })
-        self._original = self.path.read_bytes()

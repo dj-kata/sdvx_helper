@@ -241,6 +241,7 @@ class DataWebSocketServer:
                 asyncio.run_coroutine_threadsafe(_stop(), self.loop).result(timeout=5.0)
             except Exception as e:
                 logger.error(f"サーバー停止エラー: {e}")
+                return False
 
     # ── 同期メソッド（UIスレッドから呼ぶ） ───────────────────────────────────
 

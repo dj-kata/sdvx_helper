@@ -4,6 +4,14 @@ OBS連携による自動リザルト保存アプリケーション
 """
 
 import sys
+from src import account_restart
+
+if __name__ == "__main__":
+    account_restart.trace("entry")
+    _resume_digest = account_restart.dispatch(sys.argv[1:])
+    if _resume_digest:
+        del sys.argv[1:]
+
 import base64
 import datetime
 from copy import deepcopy
@@ -15,7 +23,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
-from PySide6.QtCore import QTimer, Qt, Signal, Slot, QLockFile
+from PySide6.QtCore import QTimer, Qt, Signal, Slot
 
 try:
     import keyboard
@@ -28,7 +36,7 @@ from src.chart_detect_diagnostics import ChartDetectDiagnostics
 from src.config import Config, DEVELOPER_API_CONFIG_KEYS
 from src.accounts import Accounts, AccountError, DEFAULT_ID
 from src.account_runtime import can_change_account, check_target, clear_active_outputs, account_summary_images
-from src.account_dialog import AccountDialog
+from src.account_dialog import AccountDialog, confirm_restart
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
 from src.obs_websocket_manager import OBSWebSocketManager
@@ -110,6 +118,7 @@ class MainWindow(MainWindowUI):
         self._account_pending_result_keys = set()
         self._account_config_dialog = None
         self._account_pending_registry = None
+        self._restart = None
         self._account_paths = self.accounts.paths()
         self.config = Config(account_paths=self._account_paths)
         # Existing legacy startup still performs its historical migration.
@@ -123,6 +132,7 @@ class MainWindow(MainWindowUI):
                                               start_services=False)
         if self.accounts.path.exists():
             clear_active_outputs(self.accounts.root)
+        account_restart.trace("stores-open")
         self.result_database.start_services()
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
@@ -240,6 +250,7 @@ class MainWindow(MainWindowUI):
         # OBSトリガー: アプリ起動時
         self._execute_obs_triggers('app_start')
 
+        account_restart.trace("services")
         self._sync_developer_api()
 
         # メインループ (100ms)
@@ -792,6 +803,8 @@ class MainWindow(MainWindowUI):
         return self.current_mode == detect_mode.init
 
     def _accept_account_registry(self, candidate):
+        if self._account_closing or self._account_pending_registry is not None:
+            return
         jp = self.config.language == "ja"
         try:
             if not self._can_change_account():
@@ -809,12 +822,23 @@ class MainWindow(MainWindowUI):
                 # committing any registry change.
                 if not self._can_change_account():
                     raise AccountError("プレー中は切り替えできません。" if jp else "Cannot switch during play.")
-                # Commit the choice only after old-account shutdown. The
-                # current Config/DB remains bound to its original account.
-                self._account_pending_registry = candidate
-                if not self.close():
-                    self._account_pending_registry = None
-                    self.refresh_account_menu()
+                try:
+                    restart = account_restart.Restart(candidate)
+                except Exception as exc:
+                    raise AccountError("自動再起動を準備できません。アプリのファイルを確認してください。" if jp else
+                                       "Cannot prepare automatic restart. Check the application files.") from exc
+                self._restart = restart
+                try:
+                    if not self._can_change_account():
+                        raise AccountError("処理中です。" if jp else "Another operation is active.")
+                    self._account_pending_registry = candidate
+                    self.close()
+                finally:
+                    if not restart.saved:
+                        restart.finish(False)
+                        self._restart = None
+                        self._account_pending_registry = None
+                        self.refresh_account_menu()
             else:
                 candidate.save()
                 self.accounts = candidate
@@ -844,9 +868,7 @@ class MainWindow(MainWindowUI):
             self.refresh_account_menu()
             return
         jp = self.config.language == "ja"
-        prompt = ("切り替えるために終了します。完全に終了してから再起動してください。" if jp else
-                  "The application will close. Restart only after it has fully exited.")
-        if QMessageBox.question(self, "アカウント" if jp else "Account", prompt) != QMessageBox.Yes:
+        if not confirm_restart(self, self.accounts.profiles[account_id].name, jp):
             self.refresh_account_menu()
             return
         candidate = self.accounts.copy()
@@ -2324,7 +2346,12 @@ class MainWindow(MainWindowUI):
             try:
                 if not self._account_shutdown_ok or portal_in_flight:
                     raise AccountError("Old account shutdown did not finish")
+                restart = self.__dict__.get("_restart")
+                if restart is not None:
+                    restart.check(pending)
                 pending.save()
+                if restart is not None:
+                    restart.saved = True
             except Exception as exc:
                 logger.warning("Account switch not saved: %s", type(exc).__name__)
                 if not portal_in_flight or not self._account_shutdown_ok:
@@ -2339,31 +2366,50 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 
-    if cleanup_legacy_portal_file():
-        logger.info("同梱値と一致する旧Portalファイルを削除しました")
-    # Prevent two app sessions from caching/writing the same SQLite store.
-    # Keep the lock until the process exits; a new account must not run in
-    # parallel with a closing session.
+    # Keep this reference through interpreter teardown. The waiter must
+    # observe actual process death even if Qt removes the file first.
     global _account_session_lock
-    _account_session_lock = QLockFile(str(Path(".sdvx-account-session.lock").resolve()))
-    _account_session_lock.setStaleLockTime(0)
+    _account_session_lock = account_restart.session_lock()
     if not _account_session_lock.tryLock(0):
-        QMessageBox.warning(None, "SDVX Helper", "アプリの別プロセスを終了してください。 / Close the other application instance.")
+        account_restart.trace("lock-busy")
+        if not _resume_digest:
+            QMessageBox.warning(None, "SDVX Helper", "アプリの別プロセスを終了してください。 / Close the other application instance.")
         return
+    account_restart.trace("locked")
     try:
-        window = MainWindow()
+        accounts = Accounts()
+        if _resume_digest and (accounts._original is None or
+                               account_restart.fingerprint(accounts._original) != _resume_digest):
+            raise AccountError("Registry changed")
+        if cleanup_legacy_portal_file():
+            logger.info("同梱値と一致する旧Portalファイルを削除しました")
+        account_restart.trace("initializing")
+        window = MainWindow(accounts)
     except Exception as exc:
+        account_restart.trace("init-failed")
         logger.error("Account startup failed: %s", type(exc).__name__)
-        QMessageBox.critical(None, "SDVX Helper", "設定またはDBを読み込めません。書き込み先は変更していません。 / Could not load the account settings or database.")
+        QMessageBox.critical(None, "SDVX Helper",
+                             "起動できません。登録・設定・DBを確認し手動で起動してください。保存済みの選択は変更しません。 / "
+                             "Startup failed. Check the registry, settings and DB, then start manually. Saved selection retained.")
         return
     icon_path = Path('src/icon.ico')
     if icon_path.exists():
         window.setWindowIcon(QIcon(str(icon_path)))
     window.show()
 
-    sys.exit(app.exec())
+    account_restart.trace("shown")
+    code = app.exec()
+    if window._restart is not None:
+        try:
+            window._restart.finish(code == 0)
+        except Exception:
+            account_restart.notify_failure()
+    account_restart.trace("qt-exit")
+    sys.exit(code)
 
 
 if __name__ == "__main__":
-    if not check_auto_update():
+    account_restart.trace("imports")
+    if _resume_digest or not check_auto_update():
+        account_restart.trace("qt-start")
         main()

@@ -190,21 +190,22 @@ class OBSWebSocketManager(QObject):
         logger.info("Disconnecting from OBS WebSocket")
         
         # 監視スレッドを停止
-        self.stop_monitor()
-        
+        stopped = self.stop_monitor() is not False
+
         # 接続を切断
         if self.client:
             try:
                 self.client.disconnect()
-            except:
-                pass
+            except Exception:
+                stopped = False
             self.client = None
 
         self.is_connected = False
         self._scene_collection_applied = False
         if self.ui:
             self._emit_status(self.ui.obs.status_disconnected, False)
-    
+        return stopped
+
     def start_monitor(self):
         """接続監視スレッドを開始"""
         if self.monitor_running:
@@ -232,6 +233,8 @@ class OBSWebSocketManager(QObject):
         
         if self.monitor_thread:
             self.monitor_thread.join(timeout=2.0)
+            if self.monitor_thread.is_alive():
+                return False
             self.monitor_thread = None
         
         logger.info("Connection monitor thread stopped")

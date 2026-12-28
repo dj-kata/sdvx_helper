@@ -212,15 +212,21 @@ class ResultDatabase:
 
     def shutdown(self):
         """サーバーを停止（アプリケーション終了時に呼び出す）。"""
-        if self.ws_server:
-            self.ws_server.stop()
-        if self.mobile_http_server:
-            self.mobile_http_server.stop()
+        stopped = True
+        if self.ws_server and self.ws_server.stop() is False:
+            stopped = False
+        if self.mobile_http_server and self.mobile_http_server.stop() is False:
+            stopped = False
         if self.ws_loop:
             self.ws_loop.call_soon_threadsafe(self.ws_loop.stop)
+            if self.ws_thread:
+                self.ws_thread.join(timeout=5)
+                if self.ws_thread.is_alive():
+                    stopped = False
         self.clear_session_result_images()
         self.db.close()
         logger.info("WebSocketサーバーを停止しました")
+        return stopped
 
     def _load_jacket_status(self) -> set[str]:
         """リザルト画面由来で確定保存済みのchart_idを読み込む。"""
