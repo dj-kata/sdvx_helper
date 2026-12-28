@@ -18,9 +18,7 @@ class AccountServiceTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(chdir(self.root))
 
-    def test_portal_histories_do_not_follow_shared_score_store(self):
-        # The profiles A and default may use the same score store but their
-        # Portal history/revisions identify different service accounts.
+    def test_portal_histories_are_isolated_for_distinct_stores(self):
         default = PortalManager("synthetic-default")
         other_path = self.root / "accounts" / "a" / "uploaded_score.pkl"
         a = PortalManager("synthetic-a", history_path=other_path)

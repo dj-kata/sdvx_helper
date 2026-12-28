@@ -62,6 +62,102 @@ class MultiAccountTest(unittest.TestCase):
                 self.assertEqual(getattr(cfg, key), value)
             self.assertEqual(cfg.websocket_port, 4403)
 
+    def test_legacy_conflict_retarget_and_credential_rotation(self):
+        from src.portal_uploaded_scores import ManageUploadedScores, OneUploadedScore
+        private = {"portal_token": "old", "player_name": "A"}
+        self.config_path.write_text(json.dumps({
+            "portal_token": "original", "_account_settings": {self.a.id: private}
+        }))
+        local = self.accounts.paths(self.a.id).out_dir / "uploaded_score.pkl"
+        for path, rev in ((local, 1), (self.accounts.paths().portal_history, 2)):
+            ManageUploadedScores(path).append_and_save([OneUploadedScore(revision=rev)])
+        original = local.read_bytes()
+        a = self.config(self.a.id)
+        legacy = a.portal_history
+        self.assertEqual(ManageUploadedScores(legacy).snapshot()[0].revision, 2)
+        a.portal_token = "changed"
+        with patch("src.accounts.os.replace", side_effect=OSError):
+            self.assertFalse(a.save_config())
+        self.assertEqual(a.portal_history, legacy)
+        a.portal_token = "changed"
+        self.assertTrue(a.save_config())
+        self.assertEqual(self.config(DEFAULT_ID).portal_history, a.portal_history)
+        self.assertEqual(ManageUploadedScores(a.portal_history).snapshot(), [])
+        a.portal_token = "original"
+        self.assertTrue(a.save_config())
+        self.assertEqual(a.portal_history, legacy)
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8"))
+                         ["_account_settings"][self.a.id]["portal_token"], "old")
+        self.accounts.edit(self.a.id, "A", "#334455", share_with=self.b.id)
+        self.assertEqual(self.config(self.a.id).portal_history, self.config(self.b.id).portal_history)
+        a.load_config()
+        self.assertEqual(a.portal_history, legacy)
+        self.accounts.edit(self.a.id, "A", "#334455")
+        self.accounts.save()
+        self.accounts = Accounts(self.accounts.path)
+        self.assertEqual(self.config(self.a.id).portal_history, local)
+        self.assertEqual(local.read_bytes(), original)
+        self.assertEqual(ManageUploadedScores(legacy).snapshot()[0].revision, 2)
+
+    def test_portal_requests_and_exit_deduplication_by_store(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from src.portal_manager import PortalManager
+        from src.portal_exit import run_exit_portal_upload
+        for account_id, name in ((self.a.id, "first"), (self.c.id, "second")):
+            cfg = self.config(account_id)
+            cfg.player_name = cfg.portal_token = name
+            self.assertTrue(cfg.save_config())
+        self.assertEqual(self.config(self.b.id).player_name, "second")
+        def manager(account_id):
+            cfg = self.config(account_id)
+            m = PortalManager(cfg.portal_token, history_path=cfg.portal_history)
+            m.master_db = [{"title": "Song", "music_id": "7", "charts": [{"difficulty": "EXH"}]}]
+            return m
+        calls = []
+        def server(url, **kw):
+            calls.append((url.split("/")[-1], kw["headers"]["X-Auth-Token"] == "second"))
+            res = Mock(status_code=200)
+            res.json.return_value = {"revision": 3, "datas": {"r": {"scores": []}}}
+            return res
+        play = self.result("Song", 9000000, 10)
+        db = SimpleNamespace(song_database=SimpleNamespace(convert_v1_title=str))
+        with patch("src.portal_manager.requests.post", side_effect=server), patch(
+                "src.portal_manager._signing_key_for_write", return_value="offline"):
+            self.assertIn("r", manager(self.c.id).get_rivals())
+            for account_id, expected in ((self.a.id, "accepted"), (DEFAULT_ID, "no_eligible"),
+                                         (self.c.id, "accepted"), (self.b.id, "no_eligible")):
+                m = manager(account_id)
+                outcome = run_exit_portal_upload(m, db, [play], player_name="P", volforce="0")
+                self.assertEqual(outcome.kind, expected)
+                self.assertEqual(len(m.get_uploaded_scores("Song", difficulty.exhaust)), 1)
+            manager(self.b.id).delete_score(3, "7", "EXH")
+            self.assertFalse(manager(self.c.id).get_uploaded_scores("Song", difficulty.exhaust))
+            self.assertTrue(manager(DEFAULT_ID).get_uploaded_scores("Song", difficulty.exhaust))
+        self.assertEqual(calls, [("rival_scores", True), ("scores", False),
+                                 ("scores", True), ("modify", True)])
+
+    def test_rival_cache_follows_store(self):
+        from src.rival_data import RivalManager
+        def cache(i):
+            m = RivalManager(db_path=self.accounts.paths(i).rival_db)
+            self.addCleanup(m.shutdown)
+            return m
+        cfg = [{"name": "R", "url": "offline", "enabled": True}]
+        for i, score in ((DEFAULT_ID, 101), (self.b.id, 202), (self.c.id, 303)):
+            m = cache(i)
+            m.db.upsert_rival_score("R", "Song", "EXH", score, clear_lamp.clear.value, None, "csv")
+            m.db.commit()
+        for i, score in ((self.a.id, 101), (self.b.id, 303)):
+            m = cache(i)
+            m.load_cache(cfg, include_portal=False)
+            self.assertEqual(m.rivals[0].scores[("Song", "EXH")].score, score)
+        cache(self.c.id).delete_cached_rival("R")
+        for i, count in ((self.b.id, 0), (DEFAULT_ID, 1)):
+            m = cache(i)
+            m.load_cache(cfg, include_portal=False)
+            self.assertEqual(len(m.rivals), count)
+
     def test_bidirectional_score_groups_csv_vf_and_edits(self):
         # Use real public bundled master and isolated DBs, no external service.
         with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST):
@@ -131,10 +227,10 @@ class MultiAccountTest(unittest.TestCase):
             "websocket_port": 4455, "future_unknown_field": 42,
         }), encoding="utf-8")
         a = self.config(self.a.id)
-        self.assertEqual(a.portal_token, "")
-        self.assertEqual(a.player_name, "")
+        self.assertEqual(a.portal_token, "fixture-default")
+        self.assertEqual(a.player_name, "default")
         self.assertEqual(a.discord_rules, [])
-        self.assertEqual(a.rivals, [])
+        self.assertEqual(a.rivals[0]["name"], "R")
         self.assertEqual(a.csv_export_path, "")
         self.assertEqual(a.image_save_path, "old-images")
         self.assertEqual(a.websocket_port, 4455)
@@ -143,7 +239,8 @@ class MultiAccountTest(unittest.TestCase):
         a.rivals = [{"name": "RA", "url": "https://invalid.test/a"}]
         a.csv_export_path = "a-csv"
         self.assertTrue(a.save_config())
-        self.assertEqual(self.config(DEFAULT_ID).portal_token, "fixture-default")
+        self.assertEqual(self.config(DEFAULT_ID).portal_token, "fixture-A")
+        self.assertEqual(self.config(DEFAULT_ID).rivals[0]["name"], "RA")
         self.assertEqual(self.config(self.b.id).portal_token, "")
         self.assertEqual(self.config(self.a.id).portal_token, "fixture-A")
         self.assertEqual(self.config(self.a.id).player_name, "名前A")

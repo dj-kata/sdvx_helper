@@ -52,10 +52,12 @@ For example, if B temporarily switches to default's shared store, B sees default
 | Scope | Settings and data |
 | --- | --- |
 | Common to all accounts | OBS WebSocket connection, game capture, Spout, common image settings (format, automatic saving, etc.), recognition, song, jacket and calibration data, overlay configuration, language and window preferences, local API and mobile HTTP server connection settings |
-| Per account | Display name and color, OBS control (initially off), scene collection, monitor and text sources, optional image folder override, rivals (including Google Drive shared URLs), player name, today's play-history time range, Portal connection information and upload history, Discord destinations and notification rules, CSV export destination |
-| Per score store | Play history, scores, personal bests, clear lamps, VF, summaries and statistics, imported scores |
+| Per account | Display name and color, OBS control (initially off), scene collection, monitor and text sources, optional image folder override, today's play-history time range, Discord destinations and notification rules, CSV export destination |
+| Per score store | Play history, scores, personal bests, clear lamps, VF, summaries and statistics, imported scores, rivals (URLs, enabled state and cache), player name, Portal credentials and upload history |
 
-New accounts do not inherit the existing account's Portal token, player name, rivals, Discord webhook or CSV export destination. Configure them separately after switching, only when needed.
+New independent stores start without credentials or rivals. Sharing uses the selected store’s settings. Edits affect everyone using it. Any separate settings and histories from earlier test builds remain in place and become available again when you switch back to your own store. Configure Discord and CSV destinations per account.
+
+Save a changed Portal token before uploading. Each token uses separate history. Restoring the original token restores access to its history. Exit uploads skip identical records already sent. Manual full uploads still include all best scores.
 
 !!! warning "Check before enabling external integrations"
     When scores are shared, the entire shared score store is used for statistics and external score output. Verify the Portal and Discord destinations, and choose a separate location for custom CSV export folders so another account's files are not overwritten. Shared OBS, local API and mobile viewer settings do not provide separate connections for each account.
@@ -67,12 +69,13 @@ These paths are relative to the application folder. `<account_id>` and `<store_i
 | File or folder | Contents |
 | --- | --- |
 | `accounts.json` | Account registration, shared score stores and last selected account |
-| `config.json` | Common settings, existing default-account settings and additional per-account settings (`_account_settings`) |
+| `config.json` | Common settings, existing default-account settings and additional account and store settings (`_account_settings`) |
 | `sdvx_helper.db` | Existing default score DB and default rival cache |
 | `accounts/<store_id>/sdvx_helper.db` | Additional own score store. Accounts sharing the store use the same file |
-| `accounts/<account_id>/rivals.db` | Additional account's rival data |
+| `accounts/<store_id>/rivals.db` | Rival cache for the store |
 | `out/` | Existing default output folder (including Portal upload history `uploaded_score.pkl`) |
-| `accounts/<account_id>/out/` | Additional account's Portal upload history and default CSV export |
+| `accounts/<account_id>/out/` | Default CSV export |
+| `accounts/<store_id>/out/` | Portal upload history, including separate subfolders after token changes |
 
 If you set a custom CSV export destination or image folder, some files are stored outside these locations. Image storage is independent of score DB sharing.
 

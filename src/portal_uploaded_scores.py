@@ -64,7 +64,7 @@ class ManageUploadedScores:
     """out/uploaded_score.pkl に送信済みスコアリストを永続化するクラス。"""
 
     def __init__(self, path: str | Path | None = None):
-        # Bind this manager to a single account's immutable storage path.
+        # Bind this manager to a single store and credential.
         self._path = Path(UPLOADED_SCORE_PATH if path is None else path).absolute()
         self.scores: List[OneUploadedScore] = []
         self._generation = None
@@ -136,6 +136,12 @@ class ManageUploadedScores:
                 logger.warning(f'uploaded_score.pkl 読み込み失敗:\n{traceback.format_exc()}')
                 self.scores = []
                 self._generation = None
+
+    def verified_snapshot(self):
+        """Do not mistake unreadable upload history for an empty store."""
+        with _HISTORY_LOCK:
+            self._read_locked()
+            return list(self.scores)
 
     def snapshot(self):
         """Read the current published snapshot, not a stale manager cache."""

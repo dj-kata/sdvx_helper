@@ -1225,7 +1225,8 @@ class ConfigDialog(QDialog):
                                 f"'{name}' は既に登録されています")
             return
         self.config.rivals.append({'name': name, 'url': url, 'enabled': True})
-        self.config.save_config()
+        if self.config.save_config() is False:
+            return
         self._rival_name_edit.clear()
         self._rival_url_edit.clear()
         self._rival_load_del_combo()
@@ -1241,7 +1242,8 @@ class ConfigDialog(QDialog):
         if not name:
             return
         self.config.rivals = [r for r in self.config.rivals if r['name'] != name]
-        self.config.save_config()
+        if self.config.save_config() is False:
+            return
         self._rival_load_del_combo()
         if self.rival_manager is not None:
             self.rival_manager.delete_cached_rival(name)
@@ -1357,7 +1359,8 @@ class ConfigDialog(QDialog):
 
         try:
             imported = load_uploaded_scores_from_path(uploaded_path)
-            mng = self.portal_manager._get_mng() if self.portal_manager else ManageUploadedScores()
+            mng = (self.portal_manager._get_mng() if self.portal_manager else
+                   ManageUploadedScores(self.config.portal_history))
             added = mng.merge_and_save(imported)
             QMessageBox.information(
                 self,
@@ -1398,8 +1401,11 @@ class ConfigDialog(QDialog):
                 return
         if not self._can_start_data_job():
             return
-        # トークンをワーカー実行前に反映（ダイアログを開いたまま変更した場合のため）
-        self.portal_manager.update_token(token)
+        if token != self.config.portal_token or token != self.portal_manager.token:
+            QMessageBox.warning(self, self.ui.message.warning_title,
+                                "送信前にPortal設定を保存してください。" if self.config.language == "ja"
+                                else "Save Portal settings before uploading.")
+            return
 
         player_name = self._portal_player_name_edit.text().strip() or 'NONAME'
         total_vf = self.result_database.get_total_vf()
@@ -1807,6 +1813,6 @@ class ConfigDialog(QDialog):
                                 else "Could not save settings.")
             return
         if self.portal_manager is not None:
-            self.portal_manager.update_token(self.config.portal_token)
+            self.portal_manager.update_token(self.config.portal_token, history_path=self.config.portal_history)
         logger.info("設定を保存しました")
         super().accept()

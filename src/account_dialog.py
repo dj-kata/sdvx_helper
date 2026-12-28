@@ -110,9 +110,9 @@ class _AccountEditor(QDialog, _Localized):
         form.addRow(t("スコア保存先", "Score storage"), self.store)
         layout.addWidget(self._label(t(
             "共有先のアカウントとはスコアの登録・編集・削除が相互に反映されます。"
-            "ライバル設定・画像保存先などは個別に管理されます。",
+            "ライバル情報・プレイヤー名・Portal認証情報と送信履歴も共有されます。",
             "Adding, editing or deleting scores affects all accounts using the same "
-            "store. Rival settings and image directories are independent."
+            "store. Rival data, player name, Portal credentials and upload history are also shared."
         )))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
                                    QDialogButtonBox.StandardButton.Cancel)

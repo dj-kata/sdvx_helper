@@ -1345,6 +1345,7 @@ class ScoreViewer(QMainWindow):
                 )
                 return
 
+            self._displayed_history = self.portal_manager._get_mng()
             entries = self.portal_manager.get_uploaded_scores(title, diff_enum)
             diff_str = str(diff_enum) if diff_enum else ''
             self._portal_label.setText(
@@ -1432,6 +1433,11 @@ class ScoreViewer(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
+                return
+
+            if ("_displayed_history" in vars(self) and
+                    self._displayed_history is not self.portal_manager._get_mng()):
+                self._show_portal_uploads(self._selected_title, self._selected_diff)
                 return
 
             # revision == -1 はリビジョン未記録: APIコールなしでローカルのみ削除

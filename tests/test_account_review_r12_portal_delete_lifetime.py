@@ -256,6 +256,7 @@ class PortalDeleteLifetimeTests(unittest.TestCase):
             env.http.post.side_effect = server
             manager_a.delete_score = Mock(wraps=manager_a.delete_score)
             self.manager = self.window.portal_manager = manager_a
+            self.window.config.portal_history = a_path
             self.window.accounts = accounts
             self.window.close = Mock()
             self.window.refresh_account_menu = Mock()

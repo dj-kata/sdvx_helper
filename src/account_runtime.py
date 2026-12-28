@@ -79,7 +79,7 @@ def check_store(path, *, personal=True, writable=False):
 
 def check_target(paths, *, writable=False):
     check_store(paths.score_db, writable=writable)
-    if paths.account.id != DEFAULT_ID:
+    if paths.account.store_id != DEFAULT_ID:
         check_store(paths.rival_db, personal=False, writable=writable)
     _ = paths.portal_history
 

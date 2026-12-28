@@ -78,8 +78,8 @@ class AccountPaths:
 
     @property
     def rival_db(self):
-        name = "sdvx_helper.db" if self.account.id == DEFAULT_ID else "rivals.db"
-        return self._checked_file(self._data_dir(self.account.id) / name)
+        name = "sdvx_helper.db" if self.account.store_id == DEFAULT_ID else "rivals.db"
+        return self._checked_file(self._data_dir(self.account.store_id) / name)
 
     @property
     def out_dir(self):
@@ -90,7 +90,13 @@ class AccountPaths:
 
     @property
     def portal_history(self):
-        return self._checked_file(self.out_dir / "uploaded_score.pkl")
+        return self.history_for("")
+
+    def history_for(self, folder):
+        if folder != "" and not re.fullmatch("[0-9a-f]{32}", folder):
+            raise AccountError("Invalid Portal history directory")
+        path = self._data_dir(self.account.store_id) / "out" / folder
+        return self._checked_file(path / "uploaded_score.pkl")
 
     def _checked_file(self, path):
         # Preserve default legacy paths, including user-managed symlinks.

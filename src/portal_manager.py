@@ -12,7 +12,7 @@ import pickle
 import sys
 import traceback
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from typing import TYPE_CHECKING, Optional
 
 try:
@@ -157,7 +157,7 @@ class PortalManager:
         self._history_path = Path(history_path).absolute() if history_path is not None else None
         self.master_db: list = []
         self._uploaded_scores_mng: Optional[ManageUploadedScores] = None
-        self._history_init_lock = Lock()
+        self._history_init_lock = RLock()
         self.last_upload_error: str = ''
         if _HMAC_KEY:
             logger.info('PortalManager initialized (HMAC key OK)')
@@ -194,8 +194,19 @@ class PortalManager:
                 self._uploaded_scores_mng = ManageUploadedScores(self._history_path)
             return self._uploaded_scores_mng
 
-    def update_token(self, token: str):
-        self.token = token
+    def update_token(self, token: str, *, history_path=None):
+        with self._history_init_lock:
+            if history_path is not None:
+                path = Path(history_path).absolute()
+                if path != self._history_path:
+                    self._history_path = path
+                    self._uploaded_scores_mng = None
+            self.token = token
+
+    def _request_context(self):
+        # Keep the response bound to the same history even after a settings edit.
+        with self._history_init_lock:
+            return self.token, self._get_mng()
 
     def is_alive(self) -> bool:
         """サーバが生きているか確認。トークン未設定時は False を返す。"""
@@ -207,7 +218,7 @@ class PortalManager:
             r = requests.get(PORTAL_URL + '/', timeout=5)
             return r.status_code == 200
         except Exception:
-            logger.warning(f'portal server unreachable:\n{traceback.format_exc()}')
+            logger.warning('portal server unreachable')
             return False
 
     def get_musiclist(self) -> bool:
@@ -235,7 +246,7 @@ class PortalManager:
             self._save_cache()
             return True
         except Exception:
-            logger.error(f'楽曲マスタ受信失敗:\n{traceback.format_exc()}')
+            logger.error('楽曲マスタ受信失敗')
             self.master_db = []
             return False
 
@@ -294,7 +305,7 @@ class PortalManager:
             logger.info(f'ポータルライバル取得完了: {len(normalized)} 人')
             return normalized
         except Exception:
-            logger.error(f'ポータルライバル取得失敗:\n{traceback.format_exc()}')
+            logger.error('ポータルライバル取得失敗')
             return {}
 
     def get_4th_diff_map(self) -> dict[tuple[str, int], str]:
@@ -387,7 +398,8 @@ class PortalManager:
             self.last_upload_error = 'requests library not installed'
             logger.warning('requests ライブラリが未インストールのためスキップ')
             return None
-        if not self.token:
+        token, mng = self._request_context()
+        if not token:
             self.last_upload_error = 'token not set'
             logger.info('トークン未設定のためスキップ')
             return None
@@ -481,6 +493,22 @@ class PortalManager:
             logger.info('全曲マッチング失敗、送信スキップ')
             return None
 
+        # Explicit "upload all" remains a full export. Automatic uploads
+        # skip exact records already accepted for this store and credential.
+        if not upload_all:
+            fields = ("music_id", "difficulty", "score", "exscore", "lamp")
+            try:
+                history = mng.verified_snapshot()
+                sent = {tuple(getattr(row, k, None) for k in fields) for row in history}
+            except Exception:
+                self.last_upload_error = 'history unavailable'
+                logger.warning('Portal history unavailable; automatic upload skipped')
+                return None
+            tmp = {k: row for k, row in tmp.items() if tuple(row[f] for f in fields) not in sent}
+            if not tmp:
+                self.last_upload_error = 'no updated result to upload'
+                return None
+
         # ── CSV 生成 ──────────────────────────────────────────────────────────
         lines = [f'{player_name},{volforce}']
         for dat in tmp.values():
@@ -515,19 +543,17 @@ class PortalManager:
 
         # ── ポータルへ送信 ────────────────────────────────────────────────────
         try:
-            header = {'X-Auth-Token': self.token}
+            header = {'X-Auth-Token': token}
             url    = PORTAL_URL + '/api/v1/import/scores'
             files = {'regist_score': (csv_path, file_binary)}
             res   = requests.post(url, files=files, headers=header, timeout=10)
             logger.info(f'portal upload: status={res.status_code}')
-            logger.debug(f'portal response: {res.text[:200]}')
 
             # 成功時: リビジョン番号を送信済みスコアリストに記録
             if res.status_code == 200:
                 try:
                     revision = res.json().get('revision', -1)
-                    logger.info(f'portal revision: {revision}')
-                    mng = self._get_mng()
+                    logger.info('Portal upload accepted')
                     mng.append_and_save([
                         OneUploadedScore(
                             revision=revision,
@@ -548,7 +574,7 @@ class PortalManager:
             return res
         except Exception:
             self.last_upload_error = 'portal upload request failed'
-            logger.error(f'portal upload 失敗:\n{traceback.format_exc()}')
+            logger.error('portal upload 失敗')
             return None
 
     def get_uploaded_scores(self, title: str, diff: difficulty) -> list:
@@ -579,7 +605,8 @@ class PortalManager:
         if not _REQUESTS_AVAILABLE:
             logger.warning('requests ライブラリが未インストールのためスキップ')
             return None
-        if not self.token:
+        token, mng = self._request_context()
+        if not token:
             logger.info('トークン未設定のためスキップ')
             return None
 
@@ -611,12 +638,12 @@ class PortalManager:
             url   = PORTAL_URL + '/api/v1/import/modify'
             files = {'modify': (csv_path, file_binary)}
             res = requests.post(url, files=files,
-                                headers={'X-Auth-Token': self.token}, timeout=5,
+                                headers={'X-Auth-Token': token}, timeout=5,
                                 allow_redirects=False)
             logger.info(f'portal delete: status={res.status_code}')
             if res.status_code == 200:
                 try:
-                    self._get_mng().delete_and_save(revision, music_id, cdiff)
+                    mng.delete_and_save(revision, music_id, cdiff)
                     res.portal_history_saved = True
                 except Exception:
                     # The remote outcome is known. Keep the history and return
@@ -626,5 +653,5 @@ class PortalManager:
 
             return res
         except Exception:
-            logger.error(f'portal delete 失敗:\n{traceback.format_exc()}')
+            logger.error('portal delete 失敗')
             return None

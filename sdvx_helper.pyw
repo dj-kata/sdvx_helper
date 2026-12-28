@@ -140,7 +140,7 @@ class MainWindow(MainWindowUI):
 
         # Portal連携マネージャー
         self.portal_manager = PortalManager(token=self.config.portal_token,
-                                           history_path=self._account_paths.portal_history)
+                                           history_path=self.config.portal_history)
         self.portal_manager.load_cache()   # 前回キャッシュを即時反映
         self.result_database.portal_manager = self.portal_manager # ResultDatabaseにPortalManagerを連携
         self.result_database.broadcast_vf_data()   # マスタ反映後のデータを配信
@@ -160,7 +160,7 @@ class MainWindow(MainWindowUI):
         # ライバルマネージャー（Portal取得も同時に行う）
         self.rival_manager = RivalManager(
             parent=self, db_path=self._account_paths.rival_db,
-            legacy_cache_path=RivalManager.CACHE_PATH if self.config.account_id == DEFAULT_ID else None,
+            legacy_cache_path=RivalManager.CACHE_PATH if self.config.store_id == DEFAULT_ID else None,
         )
         self.rival_manager.storage_recovery_failed.connect(
             self._on_rival_storage_recovery_failed, Qt.QueuedConnection,
@@ -2259,10 +2259,7 @@ class MainWindow(MainWindowUI):
         def reload_bound_config():
             self.config.load_config()
             self.obs_manager.set_config(self.config)
-            # A manual upload from the settings dialog may have temporarily
-            # supplied a different token. Automatic exit upload uses the
-            # persisted, bound account only, never that temporary credential.
-            self.portal_manager.update_token(self.config.portal_token)
+            self.portal_manager.update_token(self.config.portal_token, history_path=self.config.portal_history)
         config_ok = attempt(reload_bound_config) is not False
         if config_ok:
             attempt(lambda: self._execute_obs_triggers('app_end'))

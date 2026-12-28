@@ -33,7 +33,7 @@ class PortalExitOutcome:
 
 _NO_ELIGIBLE = {"no updated result to upload", "no score data", "no result today"}
 _NOT_SUBMITTED = {
-    "requests library not installed", "token not set", "start_time not set",
+    "requests library not installed", "token not set", "start_time not set", "history unavailable",
     "HMAC key not set", "musiclist fetch failed", "all songs failed to match portal DB",
 }
 
