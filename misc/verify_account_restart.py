@@ -199,6 +199,13 @@ def sessions(work, cmd):
                         raise
                 else:
                     assert handles.wait(2, proc) == 0 and handles.clean_exit(proc)
+    # A stale file can survive interpreter shutdown. Require the same
+    # non-forcing acquisition as a manual start from a different process.
+    from PySide6.QtCore import QLockFile
+    probe = QLockFile(str(work / LOCK))
+    probe.setStaleLockTime(0)
+    assert probe.tryLock(0), "session lock still owned after normal exit"
+    probe.unlock()
     assert not (work / LOCK).exists()
 
 
