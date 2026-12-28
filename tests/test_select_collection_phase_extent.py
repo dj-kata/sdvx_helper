@@ -128,5 +128,33 @@ class EdgeExtent(unittest.TestCase):
         self.assertNotIn("above", w.down_phase_edges)
 
 
+    def test_exact_repeat_preserves_first_pose_for_following_basis_attenuation(self):
+        for mirror in (False, True):
+            with self.subTest(mirror=mirror):
+                # Motion exposes a previously masked edge in the *basis*
+                # acquisition. A wider intermediate mask is held once
+                # exactly before scrolling onward. The repeat must not
+                # create a second witness or change the first pose identity.
+                raw = generated.strip(700, 850)
+                rows = []
+                for i in range(4):
+                    title = raw[:, 1+20*i:403+20*i].copy()
+                    title[:, -(2 if i == 2 else 1):] = 0
+                    if mirror:
+                        title = title[:, ::-1].copy()
+                    rows.append(replace(self.fixture.base, title=title))
+                side, shift = ("left", -20) if mirror else ("right", 20)
+                self.assertEqual(rows[2].phase_alignment(rows[3], shift),
+                                 (True, ({side: 2}, {})))
+                route, ob = self.setup_route("above", rows[0])
+                w = route._arrow_witness
+                for seq, row in enumerate((rows[1], rows[2], rows[2], rows[3]), 2):
+                    self.assertEqual(self.feed(route, ob(row), seq, 1+.08*seq, True),
+                                     "destination")
+                    self.assertIsNone(w.conflict)
+                samples = w.down_phase_edges["above"][4][side]
+                self.assertEqual(samples, ((1.24, 2), (1.0, 1)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -520,7 +520,7 @@ class Route:
             # Gaps, reversals or unmeasurable/nonidentical local motion must
             # not carry a prior transient edge exemption into a new chain.
             exact = pinned and (basis.title == row.title).all()
-            no_edges = ({}, {}, {}, None, {})
+            no_edges = ({}, {}, {}, None, {}, None)
             stored = previous_edges.get(name, no_edges)
             edge_move = stored[3]
             # Exact repeats may display the same endpoint indefinitely, but
@@ -533,6 +533,12 @@ class Route:
             current_edges = dict(prior_edges[1]) if exact else {}
             edge_move = prior_edges[3]
             edge_samples = dict(prior_edges[4])
+            # An exact repeated publication retains the identity of its
+            # first observed pose for corroboration, independently of the
+            # freshness timestamps used to follow new camera observations.
+            basis_pose = (prior_edges[5] if prior_edges[5] is not None
+                          else previous_at if linked else w.at)
+            pose = basis_pose if exact else at
 
             def merge_edges(dest, evidence):
                 for side, extent in evidence.items():
@@ -552,8 +558,7 @@ class Route:
                     if not linked or (basis.title == source.title).all():
                         merge_edges(source_edges, before)
                     current_edges = dict(after)
-                    for endpoint, endpoint_at in ((before, previous_at if linked else w.at),
-                                                    (after, at)):
+                    for endpoint, endpoint_at in ((before, basis_pose), (after, pose)):
                         for side, extent in endpoint.items():
                             # Evidence is a measured width at a particular
                             # physical pane endpoint, not a count of side
@@ -610,7 +615,7 @@ class Route:
             if not linked or coherent or exact:
                 edges[name] = (source_edges, current_edges, known_edges,
                                (direction, at) if coherent else edge_move,
-                               edge_samples)
+                               edge_samples, pose)
             if not linked:
                 continue
             if coherent:
