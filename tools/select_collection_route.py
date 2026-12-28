@@ -210,6 +210,9 @@ class _ArrowWitness:
     down_phase_rows: dict | None = None
     down_phase_uncertain: dict | None = None
     down_phase_direction: dict | None = None
+    # Mask evidence is transient, role-local, and tied to exact endpoint
+    # observations in the uninterrupted mapped row history.
+    down_phase_edges: dict | None = None
     # A measured, internally inconsistent interval is negative evidence
     # for this mapped role for the entire arrow. It survives a gap, pinned
     # repetition or a later coherent interval, unlike positive phase history.
@@ -456,6 +459,7 @@ class Route:
 
     def _clear_down_phase(self, w):
         w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = w.down_phase_direction = None
+        w.down_phase_edges = None
 
     def _down_phase_veto(self, w, rows, j, current, above, below, *, sequence, at, phase_candidates):
         """Treat a partial same-art title overlap as a hypothesis, not a permit.
@@ -470,6 +474,7 @@ class Route:
         previous_rows, previous_at = w.down_phase_rows, w.down_phase_at
         previous_uncertain = w.down_phase_uncertain or {}
         previous_direction = w.down_phase_direction or {}
+        previous_edges = w.down_phase_edges or {}
         self._clear_down_phase(w)
         for name in phase_candidates:
             rows[name] = j.pairs[name]["text"] = "contradiction"
@@ -482,7 +487,7 @@ class Route:
             "below": (w.source.adjacent_two_below, below),
         }
         from tools.select_collection_capture import RowEvidence
-        latest, uncertain, directions = {}, {}, {}
+        latest, uncertain, directions, edges = {}, {}, {}, {}
         fresh = previous_rows is not None and 0 < at-previous_at <= .35
         for name, (source, row) in pairs.items():
             if not isinstance(source, RowEvidence) or not source.same_art(row):
@@ -492,47 +497,108 @@ class Route:
                     sequence=sequence, at=at, from_at=from_at))
                 j.pairs[name]["phase_history_break"] = dict(w.down_phase_breaks[name])
 
-            def source_residual():
-                # The reference is retained for negative evidence even
-                # across a local interval with no identifiable translation.
-                shift = source.phase_motion(row)
-                return bool(shift and not source.phase_interior_agrees(row, shift))
-
             if name in w.down_phase_breaks:
                 retain_break(w.at)
                 continue
             latest[name] = row
             old = previous_rows.get(name) if fresh else None
             linked = isinstance(old, RowEvidence) and old.same_art(row)
+            previous_move = previous_direction.get(name) if linked else None
+            # Stationary publications do not renew a prior movement's
+            # freshness. Keep only recent observed direction.
+            prior = (previous_move[0] if previous_move is not None
+                     and 0 < at-previous_move[1] <= .35 else None)
             # Check every measurable interval, not just frames that already
             # contradict the source. The source itself is a negative-only
             # comparison when no recent mapped row is available.
             basis = old if linked else source
             pinned = basis.same_position(row)
             movement = None if pinned else basis.phase_motion(row)
-            agrees = bool(movement and basis.phase_interior_agrees(row, movement))
-            if movement and not agrees:
-                retain_break(previous_at if linked else w.at)
-                # No positive history from this interval can weaken a
-                # later recognizable contradiction. Ambiguous observations
-                # remain ambiguous; do not latch a hard conflict by fiat.
-                continue
+            direction = (1 if movement > 0 else -1) if movement else None
+            coherent = linked and direction is not None and prior in (None, direction)
+            # Only exact repeated masks may retain endpoint mask evidence.
+            # Gaps, reversals or unmeasurable/nonidentical local motion must
+            # not carry a prior transient edge exemption into a new chain.
+            exact = pinned and (basis.title == row.title).all()
+            no_edges = ({}, {}, {}, None, {})
+            stored = previous_edges.get(name, no_edges)
+            edge_move = stored[3]
+            # Exact repeats may display the same endpoint indefinitely, but
+            # do not renew its last movement for a subsequent new shift.
+            fresh_direction = (edge_move is None or
+                               (edge_move[0] == direction and 0 < at-edge_move[1] <= .35))
+            prior_edges = (stored if linked and (exact or coherent and fresh_direction)
+                           else no_edges)
+            source_edges, _, known_edges = (dict(part) for part in prior_edges[:3])
+            current_edges = dict(prior_edges[1]) if exact else {}
+            edge_move = prior_edges[3]
+            edge_samples = dict(prior_edges[4])
+
+            def merge_edges(dest, evidence):
+                for side, extent in evidence.items():
+                    dest[side] = max(dest.get(side, 0), extent)
+
+            agrees = False
+            if movement:
+                agrees, (before, after) = basis.phase_alignment(
+                    row, movement, known_edges=known_edges)
+                if not agrees:
+                    retain_break(previous_at if linked else w.at)
+                    # No positive history from this interval can weaken a
+                    # later recognizable contradiction. Ambiguity alone is
+                    # not a hard conflict.
+                    continue
+                if not linked or coherent:
+                    if not linked or (basis.title == source.title).all():
+                        merge_edges(source_edges, before)
+                    current_edges = dict(after)
+                    for side in before.keys() | after.keys():
+                        # At most one corroborating interval per side;
+                        # stationary repeats cannot manufacture a mask.
+                        edge_samples[side] = edge_samples.get(side, 0) + 1
+                    # A disconnected residual can extend an exact endpoint
+                    # witness through a partially visible edge, but cannot
+                    # ratchet the reusable footprint farther into the glyphs.
+                    # Expand the footprint only via independent boundary
+                    # evidence with no historical allowance.
+                    if known_edges and any(
+                            extent > known_edges.get(side, 0)
+                            for evidence in (before, after)
+                            for side, extent in evidence.items()):
+                        clear, (base_before, base_after) = basis.phase_alignment(row, movement)
+                        if clear:
+                            merge_edges(known_edges, base_before)
+                            merge_edges(known_edges, base_after)
+                    else:
+                        merge_edges(known_edges, before)
+                        merge_edges(known_edges, after)
+
+            def source_residual():
+                # Negative-only source comparison. An edge residual is
+                # exempt when actual attenuation was witnessed for the
+                # exact source/current masks in this uninterrupted history.
+                shift = source.phase_motion(row)
+                # A single newly attenuated edge could be the first glyph
+                # of a different title. Only transport endpoint evidence
+                # after another actual interval corroborated that side.
+                attested = tuple({side: extent for side, extent in endpoint.items()
+                                  if edge_samples.get(side, 0) >= 2}
+                                 for endpoint in (source_edges, current_edges))
+                return bool(shift and not source.phase_alignment(
+                    row, shift, endpoint_edges=attested)[0])
+
             if linked and not pinned and not movement and source_residual():
                 # A same-phase glyph substitution may produce no local
-                # displacement at all. If independently alignable with the
-                # retained source, its internal residual is still evidence.
+                # displacement at all, but an independent source alignment
+                # can still establish the residual.
                 retain_break(w.at)
                 continue
+            if not linked or coherent or exact:
+                edges[name] = (source_edges, current_edges, known_edges,
+                               (direction, at) if coherent else edge_move,
+                               edge_samples)
             if not linked:
                 continue
-            previous_move = previous_direction.get(name)
-            # Stationary publications do not renew a prior movement's
-            # freshness. Keep only recent observed direction; a long
-            # pause cannot be used later to support a new phase hypothesis.
-            prior = (previous_move[0] if previous_move is not None
-                     and 0 < at-previous_move[1] <= .35 else None)
-            direction = (1 if movement > 0 else -1) if movement else None
-            coherent = direction is not None and prior in (None, direction)
             if coherent:
                 directions[name] = (direction, at)
             elif pinned and prior is not None:
@@ -567,6 +633,7 @@ class Route:
             uncertain[name] = row
         w.down_phase_rows, w.down_phase_at = latest, at
         w.down_phase_uncertain, w.down_phase_direction = uncertain, directions
+        w.down_phase_edges = edges
 
     def prepare_down_arrival(self, ob, *, generation, sequence, at, after, passive=False):
         """Classify once against the final operation source, before pinning.

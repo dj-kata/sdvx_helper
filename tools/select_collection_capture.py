@@ -532,56 +532,128 @@ class RowEvidence:
         return translation(self.title, current.title)
 
     def phase_interior_agrees(self, current, displacement):
-        """A measured shift is not evidence that the glyphs are unchanged.
+        """A measured shift is not evidence that the glyphs are unchanged."""
+        return self.phase_alignment(current, displacement)[0]
 
-        Test the aligned overlap. An entering/leaving or masked edge can
-        leave a strong residual connected to the overlap boundary. A
-        clipped pane may also have different blank edge margins; compare
-        the intersection of both visible ink extents in that case. Neither
-        an arbitrary fixed border nor missing words in complete titles
-        are exemptions.
-        This is only a veto on downgrading a contradiction, never an
-        alternative positive title match.
+    def phase_alignment(self, current, displacement, *, known_edges=None,
+                        endpoint_edges=None):
+        """Return veto-only agreement and actual edge attenuation witnesses.
+
+        Residuals are measured in the signed aligned overlap. An entering or
+        leaving edge can be masked; only attenuation at a physical pane edge
+        can establish reusable evidence, never a changed interior word.
+        For an independently verified phase chain, endpoint_edges describes
+        the two *particular* observations, and known_edges bounds a possible
+        disconnected mask residual in a subsequent clipped interval. Neither
+        of these is positive title identity or permission to save or move.
         """
+        empty = ({}, {})
         if not self.same_art(current) or not displacement:
-            return False
+            return False, empty
         a, b = self.title, current.title
         if a.shape != b.shape or abs(displacement) >= a.shape[1]:
-            return False
+            return False, empty
+        width = a.shape[1]
+        offsets = (max(displacement, 0), max(-displacement, 0))
         if displacement > 0:
             a, b = a[:, displacement:], b[:, :-displacement]
         else:
             a, b = a[:, :displacement], b[:, -displacement:]
-        delta = np.abs(a-b)
-        # Use the same strong-ink/strong-residual distinction as the
-        # translation estimator, without its aggregate-error allowance.
+        signed = a-b
+        delta = np.abs(signed)
         residual = (delta > 20).any(axis=0)
+        columns = len(residual)
+        observed = ({}, {})
+        known_edges = known_edges or {}
+        endpoint_edges = endpoint_edges or empty
+
+        def edge_view(side):
+            # Exactly one of the aligned endpoints touches each physical
+            # boundary. Its attenuation is the only reusable mask evidence.
+            index = (0 if offsets[0] == 0 else 1) if side == "left" else (
+                0 if offsets[0] + columns == width else 1)
+            direction = 1 if side == "left" else -1
+            # Positive differences mean after (b) has smaller ink.
+            sign = -1 if index == 0 else 1
+            values = signed[:, ::direction] * sign
+            low = (a if index == 0 else b)[:, ::direction]
+            return index, direction, values, low
+
+        def remove_witnessed(side):
+            index, direction, values, _ = edge_view(side)
+            bound = min(columns, endpoint_edges[index].get(side, 0))
+            if bound > 0 and not (values[:, :bound] < -20).any():
+                residual[::direction][:bound] = False
+
+        # An endpoint-specific witness can explain a residual even when
+        # neither endpoint looks clipped; a mixed gain/loss is still a veto.
+        for side in ("left", "right"):
+            remove_witnessed(side)
         if not (_may_scroll(self.title) or _may_scroll(current.title)):
-            return not bool(residual.any())
+            return not bool(residual.any()), observed
         clean = np.flatnonzero(~residual)
         if not len(clean):
-            return False
-        signed = a-b
-        # Masking attenuates the same ink. Mixed strong gains and losses
-        # along one boundary are not evidence of a simple display mask.
-        for lo, hi in ((0, clean[0]), (clean[-1]+1, len(residual))):
-            edge = signed[:, lo:hi]
-            if not ((edge > 20).any() and (edge < -20).any()):
-                residual[lo:hi] = False
+            return False, observed
+
+        for side in ("left", "right"):
+            index, direction, values, low = edge_view(side)
+            edge_residual = residual[::direction]
+            high = (b if index == 0 else a)[:, ::direction]
+            bound = min(columns, known_edges.get(side, 0))
+            intact = ((low > 20) & (high > 20) & (np.abs(values) <= 20)).any(axis=0)
+            while True:
+                positions = np.flatnonzero(edge_residual)
+                if not len(positions):
+                    break
+                start = int(positions[0])
+                end = start+1
+                while end < columns and edge_residual[end]:
+                    end += 1
+                # Detached parts of a mask may have blank columns between
+                # them, but never cross independently aligned intact ink.
+                if start and (not bound or intact[:start].any()):
+                    break
+                region = values[:, start:end]
+                one_sided = not (region < -20).any()
+                mixed = (region > 20).any() and not one_sided
+                partial_extension = all(
+                    ((values[:, col] > 20) & (low[:, col] > 20)).any()
+                    for col in range(max(bound, start), end))
+                if start == 0 and not mixed:
+                    # Direct boundary-connected attenuation is itself
+                    # visible evidence; a prior observation with blank
+                    # glyph columns may have underestimated its width.
+                    edge_residual[start:end] = False
+                    if one_sided:
+                        observed[index][side] = end
+                    if not (bound and one_sided):
+                        break
+                    bound = max(bound, end)
+                    continue
+                if start and bound:
+                    # The first strong residual must begin in the observed
+                    # footprint; any extension is a partially visible edge
+                    # transition, not entire newly erased glyphs. Do not
+                    # fall back to broader shared-margin ambiguity here.
+                    if start >= bound or not (one_sided and partial_extension):
+                        return False, empty
+                    edge_residual[start:end] = False
+                    observed[index][side] = max(observed[index].get(side, 0), end)
+                    continue
+                break
+
         ax = np.flatnonzero((a > 20).any(axis=0))
         bx = np.flatnonzero((b > 20).any(axis=0))
         if not len(ax) or not len(bx):
-            return False
+            return False, empty
         left, right = max(ax[0], bx[0]), min(ax[-1], bx[-1])
         if left > right:
-            return False
-        # Excuse only one-sided edge margins. Do not trim an internal
-        # mismatch using the *matching* glyphs to define the extent.
-        # Boundary-connected residuals were discarded above, since
-        # masking can cut through a glyph at the overlap edge.
+            return False, empty
+        # Keep the previous one-sided margin ambiguity, but do not mint an
+        # edge witness from a detached missing word in a broad blank margin.
         residual[:left] = False
         residual[right+1:] = False
-        return not bool(residual.any())
+        return (False, empty) if residual.any() else (True, observed)
 
     def compare_row(self, current, *, tracked=False, details=None, phase_candidate=None):
         """Three-way comparison: same row, independent conflict, or unknown.
