@@ -147,6 +147,10 @@ jobs:
           uv run --isolated --locked --python 3.12 python -B -m misc.release_windows verify --archive $archive --smoke
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PACKAGE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Windows account restart (source and normal ZIP)
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: uv run --isolated --locked --python 3.12 python -B -m misc.verify_account_restart "$env:PACKAGE_ARCHIVE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: artifact
         if: >-

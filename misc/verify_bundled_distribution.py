@@ -230,6 +230,12 @@ def smoke(zip_path, unrelated=False, cleanup_case=None):
                     time.sleep(.25)
             log = work / "log/sdvx_helper.log"
             text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+            if not connected:
+                stages = work / "log/startup.log"
+                if stages.exists():
+                    for line in stages.read_text("ascii").splitlines():
+                        if re.fullmatch(r"[0-9. ]+ [a-z-]+", line):
+                            print("Startup phase", line)
             assert connected, f"normal executable did not expose play endpoint (unrelated_cwd={unrelated}, exit={proc.poll()})"
             assert f"[bundled] loaded SHA-256={BUNDLED_PROFILE_SHA256}" in text
             if account_fixture:
