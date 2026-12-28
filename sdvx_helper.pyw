@@ -10,6 +10,7 @@ if __name__ == "__main__":
     account_restart.trace("entry")
     _resume_digest = account_restart.dispatch(sys.argv[1:])
     if _resume_digest:
+        _resume_ticket = sys.argv[2]
         del sys.argv[1:]
 
 import base64
@@ -2376,7 +2377,10 @@ def main():
     _account_session_lock = account_restart.session_lock()
     if not _account_session_lock.tryLock(0):
         account_restart.trace("lock-busy")
-        if not _resume_digest:
+        if _resume_digest:
+            outcome = "busy" if account_restart.lock_contended(_account_session_lock) else "failed"
+            account_restart.report_startup(_resume_ticket, outcome)
+        else:
             QMessageBox.warning(None, "SDVX Helper", "アプリの別プロセスを終了してください。 / Close the other application instance.")
         return
     account_restart.trace("locked")
@@ -2389,19 +2393,25 @@ def main():
             logger.info("同梱値と一致する旧Portalファイルを削除しました")
         account_restart.trace("initializing")
         window = MainWindow(accounts)
+        icon_path = Path('src/icon.ico')
+        if icon_path.exists():
+            window.setWindowIcon(QIcon(str(icon_path)))
+        window.show()
+        if not window.isVisible():
+            raise AccountError("Main window not visible")
     except Exception as exc:
         account_restart.trace("init-failed")
         logger.error("Account startup failed: %s", type(exc).__name__)
+        if _resume_digest:
+            account_restart.report_startup(_resume_ticket, "failed")
+            return
         QMessageBox.critical(None, "SDVX Helper",
                              "起動できません。登録・設定・DBを確認し手動で起動してください。保存済みの選択は変更しません。 / "
                              "Startup failed. Check the registry, settings and DB, then start manually. Saved selection retained.")
         return
-    icon_path = Path('src/icon.ico')
-    if icon_path.exists():
-        window.setWindowIcon(QIcon(str(icon_path)))
-    window.show()
-
     account_restart.trace("shown")
+    if _resume_digest:
+        account_restart.report_startup(_resume_ticket, "shown")
     code = app.exec()
     if window._restart is not None:
         try:

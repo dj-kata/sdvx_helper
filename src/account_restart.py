@@ -22,6 +22,7 @@ LOCK = ".sdvx-account-session.lock"
 START = time.monotonic()
 PREPARE_SECONDS = 120
 EXIT_SECONDS = 35
+STARTUP_SECONDS = 60
 
 
 def trace(stage):
@@ -59,6 +60,11 @@ def session_lock():
     lock = QLockFile(str(Path(LOCK).absolute()))
     lock.setStaleLockTime(0)
     return lock
+
+
+def lock_contended(lock):
+    from PySide6.QtCore import QLockFile
+    return lock.error() == QLockFile.LockError.LockFailedError
 
 
 def fingerprint(data):
@@ -168,11 +174,25 @@ class Restart:
                 h.signal(self.cancel)
 
 
-def notify_failure():
+class ManualRace(OSError):
+    """Another session owns the account lock."""
+
+
+def report_startup(ticket, outcome):
+    # The waiter owns recovery UI even on timeout. A slow session can still
+    # finish normally after the waiter has closed its event handles.
+    try:
+        with Handles() as h:
+            h.signal(h.event(ticket, outcome))
+    except OSError:
+        trace("startup-listener-gone")
+
+
+def notify_failure(message=None):
     trace("manual-recovery")
     # Bounded even on an unattended desktop. The committed choice stays put.
     ctypes.windll.user32.MessageBoxTimeoutW(
-        None, "自動再起動を中止しました。起動中のアプリと保存済みの選択を確認し、必要なら手動起動してください。\n"
+        None, message or "自動再起動を中止しました。起動中のアプリと保存済みの選択を確認し、必要なら手動起動してください。\n"
         "Automatic restart stopped. Check running instances and the saved selection. "
         "Start manually if needed.", "SDVX Helper", 0x30, 0, 15000)
 
@@ -196,8 +216,10 @@ def _wait(h, key, digest, pid, created, deadline):
     trace("old-exited")
     lock = session_lock()
     if not lock.tryLock(0):
+        if not lock_contended(lock):
+            raise OSError("Session lock unavailable")
         trace("manual-race")
-        raise OSError("Session already owned")
+        raise ManualRace("Session already owned")
     try:
         if fingerprint(Path("accounts.json").read_bytes()) != digest:
             raise OSError("Selection changed")
@@ -208,11 +230,36 @@ def _wait(h, key, digest, pid, created, deadline):
     ticket = uuid4().hex
     permit = h.event(ticket, "permit", True)
     claimed = h.event(ticket, "claimed", True)
+    outcomes = [h.event(ticket, name, True) for name in ("shown", "busy", "failed")]
     h.signal(permit)
     trace("launch")
-    spawn(RESUME, ticket, digest, str(time.monotonic() + 20))
-    if h.wait(20, claimed) != 0:
+    child = spawn(RESUME, ticket, digest, str(time.monotonic() + 20))
+    # Borrow CPython Popen's Windows process handle. Keep child alive for
+    # both waits; never reopen a potentially recycled PID or join a running UI.
+    proc = child._handle
+    claim = h.wait(20, claimed, proc)
+    if claim is None:
+        trace("claim-timeout")
         raise TimeoutError
+    if claim == 1:
+        trace("exit-before-claim")
+        raise OSError("Child exited before claim")
+    trace("waiter-claimed")
+    # Events precede the process so that an outcome signalled immediately
+    # before exit wins if both are ready when the waiter is scheduled.
+    result = h.wait(STARTUP_SECONDS, *outcomes, proc)
+    if result is None:
+        trace("startup-timeout")
+        raise TimeoutError
+    if result == 1:
+        trace("manual-race")
+        raise ManualRace("Session already owned")
+    if result == 2:
+        trace("startup-failed")
+        raise OSError("Application initialization failed")
+    if result == 3:
+        trace("exit-before-shown")
+        raise OSError("Child exited before startup completed")
     trace("waiter-done")
     return True
 
@@ -239,6 +286,14 @@ def dispatch(args):
             h.signal(h.event(key, "claimed"))
             trace("resume")
             return digest
+    except ManualRace:
+        # The winning manual session provides the UI.
+        raise SystemExit(0) from None
+    except TimeoutError:
+        if waiting:
+            notify_failure("自動再起動の完了を確認できません。起動中のアプリを確認してください。\n"
+                           "Restart not confirmed. Check for a running application before starting manually.")
+        raise SystemExit(1) from None
     except Exception:
         trace("handoff-rejected")
         if waiting and sys.platform == "win32":

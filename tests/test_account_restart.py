@@ -43,11 +43,44 @@ class RestartTests(unittest.TestCase):
             self.lock.unlock.assert_called_once()
             self.assertEqual(args[0], ar.RESUME)
             self.assertEqual(self.h.wait.call_count, 2)
+            return NS(_handle="child")
         self.spawn.side_effect = assert_released
-        self.assertTrue(self.waiter(1, 0, 0))
+        self.assertTrue(self.waiter(1, 0, 0, 0))
+        self.h.wait.assert_called_with(ar.STARTUP_SECONDS, "shown", "busy", "failed", "child")
         self.h.clean_exit.assert_called_once_with("old")
         self.spawn.assert_called_once()
         self.assertEqual(Accounts(self.registry.path).active_id, self.other.id)
+
+    def test_exit_after_claim_before_window_is_failure(self):
+        self.choice.save()
+        self.spawn.return_value._handle = "new-process"
+        with self.assertRaisesRegex(OSError, "before startup"):
+            self.waiter(1, 0, 0, 3)
+        self.spawn.assert_called_once()
+        self.assertEqual(Accounts(self.registry.path).active_id, self.other.id)
+
+    def test_startup_outcomes_no_kill_retry_or_rollback(self):
+        self.choice.save()
+        for waits, error in [((1,), OSError), ((0, None), TimeoutError),
+                             ((0, 1), ar.ManualRace), ((0, 2), OSError)]:
+            with self.subTest(waits=waits), self.assertRaises(error):
+                self.waiter(1, 0, *waits)
+            self.spawn.assert_called_once()
+            self.spawn.return_value.kill.assert_not_called()
+            self.spawn.return_value.terminate.assert_not_called()
+            self.spawn.reset_mock()
+            self.assertEqual(Accounts(self.registry.path).active_id, self.other.id)
+
+    def test_waiter_owns_failure_notification(self):
+        args = [ar.WAIT, "a"*32, "b"*64, "1", "2", str(ar.time.monotonic()+40)]
+        with patch.object(ar, "Handles"), patch.object(ar.sys, "platform", "win32"), \
+                patch.object(ar, "notify_failure") as notify, patch.object(ar, "_wait") as wait:
+            for failure in (ar.ManualRace, OSError, TimeoutError):
+                wait.side_effect = failure
+                with self.assertRaises(SystemExit):
+                    ar.dispatch(args)
+                self.assertEqual(notify.call_count, int(failure != ar.ManualRace))
+                notify.reset_mock()
 
     def test_pid_reuse_is_rejected_before_ready(self):
         self.h.process.return_value = ("different", 79)
@@ -241,7 +274,9 @@ class RestartTests(unittest.TestCase):
 
         source = Path("sdvx_helper.pyw").read_text(encoding="utf-8")
         fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
-        scope = dict(sys=sys, account_restart=ar, Accounts=Accounts, AccountError=AccountError,
+        report = self.enterContext(patch.object(ar, "report_startup"))
+        self.enterContext(patch.object(ar, "lock_contended", return_value=True))
+        scope = dict(sys=sys, account_restart=ar, _resume_ticket="ticket", Path=Path, Accounts=Accounts, AccountError=AccountError,
                      logger=logging.getLogger(__name__), QApplication=Mock(), QMessageBox=Mock(),
                      MainWindow=Mock(side_effect=OSError), cleanup_legacy_portal_file=Mock(return_value=False),
                      _resume_digest=ar.fingerprint(self.choice.serialized()))
@@ -255,9 +290,12 @@ class RestartTests(unittest.TestCase):
             self.lock.tryLock.return_value = False
             scope["main"]()
             scope["MainWindow"].assert_not_called()
+            report.assert_called_with("ticket", "busy")
             self.lock.tryLock.return_value = True
             scope["main"]()
             scope["MainWindow"].assert_called_once()
+            report.assert_called_with("ticket", "failed")
+            scope["QMessageBox"].critical.assert_not_called()
             self.assertEqual(Accounts().active_id, self.other.id)
             self.spawn.assert_not_called()
 
@@ -292,6 +330,31 @@ class RestartTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Windows process handles and Qt lock")
 class WindowsHandoffTests(unittest.TestCase):
+    def test_real_exit_during_startup(self):
+        import subprocess
+        root = str(Path.cwd())
+        for code in ("import os; os._exit(7)", "import nonexistent_sdvx_module"):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as work, \
+                    contextlib.chdir(work), ar.Handles() as h:
+                registry = Accounts()
+                registry.save()
+                key = ar.uuid4().hex
+                for name in ("ready", "cancel", "go"):
+                    h.event(key, name, True)
+                h.signal(h.event(key, "go"))
+                with subprocess.Popen([sys.executable, "-c", "pass"]) as old:
+                    _, created = h.process(old.pid)
+                    old.wait(timeout=10)
+                    def launch(*args):
+                        script = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                                  "from src import account_restart as ar; ar.dispatch(sys.argv[1:]); " + code)
+                        return subprocess.Popen([sys.executable, "-c", script, root, *args],
+                                                stderr=subprocess.DEVNULL)
+                    with patch.object(ar, "spawn", side_effect=launch), self.assertRaisesRegex(
+                            OSError, "before startup"):
+                        ar._wait(h, key, ar.fingerprint(registry.serialized()), old.pid, created,
+                                 ar.time.monotonic()+30)
+
     def test_blocked_exit_crash_and_racing_owner(self):
         import subprocess
         for scenario in ("timeout", "crash", "race"):

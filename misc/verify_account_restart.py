@@ -189,6 +189,9 @@ def sessions(work, cmd):
     assert stages.count("shown") == 5 and stages.count("launch") == stages.count("waiter-done") == 4
     assert [s for s in stages if s in ("locked", "old-exited", "lock-free", "launch")] == (
         ["locked", "old-exited", "lock-free", "launch"] * 4 + ["locked"])
+    assert stages.count("waiter-claimed") == 4
+    assert [stage for stage in stages if stage in ("shown", "waiter-done")] == (
+        ["shown"] + ["shown", "waiter-done"] * 4)
     for _, pid, _, stage in records:
         if stage == "waiter-ready":
             with Handles() as handles:
