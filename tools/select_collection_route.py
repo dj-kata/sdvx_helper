@@ -506,8 +506,12 @@ class Route:
             # A prior ambiguously scrolling row may remain pinned at its
             # last verified position. Otherwise demand actual nonzero
             # movement, not a second stationary copy of a shared word.
+            # Pinned already bounds every pixel difference. For *all*
+            # moving branches (known, source, prior direction and strict
+            # step alike), independently check the aligned glyph interior;
+            # the translation estimator tolerates localized substitutions.
             admit = known and pinned
-            if coherent:
+            if coherent and old.phase_interior_agrees(row, movement):
                 admit |= (known or source.same_position(old)
                           or (source.phase_overlap(old) and old.phase_step(row))
                           or (prior == direction

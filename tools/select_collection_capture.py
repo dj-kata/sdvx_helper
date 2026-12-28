@@ -531,6 +531,53 @@ class RowEvidence:
         from tools.select_collection_marquee import translation
         return translation(self.title, current.title)
 
+    def phase_interior_agrees(self, current, displacement):
+        """A measured shift is not evidence that the glyphs are unchanged.
+
+        Test the aligned overlap. An entering/leaving or masked edge can
+        leave a strong residual connected to the overlap boundary. A
+        clipped pane may also have different blank edge margins; compare
+        the intersection of both visible ink extents in that case. Neither
+        an arbitrary fixed border nor missing words in complete titles
+        are exemptions.
+        This is only a veto on downgrading a contradiction, never an
+        alternative positive title match.
+        """
+        if not self.same_art(current) or not displacement:
+            return False
+        a, b = self.title, current.title
+        if a.shape != b.shape or abs(displacement) >= a.shape[1]:
+            return False
+        if displacement > 0:
+            a, b = a[:, displacement:], b[:, :-displacement]
+        else:
+            a, b = a[:, :displacement], b[:, -displacement:]
+        delta = np.abs(a-b)
+        # Use the same strong-ink/strong-residual distinction as the
+        # translation estimator, without its aggregate-error allowance.
+        residual = (delta > 20).any(axis=0)
+        if not (_may_scroll(self.title) or _may_scroll(current.title)):
+            return not bool(residual.any())
+        clean = np.flatnonzero(~residual)
+        if not len(clean):
+            return False
+        residual[:clean[0]] = False
+        residual[clean[-1]+1:] = False
+        ax = np.flatnonzero((a > 20).any(axis=0))
+        bx = np.flatnonzero((b > 20).any(axis=0))
+        if not len(ax) or not len(bx):
+            return False
+        left, right = max(ax[0], bx[0]), min(ax[-1], bx[-1])
+        if left > right:
+            return False
+        # Excuse only one-sided edge margins. Do not trim an internal
+        # mismatch using the *matching* glyphs to define the extent.
+        # Boundary-connected residuals were discarded above, since
+        # masking can cut through a glyph at the overlap edge.
+        residual[:left] = False
+        residual[right+1:] = False
+        return not bool(residual.any())
+
     def compare_row(self, current, *, tracked=False, details=None, phase_candidate=None):
         """Three-way comparison: same row, independent conflict, or unknown.
 
