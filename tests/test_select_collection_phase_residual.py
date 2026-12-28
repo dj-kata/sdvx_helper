@@ -57,6 +57,18 @@ class PhaseResidual(unittest.TestCase):
         self.assertEqual(before.phase_motion(other), 17)
         self.assertFalse(before.phase_interior_agrees(other, 17))
 
+    def test_boundary_gain_and_loss_not_a_mask(self):
+        raw = generated.strip(7157, 600)
+        source, shifted = (replace(self.fixture.base, title=raw[:, i:i+402].copy())
+                           for i in (23, 37))
+        # Both gain and loss touch the same overlapping boundary and both
+        # views contain ink there. This cannot be mere attenuation.
+        changed = shifted.title.copy()
+        changed[:, :7] = np.where(changed[:, :7] > 20, 0, 140)
+        other = replace(shifted, title=changed)
+        self.assertEqual(source.phase_motion(other), 14)
+        self.assertFalse(source.phase_interior_agrees(other, 14))
+
     def test_first_word_not_exempt_merely_because_it_is_leftmost(self):
         before, _, last = self.pair(-1)
         changed = last.title.copy()

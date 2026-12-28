@@ -561,8 +561,13 @@ class RowEvidence:
         clean = np.flatnonzero(~residual)
         if not len(clean):
             return False
-        residual[:clean[0]] = False
-        residual[clean[-1]+1:] = False
+        signed = a-b
+        # Masking attenuates the same ink. Mixed strong gains and losses
+        # along one boundary are not evidence of a simple display mask.
+        for lo, hi in ((0, clean[0]), (clean[-1]+1, len(residual))):
+            edge = signed[:, lo:hi]
+            if not ((edge > 20).any() and (edge < -20).any()):
+                residual[lo:hi] = False
         ax = np.flatnonzero((a > 20).any(axis=0))
         bx = np.flatnonzero((b > 20).any(axis=0))
         if not len(ax) or not len(bx):
