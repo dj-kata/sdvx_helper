@@ -278,3 +278,46 @@ class RestartTests(unittest.TestCase):
         w.close.assert_called_once()
         launcher.return_value.finish.assert_called_once_with(False)
         self.assertEqual(Accounts(self.registry.path).active.store_id, self.other.id)
+
+    def test_obs_stop_rechecks_running_worker(self):
+        from src.obs_websocket_manager import OBSWebSocketManager
+        worker = Mock()
+        worker.is_alive.side_effect = [True, True, False]
+        manager = NS(monitor_running=True, monitor_thread=worker, stop_event=Mock())
+        for _ in range(2):
+            self.assertIs(OBSWebSocketManager.stop_monitor(manager), False)
+        OBSWebSocketManager.stop_monitor(manager)
+        self.assertIsNone(manager.monitor_thread)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows process handles and Qt lock")
+class WindowsHandoffTests(unittest.TestCase):
+    def test_blocked_exit_crash_and_racing_owner(self):
+        import subprocess
+        for scenario in ("timeout", "crash", "race"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as root, \
+                    contextlib.chdir(root), ar.Handles() as h, patch.object(ar, "spawn") as launch:
+                key = ar.uuid4().hex
+                ready, cancel, go = [h.event(key, name, True) for name in ("ready", "cancel", "go")]
+                lock = ar.session_lock()
+                self.assertTrue(lock.tryLock(0))
+                with subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(int(input()))"],
+                                      stdin=subprocess.PIPE, text=True) as old:
+                    try:
+                        _, created = h.process(old.pid)
+                        h.signal(go)
+                        if scenario != "timeout":
+                            old.stdin.write("1\n" if scenario == "crash" else "0\n")
+                            old.stdin.flush()
+                        error = {"timeout": "TimeoutError", "crash": "Old process failed",
+                                 "race": "Session already owned"}[scenario]
+                        with patch.object(ar, "EXIT_SECONDS", .1 if scenario == "timeout" else 10):
+                            with self.assertRaises(OSError) as caught:
+                                ar._wait(h, key, "a"*64, old.pid, created, ar.time.monotonic()+10)
+                        self.assertEqual(str(caught.exception) or type(caught.exception).__name__, error)
+                        self.assertEqual(h.wait(0, ready), 0)
+                        launch.assert_not_called()
+                    finally:
+                        lock.unlock()
+                        if old.poll() is None:
+                            old.kill()
