@@ -110,6 +110,11 @@ class ResultDatabase:
         self._result_batch_owner = None
         self._result_batch_explicit = False
         self._result_batch_failed = False
+        # A row ID can be reused after rollback. Tokens are session-local
+        # capabilities, never inferred from ID/content alone. Pending ones
+        # become committed only after the owning transaction really commits.
+        self._committed_row_identities = {}
+        self._pending_row_identities = {}
         self._storage_unsafe = False
         self._session_image_dir: TemporaryDirectory | None = None
         self._session_images: dict[str, OneResult] = {}
@@ -349,6 +354,35 @@ class ResultDatabase:
                 "Score DB rollback failed. Do not retry; restart the app."
             ) from exc
 
+    @staticmethod
+    def _row_signature(row):
+        # image_path is deliberately mutable. The remaining persisted
+        # fields identify the play, independently of in-memory enrichment.
+        return tuple(row[key] for key in (
+            "title", "difficulty", "lamp", "score", "exscore", "level",
+            "timestamp", "detect_mode", "bestscore", "bestexscore",
+        ))
+
+    def _require_result_identity(self, result):
+        row_id = getattr(result, "id", None)
+        identity = self._committed_row_identities.get(row_id)
+        if identity is None or getattr(result, "_row_identity", None) is not identity[0]:
+            raise sqlite3.OperationalError("This result reference is stale or belongs to another store/session")
+        return row_id, identity
+
+    def _mutate_identified_result(self, result, write):
+        """Validate and mutate under the owned mutex and one SQLite writer lock."""
+        row_id, identity = self._require_result_identity(result)
+        def identified_write():
+            # Prevent another SQLite connection from changing this row
+            # between the identity check and DELETE/UPDATE.
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT * FROM personal_results WHERE id=?", (row_id,)).fetchone()
+            if row is None or self._row_signature(row) != identity[1]:
+                raise sqlite3.OperationalError("The persisted result changed; reload before editing")
+            return write(row_id)
+        return self._commit_owned_write(identified_write)
+
     def _commit_owned_write(self, write):
         """Run SQL and COMMIT while the caller owns the idle connection lock."""
         try:
@@ -386,9 +420,12 @@ class ResultDatabase:
         self._result_batch_owner = None
         self._result_batch_explicit = False
         self._result_batch_failed = False
+        self._pending_row_identities.clear()
 
     def _recover_result_batch(self):
         """Only the owning batch can call this. Re-read durable SQLite rows."""
+        # Revoke rolled-back handles even if cache recovery fails.
+        self._pending_row_identities.clear()
         try:
             self.db.rollback()
             if self.db.in_transaction:
@@ -416,6 +453,7 @@ class ResultDatabase:
             self._recover_result_batch()
             raise
         else:
+            self._committed_row_identities.update(self._pending_row_identities)
             self._clear_result_batch()
 
     @contextmanager
@@ -476,6 +514,7 @@ class ResultDatabase:
                 # using the batch; all preceding data belongs to this owner.
                 self._recover_result_batch()
                 raise
+            before_row = dict(self._pending_row_identities)
             try:
                 added = self._add_result_locked(result, commit=False)
                 self.db.execute("RELEASE result_batch_row")
@@ -484,6 +523,7 @@ class ResultDatabase:
                 try:
                     self.db.execute("ROLLBACK TO result_batch_row")
                     self.db.execute("RELEASE result_batch_row")
+                    self._pending_row_identities = before_row
                     self._reload_result_cache()
                 except Exception:
                     self._recover_result_batch()
@@ -581,11 +621,16 @@ class ResultDatabase:
             def insert():
                 self.db.insert_personal_result(data)
                 # Get the inserted ID before commit so a lookup failure rolls back.
-                return self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                row_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                row = self.db.execute("SELECT * FROM personal_results WHERE id=?", (row_id,)).fetchone()
+                return row_id, (object(), self._row_signature(row))
 
-            last_id = self._commit_owned_write(insert) if commit else insert()
+            last_id, identity = self._commit_owned_write(insert) if commit else insert()
+            identities = self._committed_row_identities if commit else self._pending_row_identities
+            identities[last_id] = identity
             try:
                 result.id = last_id
+                result._row_identity = identity[0]
                 self.results.append(result)
                 self._add_to_result_index(result)
                 self._invalidate_best_caches()
@@ -618,39 +663,32 @@ class ResultDatabase:
             except Exception as exc:
                 logger.error(f"削除失敗: {exc}")
                 return False
-            row_id = getattr(result, "id", None)
-            if row_id is not None:
-                try:
-                    self._commit_owned_write(lambda: self.db.delete_personal_result(row_id))
-                except Exception as exc:
-                    logger.error(f"削除失敗: {exc}")
-                    return False
             try:
-                # Equality intentionally ignores the DB row ID. Remove the
-                # exact persisted row even when two legacy rows compare equal.
+                row_id, _ = self._require_result_identity(result)
+                self._mutate_identified_result(result, self.db.delete_personal_result)
+            except Exception as exc:
+                logger.error(f"削除失敗: {exc}")
+                return False
+            # The DELETE was durable. Revoke the identity before updating
+            # caches so even an interrupted rebuild cannot target a new row.
+            self._committed_row_identities.pop(row_id, None)
+            try:
                 cached = result
                 for index, row in enumerate(self.results):
-                    matches = (getattr(row, "id", None) == row_id if row_id is not None
-                               else row == result)
-                    if matches:
+                    if getattr(row, "id", None) == row_id:
                         cached = self.results.pop(index)
                         break
                 self._remove_from_result_index(cached)
-                if row_id is not None:
-                    # Match strict cache reconstruction: a deleted stored
-                    # row no longer owns a live receipt mapping. Preserve
-                    # independent session-only images and the image files.
-                    self._session_images = {
-                        key: row for key, row in self._session_images.items()
-                        if getattr(row, "id", None) != row_id
-                    }
+                self._session_images = {
+                    key: row for key, row in self._session_images.items()
+                    if getattr(row, "id", None) != row_id
+                }
                 self._invalidate_best_caches()
                 self._refresh_best_cache(cached.title, cached.difficulty)
             except BaseException as exc:
-                self._repair_committed_cache(committed=row_id is not None)
+                self._repair_committed_cache()
                 if not isinstance(exc, Exception):
                     raise
-                return row_id is not None
             return True
 
     def _refresh_best_cache(self, title: str, diff: difficulty):
@@ -717,6 +755,8 @@ class ResultDatabase:
         by_chart = {}
         previous = {getattr(r, "id", None): r for r in self.results if getattr(r, "id", None) is not None}
         by_id = {}
+        committed_identities = {}
+        pending_identities = {}
         for r in rows:
             res = OneResult(
                 title=r["title"], difficulty=difficulty(r["difficulty"]),
@@ -727,11 +767,19 @@ class ResultDatabase:
                 image_path=r["image_path"] if "image_path" in r.keys() else None,
             )
             res.id = r["id"]
+            pending = self._pending_row_identities.get(res.id)
+            identity = pending or self._committed_row_identities.get(res.id)
+            signature = self._row_signature(r)
+            # A changed or missing persisted row is not the old logical play.
+            if identity is None or identity[1] != signature:
+                identity = (object(), signature)
+            res._row_identity = identity[0]
+            (pending_identities if pending is not None else committed_identities)[res.id] = identity
             old = previous.get(res.id)
             # Keep an unchanged committed object and its live session-image
             # identity, not objects from rolled-back rows.
             if old is not None and all(
-                    getattr(res, k) == getattr(old, k) for k in vars(res)
+                    getattr(res, k) == getattr(old, k, None) for k in vars(res)
                     if k != "session_image_id"):
                 res = old
             results.append(res)
@@ -746,10 +794,13 @@ class ResultDatabase:
             # A live image without a DB row has independent session meaning.
             if row_id is None:
                 session_images[image_id] = old
-            elif row_id in by_id and by_id[row_id] == old:
+            elif (row_id in by_id and by_id[row_id] == old
+                    and getattr(old, "_row_identity", None) is by_id[row_id]._row_identity):
                 row = by_id[row_id]
                 row.session_image_id = image_id
                 session_images[image_id] = row
+        self._committed_row_identities = committed_identities
+        self._pending_row_identities = pending_identities
         self.results = results
         self._results_by_chart = by_chart
         self._session_images = session_images
@@ -907,18 +958,12 @@ class ResultDatabase:
 
     def update_result_image_path(self, result: OneResult, image_path: str) -> bool:
         """Update image path only after SQL COMMIT succeeds."""
-        row_id = getattr(result, "id", None)
-        if row_id is None:
-            return False
         with self._mobile_api_lock:
             try:
                 self._require_idle_storage()
-            except Exception:
-                logger.error(f"リザルト画像パス更新失敗:\n{traceback.format_exc()}")
-                return False
-            try:
-                self._commit_owned_write(
-                    lambda: self.db.update_personal_result_image_path(row_id, image_path))
+                row_id, _ = self._require_result_identity(result)
+                self._mutate_identified_result(
+                    result, lambda row_id: self.db.update_personal_result_image_path(row_id, image_path))
             except Exception:
                 logger.error(f"リザルト画像パス更新失敗:\n{traceback.format_exc()}")
                 return False
