@@ -11,4 +11,4 @@ If a setting is missing, check the [release notes](releases.md) for your version
 
 ## Back up or move your data
 
-Close SDVX Helper before copying its files. Keep both `config.json` (settings) and `sdvx_helper.db` (play history). To keep your screenshots too, copy the folder shown under **File → Configure → Image Saving**.
+Common and existing default-account settings remain in `config.json`, and default play history remains in `sdvx_helper.db`. Additional accounts may have separate or shared score stores and individual settings. Close SDVX Helper before copying files, moving folders or upgrading, then follow [Accounts and shared score data](accounts.md) for the complete set of data locations and backup steps.

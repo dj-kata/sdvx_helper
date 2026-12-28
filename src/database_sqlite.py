@@ -55,6 +55,7 @@ class SQLiteDatabase:
                 )
             ''')
             self._ensure_column('rival_scores', 'source', "TEXT NOT NULL DEFAULT 'csv'")
+            self._ensure_column('rival_scores', 'portal_epoch', 'TEXT')
             
             self._conn.commit()
             logger.info(f"SQLite DB 初期化完了: {self.db_path}")
@@ -70,6 +71,10 @@ class SQLiteDatabase:
         except Exception as e:
             logger.error(f"SQL実行エラー: {sql} | {e}")
             raise
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._conn.in_transaction
 
     def commit(self):
         self._conn.commit()
@@ -117,17 +122,18 @@ class SQLiteDatabase:
         if column not in cols:
             self.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
-    def upsert_rival_score(self, rival_name: str, title: str, difficulty: str, score: int, lamp: int, exscore: Optional[int], source: str = 'csv'):
+    def upsert_rival_score(self, rival_name: str, title: str, difficulty: str, score: int, lamp: int, exscore: Optional[int], source: str = 'csv', *, portal_epoch=None):
         sql = '''
-            INSERT INTO rival_scores (rival_name, title, difficulty, score, lamp, exscore, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO rival_scores (rival_name, title, difficulty, score, lamp, exscore, source, portal_epoch)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(rival_name, title, difficulty) DO UPDATE SET
                 score = excluded.score,
                 lamp = excluded.lamp,
                 exscore = excluded.exscore,
-                source = excluded.source
+                source = excluded.source,
+                portal_epoch = excluded.portal_epoch
         '''
-        self.execute(sql, (rival_name, title, difficulty, score, lamp, exscore, source))
+        self.execute(sql, (rival_name, title, difficulty, score, lamp, exscore, source, portal_epoch))
 
     def delete_rival(self, rival_name: str):
         self.execute("DELETE FROM rival_scores WHERE rival_name = ?", (rival_name,))

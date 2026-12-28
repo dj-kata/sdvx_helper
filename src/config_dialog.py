@@ -8,8 +8,10 @@ import json
 import pickle
 import traceback
 import os
+import threading
+from pathlib import Path
 
-from PySide6.QtCore import Signal, QThread, QUrl, Qt
+from PySide6.QtCore import Signal, QThread, QTimer, QUrl, Qt
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLineEdit, QSpinBox, QCheckBox, QPushButton,
                                QGroupBox, QFileDialog, QTabWidget, QWidget,
@@ -26,6 +28,11 @@ from src.funcs import load_ui_text, convert_difficulty, convert_lamp
 from src.result import OneResult
 from src.classes import detect_mode
 from src.result_image import expand_result_info_area
+from src.screen_reader import ScreenReader
+from src.image_import_scope import (
+    ImageImportScope, scan_image_import, confirmed_entries, file_identity, verified_image_stream,
+)
+from src.accounts import AccountError
 from src.portal_uploaded_scores import (
     ManageUploadedScores,
     load_uploaded_scores_from_path,
@@ -118,64 +125,63 @@ class AlllogImportWorker(QThread):
             total      = len(data)
             registered = 0
 
-            for i, item in enumerate(data):
-                if self._cancelled:
-                    break
+            with self.result_database.result_batch():
+                for i, item in enumerate(data):
+                    if self._cancelled:
+                        break
                 
-                # 100件ごと、または最初と最後のみ進捗を更新してUIへの負荷を下げる
-                if i == 0 or (i + 1) % 100 == 0 or (i + 1) == total:
-                    self.progress.emit(i + 1, total)
+                    # 100件ごと、または最初と最後のみ進捗を更新してUIへの負荷を下げる
+                    if i == 0 or (i + 1) % 100 == 0 or (i + 1) == total:
+                        self.progress.emit(i + 1, total)
 
-                try:
-                    # 難易度変換（フルネーム・短縮形の両方に対応）
-                    diff_raw = str(getattr(item, 'difficulty', '')).upper()
-                    diff_raw = _V1_DIFF.get(diff_raw, diff_raw)
-                    diff = convert_difficulty(diff_raw)
-                    if diff is None:
-                        continue
-
-                    # ランプ変換
-                    lamp_v1 = str(getattr(item, 'lamp', '')).lower()
-                    lamp = convert_lamp(_V1_LAMP.get(lamp_v1, 'PLAYED'))
-
-                    # スコア・EXスコア
-                    score   = int(getattr(item, 'cur_score',   0) or 0)
-                    exscore = int(getattr(item, 'cur_exscore', 0) or 0) or None
-
-                    # 日時 → UNIX タイムスタンプ
-                    date_str = str(getattr(item, 'date', ''))
-                    ts = None
-                    for fmt in ('%Y-%m-%d %H:%M', '%Y/%m/%d %H:%M',
-                                '%Y-%m-%d %H:%M:%S', '%Y/%m/%d %H:%M:%S',
-                                '%Y%m%d_%H%M%S', '%Y%m%d_%H%M'):
-                        try:
-                            ts = int(datetime.datetime.strptime(date_str, fmt).timestamp())
-                            break
-                        except ValueError:
+                    try:
+                        # 難易度変換（フルネーム・短縮形の両方に対応）
+                        diff_raw = str(getattr(item, 'difficulty', '')).upper()
+                        diff_raw = _V1_DIFF.get(diff_raw, diff_raw)
+                        diff = convert_difficulty(diff_raw)
+                        if diff is None:
                             continue
 
-                    title = str(getattr(item, 'title', ''))
-                    title = self.result_database.song_database.convert_v1_title(title)
+                        # ランプ変換
+                        lamp_v1 = str(getattr(item, 'lamp', '')).lower()
+                        lamp = convert_lamp(_V1_LAMP.get(lamp_v1, 'PLAYED'))
 
-                    result = OneResult(
-                        title       = title,
-                        difficulty  = diff,
-                        lamp        = lamp,
-                        score       = score,
-                        exscore     = exscore,
-                        timestamp   = ts,
-                        detect_mode = detect_mode.result,
-                    )
+                        # スコア・EXスコア
+                        score   = int(getattr(item, 'cur_score',   0) or 0)
+                        exscore = int(getattr(item, 'cur_exscore', 0) or 0) or None
+
+                        # 日時 → UNIX タイムスタンプ
+                        date_str = str(getattr(item, 'date', ''))
+                        ts = None
+                        for fmt in ('%Y-%m-%d %H:%M', '%Y/%m/%d %H:%M',
+                                    '%Y-%m-%d %H:%M:%S', '%Y/%m/%d %H:%M:%S',
+                                    '%Y%m%d_%H%M%S', '%Y%m%d_%H%M'):
+                            try:
+                                ts = int(datetime.datetime.strptime(date_str, fmt).timestamp())
+                                break
+                            except ValueError:
+                                continue
+
+                        title = str(getattr(item, 'title', ''))
+                        title = self.result_database.song_database.convert_v1_title(title)
+
+                        result = OneResult(
+                            title       = title,
+                            difficulty  = diff,
+                            lamp        = lamp,
+                            score       = score,
+                            exscore     = exscore,
+                            timestamp   = ts,
+                            detect_mode = detect_mode.result,
+                        )
+                    except Exception:
+                        # ログ出力を制限（大量に失敗するとここも負荷になるため）
+                        if registered % 100 == 0:
+                            logger.debug(f"alllog item skip: {traceback.format_exc()}")
+                        continue
+
                     if self.result_database.add(result, commit=False):
                         registered += 1
-                except Exception:
-                    # ログ出力を制限（大量に失敗するとここも負荷になるため）
-                    if registered % 100 == 0:
-                        logger.debug(f"alllog item skip: {traceback.format_exc()}")
-                    continue
-
-            if registered > 0:
-                self.result_database.commit()
 
             self.finished.emit(registered, total)
 
@@ -189,83 +195,226 @@ class ImageImportWorker(QThread):
     progress = Signal(int, int)   # (current, total)
     finished = Signal(int, int)   # (registered, total)
     error    = Signal(str)
+    selection_required = Signal(object)
 
-    def __init__(self, folder_path: str, result_database, screen_reader):
+    def __init__(self, folder_path: str, result_database, screen_reader=None, *,
+                 prompt_for_unverified=False):
         super().__init__()
         self.folder_path     = folder_path
         self.result_database = result_database
-        self.screen_reader   = screen_reader
+        # All mutable capture state belongs to this import job. Saved
+        # screenshots are corrected/upright or need their own auto-detected
+        # orientation, never the live OBS/direct/Spout capture orientation.
+        # The result DB's song master uses snapshot reads; it is safe to
+        # share for result recognition. An explicit reader supports isolated
+        # offline test adapters only, not a live application reader.
+        self.screen_reader = (ScreenReader(result_database.song_database)
+                              if screen_reader is None else screen_reader)
         self._cancelled      = False
+        self._prompt_for_unverified = prompt_for_unverified
+        self._selection_ready = threading.Event()
+        self._selection_plan = None
+        self._approved_paths = ()
 
     def cancel(self):
         self._cancelled = True
+        self._selection_ready.set()
+
+    def approve_selection(self, plan, selected_paths):
+        # The UI approves specific entries from this exact immutable plan.
+        # A stale prompt or additional arbitrary pathname cannot expand it.
+        if (self._cancelled or self._selection_ready.is_set()
+                or plan is not self._selection_plan):
+            return False
+        selected = frozenset(Path(p) for p in selected_paths)
+        if not selected <= {e.path for e in plan.review}:
+            self.cancel()
+            return False
+        self._approved_paths = tuple(selected)
+        self._selection_ready.set()
+        return True
 
     def run(self):
         try:
-            from pathlib import Path
             from PIL import Image
-            import os
 
-            p = Path(self.folder_path)
-            files = sorted(
-                f
-                for pattern in ("*.png", "*.jpg", "*.jpeg")
-                for f in p.glob(pattern)
-            )
+            if self._cancelled:
+                self.finished.emit(0, 0)
+                return
+            scope = ImageImportScope.for_database(self.result_database)
+            plan = scan_image_import(scope, self.folder_path, cancelled=lambda: self._cancelled)
+            if self._cancelled:
+                self.finished.emit(0, 0)
+                return
+            if self._prompt_for_unverified and plan.review:
+                self._selection_plan = plan
+                self.selection_required.emit(plan)
+                self._selection_ready.wait()
+                self._selection_plan = None
+                if self._cancelled:
+                    self.finished.emit(0, 0)
+                    return
+            # Re-read the exact original paths before OCR, even if no
+            # review dialog was needed. New files and changed ownership
+            # cannot piggyback on an approved or automatic selection.
+            scope.check_binding(self.result_database)
+            fresh = scan_image_import(scope, plan.folder,
+                                      exact_paths=[e.path for e in plan.entries],
+                                      cancelled=lambda: self._cancelled)
+            if self._cancelled:
+                self.finished.emit(0, 0)
+                return
+            files = confirmed_entries(plan, fresh, self._approved_paths)
             total = len(files)
             registered = 0
+            binding_error = None
 
-            for i, f in enumerate(files):
-                if self._cancelled:
-                    break
-                
-                self.progress.emit(i + 1, total)
+            with self.result_database.result_batch():
+                for i, entry in enumerate(files):
+                    if self._cancelled:
+                        break
+                    f = entry.path
+                    self.progress.emit(i + 1, total)
 
-                try:
-                    with Image.open(f) as img:
-                        self.screen_reader.update_screen(expand_result_info_area(img))
-                        mode = self.screen_reader.detect_screen()
-                        
-                        if mode.is_result_screen():
-                            data = self.screen_reader.read_from_result()
-                            if not data:
-                                continue
+                    result = None
+                    try:
+                        scope.check_binding(self.result_database)
+                        # Decode the verified bytes, not a newly opened path.
+                        with verified_image_stream(
+                            f, entry.identity, cancelled=lambda: self._cancelled
+                        ) as stream, Image.open(stream) as img:
+                            self.screen_reader.update_screen(expand_result_info_area(img))
+                            mode = self.screen_reader.detect_screen()
 
-                            score   = data.get('score')
-                            lamp    = data.get('lamp')
-                            exscore = data.get('exscore')
-                            title   = data.get('title')
-                            diff    = data.get('difficulty')
+                            if mode.is_result_screen():
+                                data = self.screen_reader.read_from_result()
+                                if not data:
+                                    continue
 
-                            if score is None or lamp is None:
-                                continue
+                                score   = data.get('score')
+                                lamp    = data.get('lamp')
+                                exscore = data.get('exscore')
+                                title   = data.get('title')
+                                diff    = data.get('difficulty')
 
-                            # ファイルの更新日時をタイムスタンプとして使用
-                            ts = int(os.path.getmtime(f))
+                                if score is None or lamp is None:
+                                    continue
+                                if self._cancelled or file_identity(
+                                    f, cancelled=lambda: self._cancelled
+                                ) != entry.identity:
+                                    continue
+                                scope.check_binding(self.result_database)
+                                # Preserve the existing mtime-based import rule.
+                                ts = entry.identity.mtime_ns // 1_000_000_000
 
-                            result = OneResult(
-                                title=title or "UNKNOWN",
-                                difficulty=diff,
-                                lamp=lamp,
-                                score=score,
-                                exscore=exscore,
-                                timestamp=ts,
-                                detect_mode=data.get('detect_mode') or detect_mode.result,
-                            )
-                            if self.result_database.add(result, commit=False):
-                                registered += 1
-                except Exception as e:
-                    logger.debug(f"Image import skip ({f.name}): {e}")
-                    continue
+                                result = OneResult(
+                                    title=title or "UNKNOWN",
+                                    difficulty=diff,
+                                    lamp=lamp,
+                                    score=score,
+                                    exscore=exscore,
+                                    timestamp=ts,
+                                    detect_mode=data.get('detect_mode') or detect_mode.result,
+                                    image_path=entry.identity.resolved,
+                                )
+                    except AccountError as exc:
+                        binding_error = str(exc)
+                        break
+                    except Exception as e:
+                        logger.debug(f"Image import skip ({f.name}): {e}")
+                        continue
 
-            if registered > 0:
-                self.result_database.commit()
+                    if result is not None and self.result_database.add(result, commit=False):
+                        registered += 1
 
-            self.finished.emit(registered, total)
+            if binding_error is not None:
+                self.error.emit(binding_error)
+            else:
+                self.finished.emit(registered, total)
 
         except Exception as e:
             logger.error(f"ImageImportWorker error: {traceback.format_exc()}")
             self.error.emit(str(e))
+
+
+class _ImageImportSelectionDialog(QDialog):
+    """The default action imports only entries already linked to this store."""
+
+    def __init__(self, plan, japanese, parent=None):
+        super().__init__(parent)
+        self.plan = plan
+        self.japanese = japanese
+        self.setWindowTitle("リザルト画像の取り込み確認" if japanese else "Review result images")
+        self.resize(680, 420)
+        layout = QVBoxLayout(self)
+        account, store = plan.scope.account_name, plan.scope.store_name
+        message = (
+            f"対象アカウント: {account} / スコア保存先: {store}\n"
+            f"DB参照で確認済み: {len(plan.automatic)}件。\n"
+            "下の未確認画像は既定では取り込みません。"
+            "旧画像、別アカウントや外部画像のうち、この保存先に登録するものだけ選択してください。"
+            if japanese else
+            f"Account: {account} / Score store: {store}\n"
+            f"Confirmed by DB references: {len(plan.automatic)}.\n"
+            "Unverified images below are excluded by default. Select only old, "
+            "other-account or external images you intend to register to this store."
+        )
+        if not plan.complete:
+            message += ("\n一部DBを確認できなかったため自動選択は行いません。" if japanese else
+                        "\nSome DB references could not be checked; automatic selection is disabled.")
+        label = QLabel(message)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        self.files = QListWidget()
+        self._items = []
+        reasons = {
+            "multiple_stores": ("複数保存先に紐付く", "multiple score stores"),
+            "foreign_store": ("別の保存先に紐付く", "other score store"),
+            "unverified": ("参照またはファイルの確認不能", "unverified references or file"),
+            "legacy_or_external": ("旧形式・外部画像", "legacy or external"),
+            "same_group_unlinked": ("同じ共有グループのID・DB参照なし", "same-group ID, not DB-linked"),
+            "other_or_unknown_account": ("別・不明アカウントのID", "other or unknown account ID"),
+        }
+        for entry in plan.review:
+            reason = reasons[entry.reason][0 if japanese else 1]
+            item = QListWidgetItem(f"{entry.path.name}  [{reason}]")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.files.addItem(item)
+            self._items.append((entry, item))
+        layout.addWidget(self.files)
+        legacy = QPushButton("旧形式・外部画像をすべて選択" if japanese else "Select all legacy/external images")
+        legacy.clicked.connect(self._select_legacy)
+        layout.addWidget(legacy)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._confirm)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _select_legacy(self):
+        for entry, item in self._items:
+            if entry.reason == "legacy_or_external":
+                item.setCheckState(Qt.CheckState.Checked)
+
+    def selected_paths(self):
+        return tuple(entry.path for entry, item in self._items
+                     if item.checkState() == Qt.CheckState.Checked)
+
+    def _confirm(self):
+        chosen = self.selected_paths()
+        if chosen:
+            message = (
+                f"選択した未確認画像 {len(chosen)}件をこのスコア保存先に取り込みます。"
+                "別アカウントのスコアが混ざらないことを確認しましたか？"
+                if self.japanese else
+                f"Import {len(chosen)} selected unverified images into this score store? "
+                "Make sure these are the scores you intend to add."
+            )
+            if QMessageBox.question(self, self.windowTitle(), message,
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        self.accept()
 
 
 class _PortalUploadAllWorker(QThread):
@@ -324,13 +473,12 @@ class ConfigDialog(QDialog):
 
     def __init__(self, config: Config, result_database=None,
                  rival_manager=None, portal_manager=None,
-                 screen_reader=None, parent=None):
+                 parent=None):
         super().__init__(parent)
         self.config = config
         self.result_database: ResultDatabase = result_database
         self.rival_manager: RivalManager = rival_manager
         self.portal_manager: PortalManager = portal_manager
-        self.screen_reader = screen_reader
         self.ui: UIText = load_ui_text(config)
         self._alllog_worker = None
         self._img_worker = None
@@ -365,6 +513,69 @@ class ConfigDialog(QDialog):
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
+
+    _WORKER_BUTTONS = {
+        "_alllog_worker": "_alllog_import_btn",
+        "_img_worker": "_img_import_btn",
+        "_portal_upload_worker": "_portal_upload_btn",
+    }
+
+    def has_active_workers(self):
+        # The workers' result/error signals are not proof that QThread.run()
+        # has returned. Keep references through terminal callback processing.
+        return any(getattr(self, attr, None) is not None
+                   for attr in self._WORKER_BUTTONS)
+
+    def _can_start_data_job(self):
+        jp = self.config.language == "ja"
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            warning = ("データベースを復旧できません。アプリを再起動してください。" if jp else
+                       "Database recovery failed. Restart the app before continuing.")
+        elif (self.has_active_workers() or
+                getattr(self.result_database, "storage_is_busy", False) is True):
+            warning = ("別のデータ処理が実行中です。完了するまで待ってください。" if jp else
+                       "Another data operation is in progress. Wait for it to finish.")
+        else:
+            return True
+        QMessageBox.warning(self, self.ui.message.warning_title, warning)
+        return False
+
+    def _wait_for_workers(self):
+        if not self.has_active_workers():
+            return False
+        QMessageBox.warning(self, self.ui.message.warning_title,
+            "データ処理中です。完了するか、キャンセル処理が終了してから閉じてください。"
+            if self.config.language == "ja" else
+            "Data processing is in progress. Wait for it to finish or for cancellation to complete before closing.")
+        return True
+
+    def _release_worker(self, attr):
+        worker = getattr(self, attr)
+        if worker is None:
+            return
+        if not worker.isFinished() or not worker.wait(0):
+            # Import workers emit custom finished(int,int) inside run().
+            # Avoid blocking the GUI or dropping the last QThread reference
+            # until actual termination, not merely a result notification.
+            QTimer.singleShot(25, self, lambda: self._release_worker(attr))
+            return
+        worker.deleteLater()
+        setattr(self, attr, None)
+        getattr(self, self._WORKER_BUTTONS[attr]).setEnabled(True)
+
+    def reject(self):
+        if not self._wait_for_workers():
+            super().reject()
+
+    def done(self, result):
+        if not self._wait_for_workers():
+            super().done(result)
+
+    def closeEvent(self, event):
+        if self._wait_for_workers():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # ── タブ作成 ─────────────────────────────────────────────────────────────
 
@@ -866,6 +1077,8 @@ class ConfigDialog(QDialog):
     # ── ファイルブラウザ ──────────────────────────────────────────────────────
 
     def _browse_image_path(self):
+        if getattr(self.config, 'image_path_overridden', False):
+            return
         current = self.image_save_path_edit.text()
         if not os.path.exists(current):
             current = os.path.expanduser("~")
@@ -941,6 +1154,7 @@ class ConfigDialog(QDialog):
             self.rival_manager.load_cache(
                 self.config.rivals,
                 include_portal=bool(self.config.portal_token),
+                portal_epoch=self.config.portal_rival_epoch,
             )
         self._update_rival_status()
 
@@ -1012,7 +1226,8 @@ class ConfigDialog(QDialog):
                                 f"'{name}' は既に登録されています")
             return
         self.config.rivals.append({'name': name, 'url': url, 'enabled': True})
-        self.config.save_config()
+        if self.config.save_config() is False:
+            return
         self._rival_name_edit.clear()
         self._rival_url_edit.clear()
         self._rival_load_del_combo()
@@ -1028,7 +1243,8 @@ class ConfigDialog(QDialog):
         if not name:
             return
         self.config.rivals = [r for r in self.config.rivals if r['name'] != name]
-        self.config.save_config()
+        if self.config.save_config() is False:
+            return
         self._rival_load_del_combo()
         if self.rival_manager is not None:
             self.rival_manager.delete_cached_rival(name)
@@ -1049,6 +1265,10 @@ class ConfigDialog(QDialog):
     # ── ボタンハンドラ ────────────────────────────────────────────────────────
 
     def _on_alllog_import(self):
+        if self._alllog_worker is not None:
+            return
+        if not self._can_start_data_job():
+            return
         path = self.alllog_path_edit.text().strip()
         if not path or not os.path.isfile(path):
             QMessageBox.warning(self, self.ui.message.warning_title, "有効なファイルを指定してください")
@@ -1058,6 +1278,8 @@ class ConfigDialog(QDialog):
             return
 
         self._confirm_and_import_uploaded_scores(path)
+        if not self._can_start_data_job():
+            return
 
         self._alllog_import_btn.setEnabled(False)
         self._alllog_cancel_btn.setVisible(True)
@@ -1077,27 +1299,47 @@ class ConfigDialog(QDialog):
         self._alllog_status_label.setText(f"{current} / {total}")
 
     def _on_alllog_finished(self, registered: int, total: int):
-        self._alllog_import_btn.setEnabled(True)
         self._alllog_cancel_btn.setVisible(False)
         self._alllog_progress.setValue(self._alllog_progress.maximum())
         self._alllog_status_label.setText(f"完了: {registered} / {total} 件登録")
-        self._alllog_worker = None
         self.import_finished.emit()
+        self._release_worker("_alllog_worker")
+
+    def _report_import_failure(self, message):
+        jp = self.config.language == "ja"
+        unsafe = getattr(self.result_database, "storage_is_unsafe", False) is True
+        busy = getattr(self.result_database, "storage_is_busy", False) is True
+        if unsafe:
+            explanation = ("データベースの復旧に失敗しました。アプリを再起動するまで"
+                           "登録・出力・アカウント切替を続行しないでください。"
+                           if jp else
+                           "Database recovery failed. Do not continue saving results, "
+                           "exporting data or switching accounts until the app is restarted.")
+        elif busy:
+            explanation = ("別のデータベース処理が実行中です。完了してから再試行してください。"
+                           if jp else
+                           "Another database operation is in progress. Wait for it to finish before retrying.")
+        else:
+            # The transactional result cache was restored, or an earlier
+            # valid partial import completed before an account-binding stop.
+            self.import_finished.emit()
+            explanation = ("インポートに失敗しました。保存済みデータを確認してください。"
+                           if jp else
+                           "Import failed. Check the saved results.")
+        QMessageBox.critical(self, "エラー" if jp else "Error", f"{explanation}\n{message}")
 
     def _on_alllog_error(self, msg: str):
-        self._alllog_import_btn.setEnabled(True)
         self._alllog_cancel_btn.setVisible(False)
         self._alllog_progress.setVisible(False)
         self._alllog_status_label.setText(f"エラー: {msg}")
-        self._alllog_worker = None
-        QMessageBox.critical(self, "エラー", f"alllog.pkl の読み込みに失敗しました:\n{msg}")
+        self._report_import_failure(msg)
+        self._release_worker("_alllog_worker")
 
     def _on_alllog_import_cancel(self):
         if self._alllog_worker:
             self._alllog_worker.cancel()
-        self._alllog_import_btn.setEnabled(True)
         self._alllog_cancel_btn.setVisible(False)
-        self._alllog_status_label.setText("キャンセルしました")
+        self._alllog_status_label.setText("キャンセル中...")
 
     def _confirm_and_import_uploaded_scores(self, alllog_path: str):
         """alllog.pkl と同じ v1 ルート配下の uploaded_score.pkl を任意で取り込む。"""
@@ -1113,12 +1355,13 @@ class ConfigDialog(QDialog):
             'sdvx_helper portal 送信済み履歴も取り込みますか？',
             QMessageBox.Yes | QMessageBox.No,
         )
-        if reply != QMessageBox.Yes:
+        if reply != QMessageBox.Yes or not self._can_start_data_job():
             return
 
         try:
             imported = load_uploaded_scores_from_path(uploaded_path)
-            mng = ManageUploadedScores()
+            mng = (self.portal_manager._get_mng() if self.portal_manager else
+                   ManageUploadedScores(self.config.portal_history))
             added = mng.merge_and_save(imported)
             QMessageBox.information(
                 self,
@@ -1136,6 +1379,10 @@ class ConfigDialog(QDialog):
 
     def _on_portal_upload_all(self):
         """全プレーログをPortalに送信"""
+        if self._portal_upload_worker is not None:
+            return
+        if not self._can_start_data_job():
+            return
         if self.portal_manager is None or self.result_database is None:
             QMessageBox.warning(self, self.ui.message.warning_title,
                                 self.ui.portal.upload_no_token)
@@ -1145,8 +1392,21 @@ class ConfigDialog(QDialog):
             QMessageBox.warning(self, self.ui.message.warning_title,
                                 self.ui.portal.upload_no_token)
             return
-        # トークンをワーカー実行前に反映（ダイアログを開いたまま変更した場合のため）
-        self.portal_manager.update_token(token)
+        paths = getattr(self.config, "account_paths", None)
+        if paths is not None and (paths.root / "accounts.json").exists():
+            jp = self.config.language == "ja"
+            message = ("現在のスコア保存先の全履歴（共有アカウントの記録を含む）を、"
+                       "現在入力したPortalアカウントへ送信します。よろしいですか？" if jp else
+                       "Upload the entire current score store (including shared account records) to the Portal account entered here?")
+            if QMessageBox.question(self, self.ui.message.confirm_title, message) != QMessageBox.Yes:
+                return
+        if not self._can_start_data_job():
+            return
+        if token != self.config.portal_token or token != self.portal_manager.token:
+            QMessageBox.warning(self, self.ui.message.warning_title,
+                                "送信前にPortal設定を保存してください。" if self.config.language == "ja"
+                                else "Save Portal settings before uploading.")
+            return
 
         player_name = self._portal_player_name_edit.text().strip() or 'NONAME'
         total_vf = self.result_database.get_total_vf()
@@ -1170,7 +1430,6 @@ class ConfigDialog(QDialog):
         self._portal_upload_worker.start()
 
     def _on_portal_upload_finished(self, success: bool, detail: str):
-        self._portal_upload_btn.setEnabled(True)
         if success:
             self._portal_status_label.setText(detail or self.ui.portal.upload_status_ok)
         else:
@@ -1179,18 +1438,19 @@ class ConfigDialog(QDialog):
             )
 
     def _cleanup_portal_upload_worker(self):
-        worker = self._portal_upload_worker
-        if worker is not None:
-            worker.deleteLater()
-            self._portal_upload_worker = None
+        self._release_worker("_portal_upload_worker")
 
     def _on_result_images_import(self):
+        if self._img_worker is not None:
+            return
+        if not self._can_start_data_job():
+            return
         path = self.result_image_path_edit.text().strip()
         if not path or not os.path.isdir(path):
             QMessageBox.warning(self, self.ui.message.warning_title, "有効なフォルダを指定してください")
             return
         
-        if self.screen_reader is None:
+        if self.result_database is None or getattr(self.result_database, "song_database", None) is None:
             QMessageBox.warning(self, self.ui.message.warning_title, "認識エンジンが準備できていません")
             return
 
@@ -1200,11 +1460,33 @@ class ConfigDialog(QDialog):
         self._img_status_label.setText("解析中...")
         self._img_cancel_btn.setVisible(True)
 
-        self._img_worker = ImageImportWorker(path, self.result_database, self.screen_reader)
+        self._img_worker = ImageImportWorker(
+            path, self.result_database, prompt_for_unverified=True
+        )
+        self._img_worker.selection_required.connect(self._on_img_import_selection, Qt.QueuedConnection)
         self._img_worker.progress.connect(self._on_img_import_progress)
         self._img_worker.finished.connect(self._on_img_import_finished)
         self._img_worker.error.connect(self._on_img_import_error)
         self._img_worker.start()
+
+    def _on_img_import_selection(self, plan):
+        worker = self.sender()
+        if worker is not self._img_worker or worker._cancelled:
+            if worker is not None:
+                worker.cancel()
+            return
+        approved = False
+        try:
+            dialog = _ImageImportSelectionDialog(plan, self.config.language == "ja", self)
+            if dialog.exec() == QDialog.Accepted:
+                approved = worker.approve_selection(plan, dialog.selected_paths())
+        except Exception:
+            logger.exception("Image import selection failed")
+        finally:
+            # An exception, stale request or rejected dialog must wake the
+            # waiting worker. It cannot be left blocked during shutdown.
+            if not approved:
+                worker.cancel()
 
     def _on_img_import_progress(self, current, total):
         self._img_progress.setMaximum(total)
@@ -1212,21 +1494,20 @@ class ConfigDialog(QDialog):
         self._img_status_label.setText(f"解析中... ({current}/{total})")
 
     def _on_img_import_finished(self, registered, total):
-        self._img_import_btn.setEnabled(True)
         self._img_progress.setVisible(False)
         self._img_cancel_btn.setVisible(False)
         self._img_status_label.setText(f"完了: {registered}/{total} 件を登録しました")
-        self._img_worker = None
         self.import_finished.emit()
         # MainWindow側でデータを再読み込みさせるためにリクエストを飛ばす
         self.result_images_import_requested.emit(self.result_image_path_edit.text().strip())
+        self._release_worker("_img_worker")
 
     def _on_img_import_error(self, message):
-        self._img_import_btn.setEnabled(True)
         self._img_progress.setVisible(False)
         self._img_cancel_btn.setVisible(False)
         self._img_status_label.setText(f"エラー: {message}")
-        self._img_worker = None
+        self._report_import_failure(message)
+        self._release_worker("_img_worker")
 
     def _on_result_images_import_cancel(self):
         if self._img_worker:
@@ -1367,6 +1648,11 @@ class ConfigDialog(QDialog):
         self.developer_api_port_spin.setValue(self.config.developer_api_port)
 
         self.image_save_path_edit.setText(self.config.image_save_path)
+        if getattr(self.config, 'image_path_overridden', False):
+            self.image_save_path_edit.setReadOnly(True)
+            self.image_save_path_edit.setToolTip(
+                'アカウント管理で設定された保存先です。' if self.config.language == 'ja'
+                else 'This path is overridden by the account manager.')
         self.autosave_image_check.setChecked(self.config.autosave_image)
         self.autosave_result_info_area_only_check.setChecked(
             getattr(self.config, 'autosave_result_info_area_only', False)
@@ -1447,6 +1733,8 @@ class ConfigDialog(QDialog):
 
     def accept(self):
         """OKボタン: UIから設定値を取得して保存"""
+        if self._wait_for_workers():
+            return
         self.config.keep_on_top = self.keep_on_top_check.isChecked()
         self.config.include_prerelease_updates = self.include_prerelease_updates_check.isChecked()
         self.config.autoload_offset = self.autoload_offset_spin.value()
@@ -1472,7 +1760,8 @@ class ConfigDialog(QDialog):
         except ValueError:
             pass
 
-        self.config.image_save_path = self.image_save_path_edit.text()
+        if not getattr(self.config, 'image_path_overridden', False):
+            self.config.image_save_path = self.image_save_path_edit.text()
         self.config.autosave_image = self.autosave_image_check.isChecked()
         self.config.autosave_result_info_area_only = (
             self.autosave_result_info_area_only_check.isChecked()
@@ -1519,9 +1808,26 @@ class ConfigDialog(QDialog):
 
         self.config.portal_token = self._portal_token_edit.text().strip()
         self.config.player_name  = self._portal_player_name_edit.text().strip()
+        if self.config.save_config() is False:
+            QMessageBox.warning(self, self.ui.message.warning_title,
+                                "設定の保存に失敗しました。" if self.config.language == "ja"
+                                else "Could not save settings.")
+            return
         if self.portal_manager is not None:
-            self.portal_manager.update_token(self.config.portal_token)
-
-        self.config.save_config()
+            changed = self.portal_manager.token != self.config.portal_token
+            excluded = self.portal_manager.update_token(
+                self.config.portal_token, history_path=self.config.portal_history)
+            if self.rival_manager is not None:
+                self.rival_manager.bind_portal(
+                    self.config.portal_rival_epoch, bool(self.config.portal_token))
+            if changed and self.result_database is not None and self.result_database.ws_server is not None:
+                self.result_database.ws_server.clear_portal_rivals()
+            if excluded:
+                QMessageBox.information(
+                    self, "Portal",
+                    (f"トークンを変更したため、変更前の未送信記録 {excluded} 件は終了時に送信しません。"
+                     "ローカルの記録は残ります。" if self.config.language == "ja" else
+                     f"Portal token changed. {excluded} pending result(s) from before the change "
+                     "will not be uploaded on exit. Your local scores are unchanged."))
         logger.info("設定を保存しました")
         super().accept()

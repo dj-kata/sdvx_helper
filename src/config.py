@@ -1,6 +1,11 @@
 """SDVX向け設定クラス。config.json と相互変換する。"""
+import hashlib
 import json
+from uuid import uuid4
 import traceback
+from copy import deepcopy
+from pathlib import Path
+from src.accounts import DEFAULT_ID, AccountError, AccountPaths, write_json_atomic
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -8,13 +13,25 @@ logger = get_logger(__name__)
 _CONFIG_FILE = 'config.json'
 DEVELOPER_API_DEFAULT_PORT = 8770
 DEVELOPER_API_CONFIG_KEYS = frozenset(('developer_api_enabled', 'developer_api_port'))
+# All other public Config attributes remain app-wide. Private destinations
+# must be explicitly initialized for a new account, never inherited.
+ACCOUNT_CONFIG_KEYS = frozenset((
+    'obs_control_enabled', 'obs_control_settings', 'obs_scene_collection',
+    'monitor_source_name', 'obs_text_source_name',
+    'csv_export_path', 'autoload_offset',
+    'discord_webhook_url', 'discord_updated_results_only', 'discord_level_filter_enabled',
+    'discord_levels', 'discord_lamp_filter_enabled', 'discord_lamps', 'discord_rules',
+))
+STORE_CONFIG_KEYS = frozenset(('portal_token', 'player_name', 'rivals'))
+ACCOUNT_SETTINGS_KEY = '_account_settings'
 
 
 class Config:
     """全設定を保持するクラス。"""
 
-    def __init__(self, config_file: str = _CONFIG_FILE):
+    def __init__(self, config_file: str = _CONFIG_FILE, *, account_paths: AccountPaths | None = None):
         self._config_file = config_file
+        self._account_paths = account_paths
 
         # ─── OBS WebSocket ────────────────────────────────────────────────
         self.websocket_host:     str  = 'localhost'
@@ -138,18 +155,116 @@ class Config:
         self.score_viewer_sort_order:  int = 1
         """スコアテーブルのソート方向（0 = 昇順, 1 = 降順）"""
 
+        self._defaults = deepcopy({k: v for k, v in self.__dict__.items()
+                                   if not k.startswith('_')})
+        self._common_image_save_path = self.image_save_path
         self.load_config()
+
+    @property
+    def account_paths(self):
+        return self._account_paths
+
+    @property
+    def account_id(self):
+        return self._account_paths.account.id if self._account_paths else DEFAULT_ID
+
+    @property
+    def store_id(self):
+        return self._account_paths.account.store_id if self._account_paths else DEFAULT_ID
+
+    def _store_snapshot(self, store):
+        return {key: deepcopy(store.get(key, self._defaults[key])) for key in STORE_CONFIG_KEYS}
+
+    def _scopes(self, data):
+        # Reuse each original owner's existing settings in place. A borrower’s
+        # previous private values stay untouched even if the owner moves away.
+        def profile(identity):
+            if identity == DEFAULT_ID:
+                return data
+            return data.setdefault(ACCOUNT_SETTINGS_KEY, {}).setdefault(identity, {})
+
+        return ((ACCOUNT_CONFIG_KEYS, profile(self.account_id)),
+                (STORE_CONFIG_KEYS, profile(self.store_id)))
+
+    @property
+    def portal_rival_epoch(self):
+        return self._portal_rival_epoch
+
+    @property
+    def portal_history(self):
+        return self._portal_history
+
+    def _history_path(self, store, *, saving=False):
+        if not self._account_paths:
+            return None
+        # Keep the original filename for the original credential. Changes get
+        # separate opaque directories, including when a token is cleared.
+        token = store.get("portal_token", "")
+        histories = store.get("_portal_histories", {})
+        if not isinstance(histories, dict):
+            raise AccountError("Invalid Portal history index")
+        if saving and not histories and not token and not self._account_paths.portal_history.exists():
+            return self._account_paths.portal_history
+
+        def identity(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+
+        if saving and token != self.portal_token:
+            if not histories:
+                histories[identity(token)] = ""
+            histories.setdefault(identity(self.portal_token), uuid4().hex)
+            store["_portal_histories"] = histories
+            token = self.portal_token
+        if histories and identity(token) not in histories:
+            raise AccountError("Unknown Portal history owner")
+        folder = histories[identity(token)] if histories else ""
+        return self._account_paths.history_for(folder)
+
+    @property
+    def image_path_overridden(self):
+        return bool(self._account_paths and self._account_paths.account.image_path)
+
+    def _read_config(self):
+        try:
+            with open(self._config_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise AccountError("Invalid config.json")
+        profiles = data.get(ACCOUNT_SETTINGS_KEY, {})
+        if not isinstance(profiles, dict) or any(not isinstance(x, dict) for x in profiles.values()):
+            raise AccountError("Invalid account settings")
+        return data
 
     # ─── 永続化 ───────────────────────────────────────────────────────────
 
     def load_config(self):
         """config.json から設定をロードする。"""
         try:
-            with open(self._config_file, 'r', encoding='utf-8') as f:
-                data: dict = json.load(f)
-            for key, val in data.items():
-                if hasattr(self, key):
-                    setattr(self, key, val)
+            data = self._read_config()
+            # Bound Config objects never follow a newly selected account.
+            # Reload all settings from the original account while shutting down.
+            effective = deepcopy(self._defaults)
+            effective.update({k: v for k, v in data.items() if k in effective})
+            self._common_image_save_path = effective['image_save_path']
+            scopes = self._scopes(data)
+            for keys, profile in scopes:
+                for key in keys:
+                    value = profile.get(key, self._defaults[key])
+                    if profile is not data and type(value) is not type(self._defaults[key]):
+                        raise AccountError("Invalid private account setting")
+                    effective[key] = deepcopy(value)
+            self._portal_history = self._history_path(scopes[1][1])
+            # Pre-upgrade settings have no epoch. Untagged SQLite rows are
+            # never trusted. The first subsequent change retires "initial".
+            self._portal_rival_epoch = scopes[1][1].get("_portal_rival_epoch", "initial")
+            if not isinstance(self._portal_rival_epoch, str) or not self._portal_rival_epoch:
+                raise AccountError("Invalid Portal rival cache generation")
+            if self.image_path_overridden:
+                effective['image_save_path'] = self._account_paths.account.image_path
+            for key, val in effective.items():
+                setattr(self, key, val)
             self.developer_api_enabled = data.get('developer_api_enabled') is True
             api_port = data.get('developer_api_port')
             self.developer_api_port = (
@@ -170,23 +285,49 @@ class Config:
                 self.summary_exit_filename = 'datetime'
             self._normalize_discord_rules()
             self._normalize_rival_config()
+            self._loaded_store = self._store_snapshot(scopes[1][1])
             logger.info(f"config.json ロード完了")
-        except FileNotFoundError:
-            self.developer_api_enabled = False
-            self.developer_api_port = DEVELOPER_API_DEFAULT_PORT
-            logger.info("config.json が見つかりません。デフォルト設定を使用します。")
         except Exception:
-            logger.error(f"config.json ロード失敗:\n{traceback.format_exc()}")
+            logger.error("config.json ロード失敗")
+            if self._account_paths is not None:
+                raise
 
     def save_config(self):
-        """設定を config.json に保存する。"""
+        """Atomically update common settings and the bound account and store.
+
+        Keep existing unknown/default/other profile keys. A failed write never
+        truncates the previous file; return False and restore disk values.
+        """
         try:
-            data = {k: v for k, v in self.__dict__.items()
-                    if not k.startswith('_')}
-            with open(self._config_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            data = self._read_config()
+            values = {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
+            if self.image_path_overridden:
+                values['image_save_path'] = self._common_image_save_path
+            scopes = self._scopes(data)
+            store = scopes[1][1]
+            if self._store_snapshot(store) != self._loaded_store:
+                raise AccountError("Store settings changed; reload before saving")
+            history = self._history_path(store, saving=True)
+            # Commit cache invalidation together with the credential, before
+            # any best-effort SQLite cleanup. Even X -> Y -> X starts fresh.
+            if store.get("portal_token", "") != self.portal_token:
+                store["_portal_rival_epoch"] = uuid4().hex
+            for keys, profile in scopes:
+                for key in keys:
+                    profile[key] = values.pop(key)
+            data.update(values)
+            write_json_atomic(Path(self._config_file), data)
+            self._loaded_store = self._store_snapshot(scopes[1][1])
+            self._portal_history = history
+            self._portal_rival_epoch = store.get("_portal_rival_epoch", "initial")
+            return True
         except Exception:
-            logger.error(f"config.json 保存失敗:\n{traceback.format_exc()}")
+            logger.error("config.json 保存失敗")
+            try:
+                self.load_config()
+            except Exception:
+                pass
+            return False
 
     def _normalize_rival_config(self):
         """旧形式のライバル設定に enabled を補完する。"""

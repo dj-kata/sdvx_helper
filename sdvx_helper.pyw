@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
-from PySide6.QtCore import QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QTimer, Qt, Signal, Slot, QLockFile
 
 try:
     import keyboard
@@ -26,18 +26,21 @@ except ImportError:
 from src.capture_identity import capture_input_key
 from src.chart_detect_diagnostics import ChartDetectDiagnostics
 from src.config import Config, DEVELOPER_API_CONFIG_KEYS
+from src.accounts import Accounts, AccountError, DEFAULT_ID
+from src.account_runtime import can_change_account, check_target, clear_active_outputs, account_summary_images
+from src.account_dialog import AccountDialog
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
 from src.obs_websocket_manager import OBSWebSocketManager
 from src.songinfo import SongDatabase, update_musiclist_from_remote
 from src.screen_reader import ScreenReader
 from src.result import OneResult
-from src.result_database import ResultDatabase
+from src.result_database import BatchRecoveryError, ResultDatabase
 from src.define import DETECT_CAPTURE_DELAY
 from src.logger import get_logger
 
 from src.config_dialog import ConfigDialog
-from src.score_viewer import ScoreViewer
+from src.score_viewer import ScoreViewer, PortalDeleteJob
 from src.obs_dialog import OBSControlDialog
 from src.discord_dialog import DiscordConfigDialog
 from src.discord_webhook import (
@@ -54,6 +57,7 @@ from src.official_csv_import import read_score_csv
 from src.rival_data import RivalManager
 from src.portal_cleanup import cleanup_legacy_portal_file
 from src.portal_manager import PortalManager
+from src.portal_exit import PortalExitOutcome, run_exit_portal_upload, exit_warning
 from src.summary_generator import (
     capture_summary_item_from_screen,
     generate_summary,
@@ -95,13 +99,31 @@ class MainWindow(MainWindowUI):
 
     musiclist_update_finished = Signal(bool)
     select_score_register_requested = Signal()
+    save_image_requested = Signal()
 
-    def __init__(self):
-        self.config = Config()
+    def __init__(self, accounts=None):
+        self.accounts = accounts if accounts is not None else Accounts()
+        self._account_closing = False
+        self._account_unfinished = False
+        # Failed writes survive capture resets and later plays. Only the
+        # successful settlement of that same result may remove its marker.
+        self._account_pending_result_keys = set()
+        self._account_config_dialog = None
+        self._account_pending_registry = None
+        self._account_paths = self.accounts.paths()
+        self.config = Config(account_paths=self._account_paths)
+        # Existing legacy startup still performs its historical migration.
+        # An account-aware session must reject corrupt DBs rather than fall back.
+        if self.accounts.path.exists():
+            check_target(self._account_paths)
         super().__init__(self.config)
 
         self.song_database = SongDatabase()
-        self.result_database = ResultDatabase(config=self.config)
+        self.result_database = ResultDatabase(config=self.config, account_paths=self._account_paths,
+                                              start_services=False)
+        if self.accounts.path.exists():
+            clear_active_outputs(self.accounts.root)
+        self.result_database.start_services()
         self.screen_reader = ScreenReader(
             song_db=self.song_database,
             orientation=self._parse_orientation(self.config.screen_orientation_override),
@@ -117,7 +139,8 @@ class MainWindow(MainWindowUI):
         )
 
         # Portal連携マネージャー
-        self.portal_manager = PortalManager(token=self.config.portal_token)
+        self.portal_manager = PortalManager(token=self.config.portal_token,
+                                           history_path=self.config.portal_history)
         self.portal_manager.load_cache()   # 前回キャッシュを即時反映
         self.result_database.portal_manager = self.portal_manager # ResultDatabaseにPortalManagerを連携
         self.result_database.broadcast_vf_data()   # マスタ反映後のデータを配信
@@ -131,19 +154,29 @@ class MainWindow(MainWindowUI):
         self.select_score_register_requested.connect(
             self.register_select_score_from_hotkey, Qt.QueuedConnection
         )
+        self.save_image_requested.connect(self.save_image, Qt.QueuedConnection)
         QTimer.singleShot(100, self._update_musiclist_async)
 
         # ライバルマネージャー（Portal取得も同時に行う）
-        self.rival_manager = RivalManager(parent=self)
+        self.rival_manager = RivalManager(
+            parent=self, db_path=self._account_paths.rival_db,
+            legacy_cache_path=RivalManager.CACHE_PATH if self.config.store_id == DEFAULT_ID else None,
+        )
+        self.rival_manager.storage_recovery_failed.connect(
+            self._on_rival_storage_recovery_failed, Qt.QueuedConnection,
+        )
+        self.result_database.rival_manager = self.rival_manager
         self.rival_manager.load_cache(
             self.config.rivals,
             include_portal=bool(self.config.portal_token),
+            portal_epoch=self.config.portal_rival_epoch,
         )
-        self.result_database.rival_manager = self.rival_manager
-        portal_fn = (self.portal_manager.get_rivals
-                     if self.config.portal_token else None)
-        QTimer.singleShot(2000, lambda: self.rival_manager.start_fetch(
-            self.config.rivals, portal_fetch_fn=portal_fn))
+        def fetch_startup_rivals():
+            if not self._account_closing:
+                self.rival_manager.start_fetch(
+                    self.config.rivals,
+                    portal_fetch_fn=self.portal_manager.get_rivals if self.portal_manager.token else None)
+        QTimer.singleShot(2000, fetch_startup_rivals)
 
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
@@ -162,6 +195,7 @@ class MainWindow(MainWindowUI):
         self.startup_total_vf: int = self.result_database.get_total_vf()
         self.last_saved_song: str = "---"
         self.score_viewer = None
+        self._portal_delete_job = PortalDeleteJob(self)
 
         # 状態変数
         self.detect_enter_time: float = 0.0   # detect状態に入った時刻
@@ -176,7 +210,7 @@ class MainWindow(MainWindowUI):
         self._reset_result_capture()
         self._result_summary_items = []        # 保存有無に関係なく当日summaryへ使う切り出しパーツ
         self._text_summary_results = []        # テキスト版summary用の当日リザルト
-        self._portal_pending_results = []      # 今回の起動中に自己ベスト更新したPortal送信対象
+        self._portal_pending_results = self.portal_manager.pending_results
 
         self.rival_manager.rivals_loaded.connect(
             self._on_rival_data_changed, Qt.QueuedConnection
@@ -186,9 +220,9 @@ class MainWindow(MainWindowUI):
         self._count_today_plays()
         QTimer.singleShot(100, lambda: self.result_database.broadcast_today_results_data(
             self.start_time_with_offset
-        ))
-        QTimer.singleShot(100, self.broadcast_session_stats_data)
-        QTimer.singleShot(100, self._load_recent_result_images_for_summary)
+        ) if not self._account_closing else None)
+        QTimer.singleShot(100, lambda: self.broadcast_session_stats_data() if not self._account_closing else None)
+        QTimer.singleShot(100, lambda: self._load_recent_result_images_for_summary() if not self._account_closing else None)
 
         # UI初期化
         self.game_overlay = GameOverlay(self)
@@ -201,7 +235,7 @@ class MainWindow(MainWindowUI):
         self.obs_manager.connect()
 
         # 起動直後のOBS設定警告
-        QTimer.singleShot(1000, self._check_obs_configuration)
+        QTimer.singleShot(1000, lambda: self._check_obs_configuration() if not self._account_closing else None)
 
         # OBSトリガー: アプリ起動時
         self._execute_obs_triggers('app_start')
@@ -322,7 +356,11 @@ class MainWindow(MainWindowUI):
             items = []
             candidates = []
 
-            if image_dir.exists():
+            if self.accounts.path.exists():
+                # The score store, not the common image directory, authorizes
+                # summary restoration; shared accounts may use distinct folders.
+                candidates = account_summary_images(self.result_database.results, start_time)
+            elif image_dir.exists():
                 candidates = sorted(
                     (
                         p for ext in ("*.png", "*.jpg", "*.jpeg")
@@ -335,21 +373,24 @@ class MainWindow(MainWindowUI):
 
             from PIL import Image
 
+            # Saved-image OCR is not a live capture. Keep the live frame,
+            # orientation, failure counts and diagnostics untouched.
+            saved_reader = ScreenReader(self.song_database)
             for path in candidates:
                 try:
                     with Image.open(path) as img:
-                        self.screen_reader.update_screen(expand_result_info_area(img))
-                        if not self.screen_reader.detect_screen().is_result_screen():
+                        saved_reader.update_screen(expand_result_info_area(img))
+                        if not saved_reader.detect_screen().is_result_screen():
                             skipped_non_result += 1
                             continue
 
                         mtime = int(path.stat().st_mtime)
-                        data = self.screen_reader.read_from_result()
+                        data = saved_reader.read_from_result()
                         if not self._should_include_saved_summary_image(data, mtime):
                             skipped_no_update += 1
                             continue
 
-                        screen = self.screen_reader.corrected_screen
+                        screen = saved_reader.corrected_screen
                         if screen is None:
                             continue
                         item = capture_summary_item_from_screen(screen, mtime)
@@ -510,7 +551,7 @@ class MainWindow(MainWindowUI):
             logger.warning("keyboardライブラリが利用できません。グローバルホットキーは無効です。")
             return
         try:
-            keyboard.add_hotkey('f6', self.save_image, suppress=False)
+            keyboard.add_hotkey('f6', lambda: self.save_image_requested.emit(), suppress=False)
             keyboard.add_hotkey(
                 'f7',
                 lambda: self.select_score_register_requested.emit(),
@@ -534,6 +575,12 @@ class MainWindow(MainWindowUI):
     @Slot()
     def register_select_score_from_hotkey(self):
         """F7: 選曲画面から現在曲の自己ベストを登録する。"""
+        if self.__dict__.get("_account_closing", False):
+            return
+        if getattr(getattr(self, "result_database", None), "storage_is_unsafe", False) is True:
+            self.statusBar().showMessage(
+                "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.", 0)
+            return
         if self.current_mode != detect_mode.select:
             logger.info(f"F7選曲登録スキップ: 選曲画面ではありません mode={self.current_mode}")
             self.statusBar().showMessage("選曲画面ではないのでスキップします", 3000)
@@ -588,6 +635,8 @@ class MainWindow(MainWindowUI):
                 )
             else:
                 self.statusBar().showMessage("更新がなかったため登録をスキップしました", 3000)
+        except BatchRecoveryError as exc:
+            self.statusBar().showMessage(str(exc), 0)
         except Exception:
             logger.error(f"F7選曲登録エラー:\n{traceback.format_exc()}")
             self.statusBar().showMessage("選曲画面からの登録でエラーが発生しました", 5000)
@@ -640,6 +689,8 @@ class MainWindow(MainWindowUI):
 
     def _portal_fetch_musiclist(self):
         """バックグラウンドで楽曲マスタを取得する"""
+        if self.__dict__.get("_account_closing", False):
+            return
         import threading
         def _fetch():
             ok = self.portal_manager.get_musiclist()
@@ -650,17 +701,19 @@ class MainWindow(MainWindowUI):
                 self.result_database.broadcast_stats_data()
             else:
                 logger.warning('Portal楽曲マスタ取得失敗')
-        threading.Thread(target=_fetch, daemon=True).start()
+        threading.Thread(target=_fetch, daemon=True, name="SDVXAccountJob").start()
 
     def _update_musiclist_async(self):
         """楽曲DB更新フック。v2では旧musiclist.pkl更新を行わない。"""
+        if self.__dict__.get("_account_closing", False):
+            return
         import threading
 
         def _fetch():
             ok = update_musiclist_from_remote()
             self.musiclist_update_finished.emit(ok)
 
-        threading.Thread(target=_fetch, daemon=True, name="MusiclistRefreshThread").start()
+        threading.Thread(target=_fetch, daemon=True, name="SDVXAccountJob").start()
 
     @Slot(bool)
     def _on_musiclist_update_finished(self, ok: bool):
@@ -673,13 +726,146 @@ class MainWindow(MainWindowUI):
         self.result_database.broadcast_stats_data()
         logger.info(f"楽曲DB再読み込み完了: {len(self.song_database)} 曲")
 
+    def _rival_storage_blocks_results(self):
+        paths = getattr(self, "_account_paths", None)
+        rival = getattr(self, "rival_manager", None)
+        return (getattr(self.result_database, "rival_storage_blocks_results", False) is True
+                or (getattr(rival, "storage_is_unsafe", False) is True
+                    and paths is not None and paths.score_db == paths.rival_db))
+
+    def _rival_recovery_message(self):
+        jp = self.config.language == "ja"
+        if self._rival_storage_blocks_results():
+            return ("共有DBのライバル処理の復旧に失敗しました。書込みを停止しました。再起動してください。" if jp else
+                    "Shared database rival recovery failed. Result writes stopped; restart the app.")
+        return ("ライバルDBの復旧に失敗しました。アカウント切替前に再起動してください。" if jp else
+                "Rival database recovery failed. Restart before switching accounts.")
+
+    @Slot()
+    def _on_rival_storage_recovery_failed(self):
+        self.statusBar().showMessage(self._rival_recovery_message(), 0)
+
+    def _account_busy(self):
+        import threading
+        if any(t.name in ("SDVXAccountJob", "SDVXSummary", "DiscordWebhookThread",
+                          "UnknownJacketWebhookThread", "MissingJacketHashWebhookThread", "DiscordUnknownResultWebhookThread") for t in threading.enumerate()):
+            return True
+        if (getattr(self.rival_manager, "storage_is_unsafe", False) is True
+                or getattr(self.rival_manager, "storage_is_busy", False) is True):
+            return True
+        rival_worker = getattr(self.rival_manager, "_worker", None)
+        if rival_worker is not None and rival_worker.isRunning():
+            return True
+        dialog = self._account_config_dialog
+        if dialog is not None and any(
+            w is not None
+            for w in (getattr(dialog, n, None) for n in
+                      ("_alllog_worker", "_img_worker", "_portal_upload_worker"))
+        ):
+            return True
+        if getattr(getattr(self, "_portal_delete_job", None), "busy", False) is True:
+            return True
+        if self.score_viewer is not None and (
+            self.score_viewer.isVisible() or self.score_viewer._delete_worker is not None
+            or getattr(self.score_viewer, "_pending_delete_entry", None) is not None
+        ):
+            return True
+        return False
+
+    def _can_change_account(self):
+        if (self.result_database.storage_is_unsafe is True
+                or self.result_database.storage_is_busy is True):
+            return False
+        if not can_change_account(
+                self.current_mode,
+                unfinished=self._account_unfinished or bool(self.__dict__.get("_account_pending_result_keys")),
+                busy=self._account_busy()):
+            return False
+        # Selection is rechecked after any nested modal event loop. Do not
+        # start recognizing a game while tearing down this account.
+        if self.obs_manager.is_capture_ready():
+            self.obs_manager.screenshot()
+            if self.obs_manager.screen is None:
+                return self.current_mode == detect_mode.init
+            self.screen_reader.update_screen(self.obs_manager.screen)
+            return self.screen_reader.detect_screen() == detect_mode.select
+        return self.current_mode == detect_mode.init
+
+    def _accept_account_registry(self, candidate):
+        jp = self.config.language == "ja"
+        try:
+            if not self._can_change_account():
+                if getattr(self.rival_manager, "storage_is_unsafe", False) is True:
+                    raise AccountError(self._rival_recovery_message())
+                raise AccountError("処理中またはプレー未確定です。" if jp else
+                                   "Wait until processing and the current play finish.")
+            candidate.validate()
+            changed = candidate.active != self.accounts.active
+            if changed:
+                paths = candidate.paths()
+                Config(account_paths=paths)
+                check_target(paths, writable=True)
+                # Recheck after potentially slow DB preflight and before
+                # committing any registry change.
+                if not self._can_change_account():
+                    raise AccountError("プレー中は切り替えできません。" if jp else "Cannot switch during play.")
+                # Commit the choice only after old-account shutdown. The
+                # current Config/DB remains bound to its original account.
+                self._account_pending_registry = candidate
+                if not self.close():
+                    self._account_pending_registry = None
+                    self.refresh_account_menu()
+            else:
+                candidate.save()
+                self.accounts = candidate
+                self.refresh_account_menu()
+        except Exception as exc:
+            logger.warning("Account operation failed: %s", type(exc).__name__)
+            QMessageBox.warning(self, "アカウント" if jp else "Account", str(exc))
+            self.refresh_account_menu()
+
+    def open_account_dialog(self):
+        jp = self.config.language == "ja"
+        if not self._can_change_account():
+            if getattr(self.rival_manager, "storage_is_unsafe", False) is True:
+                QMessageBox.warning(self, "アカウント" if jp else "Account",
+                                    self._rival_recovery_message())
+                return
+            QMessageBox.warning(self, "アカウント" if jp else "Account",
+                                "プレー・データ処理を終了してから操作してください。" if jp else
+                                "Finish the play and other data operations first.")
+            return
+        dialog = AccountDialog(self.accounts, japanese=jp, parent=self)
+        if dialog.exec():
+            self._accept_account_registry(dialog.accounts)
+
+    def switch_account(self, account_id):
+        if account_id == self.accounts.active_id:
+            self.refresh_account_menu()
+            return
+        jp = self.config.language == "ja"
+        prompt = ("切り替えるために終了します。完全に終了してから再起動してください。" if jp else
+                  "The application will close. Restart only after it has fully exited.")
+        if QMessageBox.question(self, "アカウント" if jp else "Account", prompt) != QMessageBox.Yes:
+            self.refresh_account_menu()
+            return
+        candidate = self.accounts.copy()
+        candidate.select(account_id)
+        self._accept_account_registry(candidate)
+
     def open_config_dialog(self):
         """設定ダイアログを開く"""
+        old_dialog = getattr(self, "_account_config_dialog", None)
+        if old_dialog is not None and (old_dialog.isVisible() or old_dialog.has_active_workers()):
+            old_dialog.raise_()
+            old_dialog.activateWindow()
+            return
         previous_config = deepcopy(vars(self.config))
         dialog = ConfigDialog(self.config, self.result_database,
                               rival_manager=self.rival_manager,
                               portal_manager=self.portal_manager,
-                              screen_reader=self.screen_reader, parent=self)
+                              parent=self)
+        self._account_config_dialog = dialog
         dialog.result_images_import_requested.connect(self._on_result_images_imported)
         dialog.import_finished.connect(self._on_any_data_imported)
         if dialog.exec():
@@ -707,7 +893,14 @@ class MainWindow(MainWindowUI):
 
     def open_score_viewer(self):
         """スコアビューワを開く"""
-        if self.score_viewer is not None and self.score_viewer.isVisible():
+        if self.__dict__.get("_account_closing", False):
+            return
+        if self.score_viewer is not None and (
+            self.score_viewer.isVisible()
+            or getattr(getattr(self, "_portal_delete_job", None), "busy", False) is True
+            or getattr(self.score_viewer, "_pending_delete_entry", None) is not None
+        ):
+            self.score_viewer.show()
             self.score_viewer.raise_()
             self.score_viewer.activateWindow()
             return
@@ -716,6 +909,7 @@ class MainWindow(MainWindowUI):
             rival_manager=self.rival_manager,
             portal_manager=self.portal_manager,
             app_version=f"v.{SWVER}",
+            portal_delete_job=self._portal_delete_job,
         )
         self.score_viewer.show()
 
@@ -734,6 +928,9 @@ class MainWindow(MainWindowUI):
     def import_score_csv(self):
         jp = self.config.language == 'ja'
         title = self.ui.menu.import_score_csv
+        if self.result_database.storage_is_unsafe is True:
+            QMessageBox.warning(self, title, "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.")
+            return
         filename, _ = QFileDialog.getOpenFileName(self, title, '', 'CSV (*.csv)')
         if not filename:
             return
@@ -778,9 +975,17 @@ class MainWindow(MainWindowUI):
             self.score_viewer.refresh_data()
 
     def _on_any_data_imported(self):
-        """何らかのデータ（alllog / images）がインポートされた際の処理"""
+        """インポート完了または復旧後、確定したDBの表示を再配信する。"""
+        if (self.result_database.storage_is_unsafe is True
+                or self.result_database.storage_is_busy is True):
+            return
         if self.score_viewer is not None and self.score_viewer.isVisible():
             self.score_viewer.refresh_data()
+        self.result_database.broadcast_stats_data()
+        self.result_database.broadcast_vf_data()
+        self.result_database.broadcast_today_results_data(self.start_time_with_offset)
+        if self.current_title and self.current_diff:
+            self.result_database.broadcast_cursong_data(self.current_title, self.current_diff)
 
     def _apply_config_changes(self, previous_config=None):
         """設定変更を全モジュールに反映。APIのみの変更は配信し直さない。"""
@@ -1007,6 +1212,10 @@ class MainWindow(MainWindowUI):
 
     def main_loop(self):
         """メインループ - 100ms毎に呼ばれる"""
+        if (self.__dict__.get("_account_closing", False)
+                or self.result_database.storage_is_unsafe is True
+                or self._rival_storage_blocks_results() is True):
+            return
         api = self.__dict__.get("_developer_api_state")
         try:
             # OBS controls can change the shared capture config in a modal
@@ -1107,13 +1316,25 @@ class MainWindow(MainWindowUI):
                     self._result_spout_token = token
                     self._process_result()
 
-        except Exception:
+        except Exception as exc:
             logger.error(f"メインループエラー:\n{traceback.format_exc()}")
+            if self.result_database.storage_is_unsafe is True:
+                # Do not retry a potentially durable write after a failed
+                # recovery. main_loop is gated on this flag on later ticks.
+                self.statusBar().showMessage(str(exc), 10000)
 
     def _on_mode_changed(self, old: detect_mode, new: detect_mode):
         """モード変更時の処理"""
         import time
         logger.info(f"モード変更: {old.name} → {new.name}")
+        if new == detect_mode.play or new.is_result_screen():
+            self._account_unfinished = True
+        elif new == detect_mode.select:
+            # A positively recognized selection ends an abandoned play or
+            # unreadable result. An init miss/disconnect alone does not.
+            # A validated result whose DB write failed remains unresolved,
+            # even if a later independent play was successfully saved.
+            self._account_unfinished = bool(self.__dict__.get("_account_pending_result_keys"))
         if old == detect_mode.detect and new != detect_mode.detect and not self.detect_read_done:
             elapsed = time.time() - self.detect_enter_time if self.detect_enter_time else 0.0
             logger.warning(
@@ -1167,6 +1388,7 @@ class MainWindow(MainWindowUI):
 
     def _reset_result_capture(self):
         """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
+        self._account_result_epoch = object()
         self._result_spout_token = None
         self.result_timestamp: int | None = None
         self.result_data_pre: tuple | None = None
@@ -1584,7 +1806,15 @@ class MainWindow(MainWindowUI):
         )
         should_include_summary = self._should_include_summary_result(is_result_updated)
 
+        pending = self.__dict__.setdefault("_account_pending_result_keys", set())
+        # This marker identifies the candidate before attempting a durable DB
+        # write. A different capture epoch must never settle an older failure.
+        pending_key = (self.__dict__.setdefault("_account_result_epoch", object()),
+                       result.timestamp, title, diff, score, exscore, lamp)
+        pending.add(pending_key)
         added = self.result_database.add(result)
+        # add() has committed, or returned its existing no-new-row result.
+        pending.discard(pending_key)
         self._last_handled_result_key = (title, diff, score, exscore, lamp)
         self._result_registered = True
         if api is not None:
@@ -1595,7 +1825,12 @@ class MainWindow(MainWindowUI):
                 previous=(pre_score, pre_exscore, pre_lamp), updated=is_result_updated,
             )
         if added:
+            # Keep the existing settlement and notification order. A failed
+            # final save still vetoes switching, without making the handled
+            # result eligible for a duplicate automatic insertion.
+            pending.add(pending_key)
             self.result_database.save()
+            pending.discard(pending_key)
             self.play_count += 1
             if is_result_updated:
                 self._portal_pending_results.append(result)
@@ -1649,7 +1884,20 @@ class MainWindow(MainWindowUI):
                         logger.info(f"画像保存スキップ(更新なし): {result}")
 
             if self._result_image_path is not None:
-                self.result_database.update_result_image_path(result, str(self._result_image_path))
+                try:
+                    updated_path = self.result_database.update_result_image_path(result, str(self._result_image_path))
+                except BatchRecoveryError as exc:
+                    QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+                    return
+                if updated_path is False:
+                    message = ("リザルトは登録済みですが画像パスの保存に失敗しました。"
+                               if self.config.language == "ja" else
+                               "Result saved, but its image path could not be linked.")
+                    self.statusBar().showMessage(message, 10000)
+                    if self.result_database.storage_is_unsafe is True:
+                        QMessageBox.critical(self, "DBエラー / Database error",
+                            message + "\n再起動してください。 / Restart the app.")
+                    return
 
             logger.info(f"リザルト登録: {result}")
             self.statusBar().showMessage(f"リザルト登録: {get_title_with_chart(title, diff)}", 10000)
@@ -1842,6 +2090,8 @@ class MainWindow(MainWindowUI):
 
     def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None):
         """現在の画面キャプチャを保存する"""
+        if self.__dict__.get("_account_closing", False):
+            return False
         try:
             image_format = getattr(self.config, 'image_save_format', 'png')
             if image_format not in ('png', 'jpg'):
@@ -1868,6 +2118,8 @@ class MainWindow(MainWindowUI):
             filename = escape_for_filename(filename)
             os.makedirs(self.config.image_save_path, exist_ok=True)
             full_path = Path(self.config.image_save_path) / filename
+            if getattr(self.config, "account_id", DEFAULT_ID) != DEFAULT_ID:
+                full_path = full_path.with_stem(full_path.stem + "_" + self.config.account_id)
 
             if screen is None and self.obs_manager.is_capture_ready():
                 self.obs_manager.screenshot()
@@ -1932,6 +2184,8 @@ class MainWindow(MainWindowUI):
                 prefix = now.strftime('%Y%m%d_%H%M')
 
             filename = f"{prefix}_sdvx_summary.jpg"
+            if getattr(self.config, "account_id", DEFAULT_ID) != DEFAULT_ID:
+                filename = f"{prefix}_sdvx_summary_{self.config.account_id}.jpg"
             dst_dir = Path(self.config.image_save_path)
             dst_dir.mkdir(parents=True, exist_ok=True)
             dst = dst_dir / filename
@@ -1949,63 +2203,133 @@ class MainWindow(MainWindowUI):
     # ── 終了処理 ──────────────────────────────────────────────────────────────
 
     def closeEvent(self, event):
-        """アプリ終了時の処理"""
+        """Quiesce the old account before committing a pending registry choice."""
+        # Reentrant event processing during shutdown must not save a choice
+        # before services have joined. A normal window close accepts once.
+        if self.__dict__.get("_account_closing", False):
+            event.ignore()
+            return
+        dialog = self.__dict__.get("_account_config_dialog")
+        if dialog is not None and dialog.has_active_workers():
+            dialog._wait_for_workers()
+            event.ignore()
+            return
+        portal_job = self.__dict__.get("_portal_delete_job")
+        viewer = self.__dict__.get("score_viewer")
+        if (getattr(portal_job, "busy", False) is True
+                or (viewer is not None
+                    and getattr(viewer, "_pending_delete_entry", None) is not None)):
+            event.ignore()
+            QMessageBox.warning(self, "Portal",
+                "Portal削除処理が完了してから終了してください。 / "
+                "Wait for Portal deletion to finish before closing.")
+            return
+        if portal_job is not None:
+            portal_job.stop_accepting()
+        self._account_closing = True
+        pending = self.__dict__.get("_account_pending_registry")
+        self._account_shutdown_ok = True
+        portal_in_flight = False
+        # A recovery failure or unresolved batch must never publish its
+        # memory caches, send Portal data or commit a next-account choice.
+        storage_safe = (self.result_database.storage_is_unsafe is not True
+                        and self.result_database.storage_is_busy is not True)
+        if not storage_safe:
+            self._account_shutdown_ok = False
+
+        def attempt(action):
+            try:
+                result = action()
+                if result is False:
+                    self._account_shutdown_ok = False
+                return result
+            except Exception:
+                self._account_shutdown_ok = False
+                logger.exception("Account shutdown step failed")
+                return False
+
+        logger.info("アプリ終了処理開始")
+        attempt(self.main_timer.stop)
+        attempt(self.display_timer.stop)
+        attempt(self.remove_global_hotkeys)
         discovery, self._mobile_url_discovery = self._mobile_url_discovery, None
         if discovery is not None:
-            discovery.close()
-        logger.info("アプリ終了処理開始")
-        self._stop_developer_api()
+            attempt(discovery.close)
+        attempt(self._stop_developer_api)
         if self._developer_play_diagnostics is not None:
-            self._developer_play_diagnostics.close()
-        try:
+            attempt(self._developer_play_diagnostics.close)
+
+        def reload_bound_config():
             self.config.load_config()
             self.obs_manager.set_config(self.config)
-        except Exception:
-            logger.error(f"終了時config再読み込みエラー:\n{traceback.format_exc()}")
-        self._execute_obs_triggers('app_end')
-        QApplication.processEvents()
-        self.remove_global_hotkeys()
-        self.game_overlay.set_enabled(False)
-        self.obs_manager.spout_capture.stop()
-        self.obs_manager.disconnect()
-        self.rival_manager.shutdown()
-        self.result_database.shutdown()
-        self.save_window_geometry()
+            self.portal_manager.update_token(self.config.portal_token, history_path=self.config.portal_history)
+        config_ok = attempt(reload_bound_config) is not False
+        if config_ok:
+            attempt(lambda: self._execute_obs_triggers('app_end'))
+        if pending is None:
+            attempt(QApplication.processEvents)
+        attempt(lambda: self.game_overlay.set_enabled(False))
+        attempt(self.obs_manager.spout_capture.stop)
+        attempt(self.obs_manager.disconnect)
+        attempt(self.rival_manager.shutdown)
+        if self.score_viewer is not None:
+            attempt(self.score_viewer.close)
+            if getattr(self.score_viewer, "_config_save_ok", None) is False:
+                self._account_shutdown_ok = False
 
-        # CSV出力
-        csv_path = self.config.csv_export_path or None
-        self.result_database.write_best_csv(csv_path=csv_path)
-        self.result_database.write_daily_play_count_csv(csv_path=csv_path)
-
-        self._save_summary_image_on_exit()
-
-        # Portal: 今回の起動中に自己ベスト更新したリザルトだけ送信（最大15秒待機）
-        if self.config.portal_token and self._portal_pending_results:
-            import threading
-            total_vf = self.result_database.get_total_vf()
-            def _upload():
+        # Finish output from the old store and account. Never use an invalid
+        # reloaded config for a personal export or external request.
+        if config_ok:
+            if pending is None:
+                attempt(self.save_window_geometry)
+            else:
+                # Explicit save success is required at the switch boundary.
+                if attempt(self.save_window_geometry) is not True:
+                    self._account_shutdown_ok = False
+                    config_ok = False
+        if config_ok and storage_safe:
+            csv_path = self.config.csv_export_path or None
+            attempt(lambda: self.result_database.write_best_csv(csv_path=csv_path))
+            attempt(lambda: self.result_database.write_daily_play_count_csv(csv_path=csv_path))
+            attempt(self._save_summary_image_on_exit)
+            if self.config.portal_token and self._portal_pending_results:
                 try:
-                    self.portal_manager.upload_scores(
-                        self.result_database,
-                        results=list(self._portal_pending_results),
+                    total_vf = self.result_database.get_total_vf()
+                    outcome = run_exit_portal_upload(
+                        self.portal_manager, self.result_database,
+                        self._portal_pending_results,
                         player_name=self.config.player_name or 'NONAME',
                         volforce=f'{total_vf / 1000:.3f}',
                     )
-                except Exception:
-                    logger.error(f'Portal送信エラー:\n{traceback.format_exc()}')
-            t = threading.Thread(target=_upload, daemon=False)
-            t.start()
-            t.join(timeout=15)
+                except Exception as exc:
+                    logger.warning("Could not prepare Portal exit upload: %s", type(exc).__name__)
+                    outcome = PortalExitOutcome("uncertain")
+                # A resolved Portal failure does not prevent a registry change.
+                # A still-running non-daemon upload is bound to the old account;
+                # retain its registry until the process fully exits, then a
+                # fresh switch can be requested. Never auto-retry any outcome.
+                portal_in_flight = outcome.in_flight
+                message = exit_warning(outcome, self.config.language == "ja")
+                if message:
+                    QMessageBox.warning(self, "Portal", message)
 
-        if self.score_viewer is not None:
-            self.score_viewer.close()
-
-        self.main_timer.stop()
-        self.display_timer.stop()
-        self._stop_developer_api(timeout=4.0)
+        if pending is not None:
+            attempt(self.result_database.clear_account_broadcasts)
+        attempt(self.result_database.shutdown)
+        attempt(lambda: self._stop_developer_api(timeout=4.0))
         if self._developer_api_server is not None:
+            self._account_shutdown_ok = False
             logger.warning("Developer API listener did not finish during application shutdown")
-
+        if pending is not None:
+            try:
+                if not self._account_shutdown_ok or portal_in_flight:
+                    raise AccountError("Old account shutdown did not finish")
+                pending.save()
+            except Exception as exc:
+                logger.warning("Account switch not saved: %s", type(exc).__name__)
+                if not portal_in_flight or not self._account_shutdown_ok:
+                    QMessageBox.warning(self, "アカウント / Account",
+                                        "切替を保存できませんでした。再起動時は元のアカウントです。 / Switch failed; the original account remains selected.")
         logger.info("アプリケーション終了")
         event.accept()
 
@@ -2017,7 +2341,21 @@ def main():
 
     if cleanup_legacy_portal_file():
         logger.info("同梱値と一致する旧Portalファイルを削除しました")
-    window = MainWindow()
+    # Prevent two app sessions from caching/writing the same SQLite store.
+    # Keep the lock until the process exits; a new account must not run in
+    # parallel with a closing session.
+    global _account_session_lock
+    _account_session_lock = QLockFile(str(Path(".sdvx-account-session.lock").resolve()))
+    _account_session_lock.setStaleLockTime(0)
+    if not _account_session_lock.tryLock(0):
+        QMessageBox.warning(None, "SDVX Helper", "アプリの別プロセスを終了してください。 / Close the other application instance.")
+        return
+    try:
+        window = MainWindow()
+    except Exception as exc:
+        logger.error("Account startup failed: %s", type(exc).__name__)
+        QMessageBox.critical(None, "SDVX Helper", "設定またはDBを読み込めません。書き込み先は変更していません。 / Could not load the account settings or database.")
+        return
     icon_path = Path('src/icon.ico')
     if icon_path.exists():
         window.setWindowIcon(QIcon(str(icon_path)))

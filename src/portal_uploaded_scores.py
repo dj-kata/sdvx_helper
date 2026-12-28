@@ -63,7 +63,9 @@ class _CompatUnpickler(pickle.Unpickler):
 class ManageUploadedScores:
     """out/uploaded_score.pkl に送信済みスコアリストを永続化するクラス。"""
 
-    def __init__(self):
+    def __init__(self, path: str | Path | None = None):
+        # Bind this manager to a single store and credential.
+        self._path = Path(UPLOADED_SCORE_PATH if path is None else path).absolute()
         self.scores: List[OneUploadedScore] = []
         self._generation = None
         self.load()
@@ -110,10 +112,9 @@ class ManageUploadedScores:
                     return True
         return False
 
-    @staticmethod
-    def _disk_generation():
+    def _disk_generation(self):
         try:
-            st = Path(UPLOADED_SCORE_PATH).stat()
+            st = self._path.stat()
             return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
         except FileNotFoundError:
             return None
@@ -121,7 +122,7 @@ class ManageUploadedScores:
     def _read_locked(self):
         # Existing corrupt/unreadable data must never be replaced with an empty list.
         generation = self._disk_generation()
-        scores = [] if generation is None else load_uploaded_scores_from_path(UPLOADED_SCORE_PATH)
+        scores = [] if generation is None else load_uploaded_scores_from_path(self._path)
         if self._disk_generation() != generation:
             raise OSError("Portal history changed during read")
         self.scores = scores
@@ -136,6 +137,12 @@ class ManageUploadedScores:
                 self.scores = []
                 self._generation = None
 
+    def verified_snapshot(self):
+        """Do not mistake unreadable upload history for an empty store."""
+        with _HISTORY_LOCK:
+            self._read_locked()
+            return list(self.scores)
+
     def snapshot(self):
         """Read the current published snapshot, not a stale manager cache."""
         with _HISTORY_LOCK:
@@ -147,7 +154,7 @@ class ManageUploadedScores:
             return list(self.scores)
 
     def _write_locked(self, scores):
-        target = Path(UPLOADED_SCORE_PATH)
+        target = self._path
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:

@@ -22,11 +22,11 @@ from PySide6.QtWidgets import (
     QPushButton, QMessageBox, QComboBox, QListWidget,
     QApplication,
 )
-from PySide6.QtCore import Qt, QByteArray, QObject, Signal, QTimer, QUrl
+from PySide6.QtCore import Qt, QByteArray, QObject, QThread, Slot, QTimer, QUrl
 from PySide6.QtGui import QColor, QBrush, QPainter, QDesktopServices
 
 from src.result import OneBestData, OneResult
-from src.result_database import ResultDatabase
+from src.result_database import BatchRecoveryError, ResultDatabase
 from src.rival_data import RivalManager, RivalScoreEntry
 from src.classes import difficulty, clear_lamp, detect_mode
 from src.funcs import convert_difficulty, convert_lamp
@@ -136,24 +136,90 @@ _GRADE_ORDER: dict[str, int] = {
 }
 
 
-class _PortalDeleteWorker(QObject):
-    """portal削除をバックグラウンドスレッドで実行するワーカー。
+class _PortalDeleteWorker(QThread):
+    """The immutable deletion target and manager remain bound to this job."""
 
-    QThread + moveToThread は started→run の接続タイミング問題で
-    done シグナルが届かないケースがあるため、Python の threading.Thread を使う。
-    self は main thread に留まるため done → スロット接続はキュー接続で確実に届く。
+    def __init__(self, portal_manager, revision, music_id, cdiff, parent):
+        super().__init__(parent)
+        self._manager = portal_manager
+        self._target = (revision, music_id, cdiff)
+        self.response = None
+
+    def run(self):
+        try:
+            self.response = self._manager.delete_score(*self._target)
+        except Exception:
+            self.response = None
+
+
+class PortalDeleteJob(QObject):
+    """Own a deletion for the account session, independently of its viewer.
+
+    Native finished is delivered on the GUI thread, but Qt may still be
+    running thread-local cleanup. Retain the worker until wait(0) succeeds
+    and the result callback (including any nested warning dialog) returns.
     """
-    done = Signal(object)  # requests.Response | None
 
-    def start(self, portal_manager, revision: int, music_id: str, cdiff: str):
-        import threading
-        def _task():
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.worker = None
+        self.accepting = True
+        self._result_callback = None
+        self._idle_callback = None
+        self._delivering = False
+
+    @property
+    def busy(self):
+        return self.worker is not None
+
+    def stop_accepting(self):
+        if self.busy:
+            return False
+        self.accepting = False
+        return True
+
+    def start(self, manager, revision, music_id, cdiff, *, result_callback, idle_callback):
+        if not self.accepting or self.busy:
+            raise RuntimeError("Portal deletion is unavailable")
+        worker = _PortalDeleteWorker(manager, revision, music_id, cdiff, self)
+        self.worker = worker
+        self._result_callback = result_callback
+        self._idle_callback = idle_callback
+        worker.finished.connect(self._on_worker_finished, Qt.QueuedConnection)
+        try:
+            worker.start()
+        except Exception:
+            self.worker = None
+            self._result_callback = self._idle_callback = None
+            worker.deleteLater()
+            raise
+        return worker
+
+    @Slot()
+    def _on_worker_finished(self):
+        self._try_finish_worker(self.sender())
+
+    def _try_finish_worker(self, worker):
+        if worker is None or worker is not self.worker or self._delivering:
+            return
+        if not worker.wait(0):
+            QTimer.singleShot(20, lambda: self._try_finish_worker(worker))
+            return
+        self._delivering = True
+        try:
+            self._result_callback(worker.response)
+        except Exception:
+            logger.exception("Portal deletion result callback failed")
+        finally:
+            self._delivering = False
+            idle_callback = self._idle_callback
+            self._result_callback = self._idle_callback = None
+            self.worker = None
+            worker.deleteLater()
             try:
-                res = portal_manager.delete_score(revision, music_id, cdiff)
+                idle_callback()
             except Exception:
-                res = None
-            self.done.emit(res)
-        threading.Thread(target=_task, daemon=True).start()
+                logger.exception("Portal deletion UI refresh failed")
 
 
 class _WinLossBar(QWidget):
@@ -254,7 +320,8 @@ class ScoreViewer(QMainWindow):
                  rival_manager: RivalManager = None,
                  portal_manager: 'PortalManager' = None,
                  parent=None,
-                 app_version: str = 'v.0.0.0'):
+                 app_version: str = 'v.0.0.0',
+                 portal_delete_job: PortalDeleteJob | None = None):
         super().__init__(parent)
         self.config = config
         self.result_database = result_database
@@ -295,6 +362,7 @@ class ScoreViewer(QMainWindow):
         # portal削除ワーカー管理
         self._delete_worker: _PortalDeleteWorker | None = None
         self._pending_delete_entry = None
+        self._bind_portal_delete_job(portal_delete_job if portal_delete_job is not None else PortalDeleteJob(self))
 
         self.setWindowTitle("Score Viewer - SDVX Helper")
         self.setMinimumSize(1000, 680)
@@ -763,6 +831,7 @@ class ScoreViewer(QMainWindow):
         self._rival_combo.addItems(names)
         idx = self._rival_combo.findText(current)
         self._rival_combo.setCurrentIndex(max(idx, 0))
+        self._current_rival = current if idx > 0 else None
         self._rival_combo.blockSignals(False)
 
     def _populate_score_table(self):
@@ -1277,6 +1346,7 @@ class ScoreViewer(QMainWindow):
                 )
                 return
 
+            self._displayed_history = self.portal_manager._get_mng()
             entries = self.portal_manager.get_uploaded_scores(title, diff_enum)
             diff_str = str(diff_enum) if diff_enum else ''
             self._portal_label.setText(
@@ -1322,15 +1392,24 @@ class ScoreViewer(QMainWindow):
             self._portal_table.setSortingEnabled(True)
             self._portal_del_btn.setEnabled(False)
 
+    def _bind_portal_delete_job(self, job):
+        self._portal_delete_job = job
+
     def _refresh_portal_delete_button(self):
+        job = getattr(self, "_portal_delete_job", None)
         self._portal_del_btn.setEnabled(
             self._pending_delete_entry is None and self._delete_worker is None
+            and getattr(job, "busy", False) is not True
+            and getattr(job, "accepting", True) is not False
             and bool(self._portal_table.selectedItems())
         )
 
     def _delete_portal_entry(self):
         """選択したportal送信済みエントリを削除（バックグラウンドスレッドで通信）"""
-        if self._pending_delete_entry is not None or self._delete_worker is not None:
+        job = getattr(self, "_portal_delete_job", None)
+        if (self._pending_delete_entry is not None or self._delete_worker is not None
+                or getattr(job, "busy", False) is True
+                or getattr(job, "accepting", True) is False):
             return
         sel = self._portal_table.selectedItems()
         if not sel:
@@ -1357,6 +1436,11 @@ class ScoreViewer(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
+            if ("_displayed_history" in vars(self) and
+                    self._displayed_history is not self.portal_manager._get_mng()):
+                self._show_portal_uploads(self._selected_title, self._selected_diff)
+                return
+
             # revision == -1 はリビジョン未記録: APIコールなしでローカルのみ削除
             if entry.revision == -1:
                 try:
@@ -1374,10 +1458,10 @@ class ScoreViewer(QMainWindow):
 
             self._portal_del_btn.setText("削除中...")
             try:
-                self._delete_worker = _PortalDeleteWorker(self)
-                self._delete_worker.done.connect(self._on_portal_delete_result)
-                self._delete_worker.start(
-                    self.portal_manager, entry.revision, entry.music_id, entry.difficulty
+                self._delete_worker = self._portal_delete_job.start(
+                    self.portal_manager, entry.revision, entry.music_id, entry.difficulty,
+                    result_callback=self._on_portal_delete_result,
+                    idle_callback=self._refresh_portal_delete_button,
                 )
             except Exception:
                 self._delete_worker = None
@@ -1390,7 +1474,8 @@ class ScoreViewer(QMainWindow):
 
     def _on_portal_delete_result(self, res):
         """portal削除スレッド完了時のコールバック（メインスレッドで呼ばれる）"""
-        self._delete_worker = None  # ワーカー参照解放
+        # The account-owned job remains busy until this slot returns.
+        self._delete_worker = None
         self._portal_del_btn.setText("選択を削除")
         try:
             self._show_portal_uploads(self._selected_title, self._selected_diff)
@@ -1541,6 +1626,9 @@ class ScoreViewer(QMainWindow):
 
     def _try_auto_register(self):
         """自動登録を試みる（同一データの重複登録は防ぐ）"""
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            self.statusBar().showMessage("DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.", 0)
+            return
         if self._edit_data.get('held'):
             return
         data  = self._edit_data
@@ -1649,7 +1737,7 @@ class ScoreViewer(QMainWindow):
                     return
             self._edit_candidate_list.clearSelection()
         added = self._do_register(title, diff, score, exscore, lamp)
-        if not added:
+        if not added and getattr(self.result_database, "storage_is_unsafe", False) is not True:
             QMessageBox.information(self, "情報",
                 "スコアに更新がなかったため登録をスキップしました\n"
                 "（現在の自己ベスト以下のスコア・ランプ）")
@@ -1659,6 +1747,10 @@ class ScoreViewer(QMainWindow):
 
         編集モード中は、曲名候補とランプコンボで補正された値を使用する。
         """
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            QMessageBox.critical(self, "DBエラー / Database error",
+                                 "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app.")
+            return False
         if self._edit_data.get('held'):
             return False
         data = self._edit_data
@@ -1690,7 +1782,8 @@ class ScoreViewer(QMainWindow):
 
         added = self._do_register(title, diff, score, exscore, lamp)
         if not added:
-            self.statusBar().showMessage("更新がなかったため登録をスキップしました", 3000)
+            if getattr(self.result_database, "storage_is_unsafe", False) is not True:
+                self.statusBar().showMessage("更新がなかったため登録をスキップしました", 3000)
             return False
 
         self.last_registered_select_title = title
@@ -1707,6 +1800,13 @@ class ScoreViewer(QMainWindow):
         auto: bool = False,
     ) -> bool:
         """result_database に1件登録して保存・テーブル更新する。"""
+        if getattr(self.result_database, "storage_is_unsafe", False) is True:
+            message = "DBの復旧に失敗しました。再起動してください。 / Database recovery failed; restart the app."
+            if auto:
+                self.statusBar().showMessage(message, 0)
+            else:
+                QMessageBox.critical(self, "DBエラー / Database error", message)
+            return False
         info  = self.result_database.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
         result = OneResult(
@@ -1725,7 +1825,14 @@ class ScoreViewer(QMainWindow):
             ):
                 post_missing_hash_from_edit(diff, jacket_img, version=self.app_version)
 
-        added = self.result_database.add(result)
+        try:
+            added = self.result_database.add(result)
+        except BatchRecoveryError as exc:
+            if auto:
+                self.statusBar().showMessage(str(exc), 0)
+            else:
+                QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+            return False
         if added:
             self._refresh_song_row(title, diff)
             prefix = "自動登録" if auto else "登録"
@@ -1750,7 +1857,23 @@ class ScoreViewer(QMainWindow):
             QMessageBox.Yes | QMessageBox.No
         )
         if reply == QMessageBox.Yes:
-            if self.result_database.delete(result):
+            try:
+                deleted = self.result_database.delete(result)
+            except BatchRecoveryError as exc:
+                # Durable DELETE succeeded but the cache is unsafe; do not
+                # present the operation as an ordinary failed deletion.
+                QMessageBox.critical(self, "DBエラー / Database error", str(exc))
+                return
+            if not deleted:
+                if getattr(self.result_database, "storage_is_unsafe", False) is True:
+                    QMessageBox.critical(self, "DBエラー / Database error",
+                        "DBの復旧に失敗しました。再試行せず再起動してください。 / "
+                        "Database recovery failed. Do not retry; restart the app.")
+                else:
+                    QMessageBox.warning(self, "DBエラー / Database error",
+                        "削除できませんでした。 / Could not delete the result.")
+                return
+            if deleted:
                 # 削除後のベスト情報を取得
                 title_to_restore    = self._selected_title
                 diff_to_restore     = self._selected_diff
@@ -1843,5 +1966,5 @@ class ScoreViewer(QMainWindow):
             self.saveGeometry().data()
         ).decode('ascii')
         self._save_filter_state()
-        self.config.save_config()
+        self._config_save_ok = self.config.save_config()
         event.accept()
