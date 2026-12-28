@@ -670,6 +670,10 @@ class Route:
             elif pinned and prior is not None:
                 directions[name] = previous_move
             if rows[name] != "contradiction":
+                # A clipped/unreadable row remains unverified. The larger
+                # source locator is not a new glyph classifier: partial
+                # edge attenuation can vary legitimately between frames.
+                # Measured inconsistent adjacent intervals still latch above.
                 continue
             known = previous_uncertain.get(name) is old
             # A prior ambiguously scrolling row may remain pinned at its
@@ -699,7 +703,7 @@ class Route:
                     # Preserve the pre-existing row contradiction without
                     # mislabelling inadequate overlap as a detected glyph.
                     j.pairs[name]["phase_travel_unresolved"] = True
-                    travels.pop(name, None)
+                travels.pop(name, None)
                 continue
             rows[name] = j.pairs[name]["text"] = "unverified"
             j.pairs[name]["phase_ambiguity"] = True

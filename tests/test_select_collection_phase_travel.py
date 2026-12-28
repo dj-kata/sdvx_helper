@@ -77,6 +77,7 @@ class PhaseTravel(unittest.TestCase):
                                          "contradiction")
                         self.assertEqual(w.conflict, 4)
                         self.assertEqual(w.down_phase_breaks[role]["sequence"], 4)
+                        self.assertNotIn(role, w.down_phase_travel or {})
                         self.feed(route, ob(rows[-1]), 5, 1.4, passive)
                         self.assertEqual(w.conflict, 4)
                         self.assertEqual(w.down_phase_breaks[role]["sequence"], 4)
@@ -131,6 +132,31 @@ class PhaseTravel(unittest.TestCase):
                 self.feed(route, ob(rows[2]), 6, 1.34 if loss != "late" else 1.52, True)
                 self.assertNotIn("above", w.down_phase_travel or {})
 
+    def test_elapsed_gap_unmeasurable_motion_and_first_signed_reversal(self):
+        rows, _, _ = self.phases("below")
+        for loss in ("elapsed", "unmeasurable", "first_reverse"):
+            with self.subTest(loss=loss):
+                route, ob = self.setup_route("below", rows[0])
+                w = route._arrow_witness
+                self.feed(route, ob(rows[1]), 2, 1.05, True)
+                self.assertEqual(w.down_phase_travel["below"][0], 42)
+                if loss == "first_reverse":
+                    # The initial source interval is not a linked post-key
+                    # pair, but its established sign still matters.
+                    self.feed(route, ob(rows[0]), 3, 1.13, True)
+                else:
+                    self.feed(route, ob(rows[2]), 3, 1.13, True)
+                    if loss == "elapsed":
+                        self.feed(route, ob(rows[-1]), 4, 1.49, True)
+                    else:
+                        changed = replace(rows[2], title=rows[2].title.copy())
+                        changed.title[4:10, 100:105] = np.where(
+                            changed.title[4:10, 100:105]>20, 0, 180)
+                        self.assertFalse(rows[2].same_position(changed))
+                        self.assertIsNone(rows[2].phase_motion(changed))
+                        self.feed(route, ob(changed), 4, 1.21, True)
+                self.assertNotIn("below", w.down_phase_travel or {})
+
     def test_exact_repeat_and_duplicate_do_not_renew_motion_freshness(self):
         rows, _, _ = self.phases("below")
         route, ob = self.setup_route("below", rows[0])
@@ -173,6 +199,33 @@ class PhaseTravel(unittest.TestCase):
                 self.assertEqual(w.conflict, 4)
                 self.assertTrue(w.jackets.pairs["above"]["phase_travel_unresolved"])
                 self.assertNotIn("above", w.down_phase_travel or {})
+
+    def test_clipped_partial_edge_attenuation_is_not_promoted_to_identity_or_conflict(self):
+        raw = generated.strip(1000, 950)
+        positions = (1, 43, 81, 121, 161)
+        raw[:, positions[0]+376:positions[0]+404] = 0
+        raw[:, positions[-1]+376:positions[-1]+404] = 0
+        rows = []
+        for x in positions:
+            title = raw[:, x:x+402].copy()
+            title[:, :5] = 0
+            rows.append(replace(self.fixture.base, title=title))
+        # A clipped intermediate edge may contain a partially attenuated
+        # stroke. This is not a confirmed complete glyph disappearance;
+        # do not widen the existing row contradiction classification.
+        clipped = replace(rows[3], title=rows[3].title.copy())
+        clipped.title[:, 5] //= 2
+        self.assertTrue(cap._may_scroll(clipped.title))
+        self.assertEqual(rows[0].compare_row(clipped), "unverified")
+        route, ob = self.setup_route("above", rows[0])
+        w = route._arrow_witness
+        for seq, row in enumerate((rows[1], rows[2], clipped), 2):
+            self.assertEqual(self.feed(route, ob(row), seq, 1+seq*.08, True),
+                             "destination")
+        self.assertEqual(w.down_phase_travel["above"][0], 120)
+        self.assertEqual(w.jackets.pairs["above"]["text"], "unverified")
+        self.assertIsNone(w.conflict)
+        self.assertFalse(w.down_phase_breaks)
 
     def test_cumulative_overlap_requires_distributed_shared_ink_and_width(self):
         raw = generated.strip(1717, 900)
