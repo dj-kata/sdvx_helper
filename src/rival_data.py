@@ -90,7 +90,7 @@ class RivalFetchWorker(QThread):
     同名ライバルは CSV 側が優先される（CSV が上書き）。
     """
 
-    finished = Signal(list)   # List[RivalData]
+    finished = Signal(list, int)   # results and request generation
 
     def __init__(
         self,
@@ -100,6 +100,7 @@ class RivalFetchWorker(QThread):
         super().__init__()
         self.rival_configs   = rival_configs
         self.portal_fetch_fn = portal_fetch_fn
+        self.generation = 0
         self._is_cancelled   = False
         self._cancel_event   = threading.Event()
         self._sessions_lock  = threading.Lock()
@@ -141,9 +142,9 @@ class RivalFetchWorker(QThread):
                     if future is portal_future:
                         try:
                             for rd in self._parse_portal_rivals(future.result()):
-                                results_by_name[rd.name] = rd
-                        except Exception as e:
-                            logger.warning(f'ポータルライバル取得エラー: {e}')
+                                results_by_name.setdefault(rd.name, rd)
+                        except Exception:
+                            logger.warning("ポータルライバル取得エラー")
                         continue
 
                     cfg = csv_futures[future]
@@ -152,9 +153,9 @@ class RivalFetchWorker(QThread):
                         results_by_name[rd.name] = rd
                     except Exception as e:
                         name = cfg.get('name', '?')
-                        logger.warning(f"ライバル '{name}' 取得エラー: {e}")
+                        logger.warning(f"ライバル '{name}' 取得エラー: {type(e).__name__}")
                         rd = RivalData(name)
-                        rd.error = str(e)
+                        rd.error = type(e).__name__
                         results_by_name[rd.name] = rd
 
             if self._cancel_event.is_set():
@@ -163,7 +164,7 @@ class RivalFetchWorker(QThread):
                 logger.info("ライバル取得スレッドをキャンセルしました")
                 return
 
-            self.finished.emit(list(results_by_name.values()))
+            self.finished.emit(list(results_by_name.values()), self.generation)
         except Exception:
             logger.error(traceback.format_exc())
         finally:
@@ -229,8 +230,8 @@ class RivalFetchWorker(QThread):
             self._parse_csv(text, rival)
             logger.info(f"ライバル '{rival.name}' CSV取得完了 ({len(rival.scores)} 件)")
         except Exception as e:
-            rival.error = str(e)
-            logger.warning(f"ライバル '{cfg['name']}' CSV取得失敗: {e}")
+            rival.error = type(e).__name__
+            logger.warning(f"ライバル '{cfg['name']}' CSV取得失敗: {type(e).__name__}")
         finally:
             if session is not None:
                 try:
@@ -364,8 +365,7 @@ class RivalManager(QObject):
 
     def __init__(self, parent=None, *, db_path=None, legacy_cache_path=None):
         super().__init__(parent)
-        # Rival names/URLs and cached scores belong to the account, not its
-        # shared personal-score DB. Only the legacy default implicitly migrates.
+        # The default store also holds personal scores. Other stores use a separate cache.
         self._legacy_cache_path = os.path.abspath(legacy_cache_path if legacy_cache_path is not None
             else self.CACHE_PATH) if (db_path is None or legacy_cache_path is not None) else None
         if db_path is None:
@@ -385,6 +385,22 @@ class RivalManager(QObject):
         self._configured_csv_names: Optional[set[str]]   = None
         self._active_csv_names: Optional[set[str]]       = None
         self._include_portal_cache: bool                 = True
+        self._portal_epoch = None
+        self._fetch_generation = 0
+
+    def bind_portal(self, epoch: str, enabled: bool):
+        """Invalidate memory and queued signals before touching SQLite."""
+        if epoch == self._portal_epoch and enabled == self._include_portal_cache:
+            return
+        self._fetch_generation += 1
+        self._portal_epoch = epoch
+        self._include_portal_cache = enabled
+        self.rivals = [rd for rd in self.rivals if rd.source != 'portal']
+        self.last_fetch_time = None
+        self.rivals_loaded.emit()
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+        self._delete_stale_cache_rows()
 
     def shutdown(self):
         """Stop accepting old callbacks; close the bound DB after the worker exits."""
@@ -502,6 +518,10 @@ class RivalManager(QObject):
                         self.db.execute("DELETE FROM rival_scores WHERE source != 'portal'")
                 if not self._include_portal_cache:
                     self.db.execute("DELETE FROM rival_scores WHERE source = 'portal'")
+                elif self._portal_epoch is not None:
+                    self.db.execute(
+                        "DELETE FROM rival_scores WHERE source = 'portal' AND portal_epoch IS NOT ?",
+                        (self._portal_epoch,))
             return True
         except Exception as e:
             logger.error(f"古いライバルDB削除失敗: {e}")
@@ -511,10 +531,16 @@ class RivalManager(QObject):
         self,
         rival_configs: Optional[List[Dict[str, str]]] = None,
         include_portal: bool = True,
+        *, portal_epoch=None,
     ):
         """SQLite からライバルデータを読み込む。初回は旧キャッシュからの移行。"""
         if self._storage_unsafe:
             return
+        if portal_epoch is not None:
+            if self._portal_epoch is None and self._worker is None and not self.rivals:
+                self._portal_epoch = portal_epoch
+            else:
+                self.bind_portal(portal_epoch, include_portal)
         self._set_active_rivals(rival_configs, include_portal)
         # 1. 移行チェック
         if self._legacy_cache_path is not None and os.path.exists(self._legacy_cache_path):
@@ -528,8 +554,14 @@ class RivalManager(QObject):
             rival_names = [r['rival_name'] for r in self.db.execute("SELECT DISTINCT rival_name FROM rival_scores").fetchall()]
             new_rivals = []
             for name in rival_names:
-                rows = self.db.get_rival_scores(name)
-                source = rows[0]['source'] if rows and 'source' in rows[0].keys() else 'csv'
+                # Cleanup may have failed or been deferred by a personal
+                # transaction. Check each row before grouping by display name.
+                rows = [row for row in self.db.get_rival_scores(name)
+                        if row['source'] != 'portal' or
+                        (self._include_portal_cache and row['portal_epoch'] == self._portal_epoch)]
+                if not rows:
+                    continue
+                source = rows[0]['source']
                 rd = RivalData(name, source=source)
                 for r in rows:
                     entry = RivalScoreEntry()
@@ -555,6 +587,8 @@ class RivalManager(QObject):
 
             with self._cache_transaction():
                 for rd in old_rivals:
+                    if getattr(rd, 'source', 'csv') == 'portal':
+                        continue
                     for (title, diff_str), entry in rd.scores.items():
                         self.db.upsert_rival_score(
                             rd.name, _normalize_title(title), diff_str,
@@ -586,7 +620,7 @@ class RivalManager(QObject):
                         self.db.upsert_rival_score(
                             rd.name, _normalize_title(title), diff_str,
                             entry.score, entry.lamp.value, entry.exscore,
-                            getattr(rd, 'source', 'csv')
+                            rd.source, portal_epoch=self._portal_epoch if rd.source == 'portal' else None
                         )
             logger.debug("ライバルDB保存完了")
         except Exception as e:
@@ -623,6 +657,7 @@ class RivalManager(QObject):
         """
         if self._closing or self._storage_unsafe:
             return
+        self._fetch_generation += 1
         self._set_active_rivals(rival_configs, portal_fetch_fn is not None)
         active_configs = self._active_rival_configs(rival_configs)
         if not active_configs and portal_fetch_fn is None:
@@ -634,20 +669,30 @@ class RivalManager(QObject):
 
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-            self._worker.wait(2000)
+            if not self._worker.wait(2000):
+                return
 
         self._worker = RivalFetchWorker(active_configs, portal_fetch_fn=portal_fetch_fn)
         # QThread.run() 内の emit は QThread のスレッドアフィニティ(=メインスレッド)と
         # 同じに見えるため AutoConnection では DirectConnection になり、UI 操作がバック
         # グラウンドスレッドで実行される。QueuedConnection を明示してメインスレッドに
         # デリバリーされるよう強制する。
+        self._worker.generation = self._fetch_generation
         self._worker.finished.connect(self._on_fetch_finished, Qt.QueuedConnection)
         self._worker.start()
 
-    def _on_fetch_finished(self, results: List[RivalData]):
+    def _on_fetch_finished(self, results: List[RivalData], generation=None):
+        if generation is not None and generation != self._fetch_generation:
+            return
         if self._closing or self._storage_unsafe:
             return
-        self.rivals          = [rd for rd in results if self._is_active_rival(rd)]
+        # An offline refresh must not displace a usable Drive cache with
+        # an error placeholder. Never fall back to a Portal row by name.
+        drive = {rd.name: rd for rd in self.rivals if rd.source != 'portal' and not rd.error}
+        self.rivals = [
+            drive.get(rd.name, rd) if rd.error and rd.source != 'portal' else rd
+            for rd in results if self._is_active_rival(rd)
+        ]
         self.last_fetch_time = datetime.datetime.now().strftime('%H:%M')
         self._save_cache()
         self.rivals_loaded.emit()

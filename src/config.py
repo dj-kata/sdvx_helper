@@ -187,6 +187,10 @@ class Config:
                 (STORE_CONFIG_KEYS, profile(self.store_id)))
 
     @property
+    def portal_rival_epoch(self):
+        return self._portal_rival_epoch
+
+    @property
     def portal_history(self):
         return self._portal_history
 
@@ -252,6 +256,11 @@ class Config:
                         raise AccountError("Invalid private account setting")
                     effective[key] = deepcopy(value)
             self._portal_history = self._history_path(scopes[1][1])
+            # Pre-upgrade settings have no epoch. Untagged SQLite rows are
+            # never trusted. The first subsequent change retires "initial".
+            self._portal_rival_epoch = scopes[1][1].get("_portal_rival_epoch", "initial")
+            if not isinstance(self._portal_rival_epoch, str) or not self._portal_rival_epoch:
+                raise AccountError("Invalid Portal rival cache generation")
             if self.image_path_overridden:
                 effective['image_save_path'] = self._account_paths.account.image_path
             for key, val in effective.items():
@@ -299,6 +308,10 @@ class Config:
             if self._store_snapshot(store) != self._loaded_store:
                 raise AccountError("Store settings changed; reload before saving")
             history = self._history_path(store, saving=True)
+            # Commit cache invalidation together with the credential, before
+            # any best-effort SQLite cleanup. Even X -> Y -> X starts fresh.
+            if store.get("portal_token", "") != self.portal_token:
+                store["_portal_rival_epoch"] = uuid4().hex
             for keys, profile in scopes:
                 for key in keys:
                     profile[key] = values.pop(key)
@@ -306,6 +319,7 @@ class Config:
             write_json_atomic(Path(self._config_file), data)
             self._loaded_store = self._store_snapshot(scopes[1][1])
             self._portal_history = history
+            self._portal_rival_epoch = store.get("_portal_rival_epoch", "initial")
             return True
         except Exception:
             logger.error("config.json 保存失敗")

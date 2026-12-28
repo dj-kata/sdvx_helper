@@ -269,19 +269,24 @@ class PortalManager:
         """
         if not _REQUESTS_AVAILABLE:
             return {}
-        if not self.token:
+        token = self.token
+        if not token:
             return {}
         try:
             # master_db 未取得なら先に取得（music_id → title マップに必要）
             if not self.master_db:
                 self.get_musiclist()
 
+            if self.token != token:
+                return {}
             r = requests.post(
                 PORTAL_URL + '/api/v1/export/rival_scores',
-                headers={'X-Auth-Token': self.token},
+                headers={'X-Auth-Token': token},
                 timeout=(3.05, 5),
             )
             r.raise_for_status()
+            if self.token != token:
+                return {}
             raw = r.json().get('datas') or {}
 
             # music_id → title マップを master_db から構築

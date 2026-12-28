@@ -59,6 +59,8 @@ New independent stores start without credentials or rivals. Sharing uses the sel
 
 Changing or clearing the Portal token excludes earlier pending scores from automatic uploads, even if you restore the original token. Local scores are kept.
 
+Changing the token clears Portal rivals from the display and invalidates their cache. Refresh rivals or restart to fetch them again. Older Portal caches without a verified owner also require a fresh download. Google Drive registrations and cached scores are retained.
+
 Save a changed Portal token before uploading. Each token uses separate history. Restoring the original token restores access to its history. Exit uploads skip identical records already sent. Manual full uploads still include all best scores.
 
 !!! warning "Check before enabling external integrations"

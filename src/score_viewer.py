@@ -831,6 +831,7 @@ class ScoreViewer(QMainWindow):
         self._rival_combo.addItems(names)
         idx = self._rival_combo.findText(current)
         self._rival_combo.setCurrentIndex(max(idx, 0))
+        self._current_rival = current if idx > 0 else None
         self._rival_combo.blockSignals(False)
 
     def _populate_score_table(self):

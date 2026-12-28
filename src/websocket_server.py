@@ -48,6 +48,25 @@ class DataWebSocketServer:
         self.stats_data = {"lvs": {}, "total_vf": "0.000", "player_name": ""}
         self.session_stats_data = {}
 
+    def clear_portal_rivals(self):
+        """Also invalidate the retained chart while selection is unavailable."""
+        def strip_portal():
+            chart = self.cursong_data
+            if chart and chart.get("rival_items"):
+                rows = [r for r in chart["rival_items"] if r.get("source") != "portal"]
+                self.cursong_data = dict(chart, rival_items=rows)
+                return True
+            return False
+
+        async def clear():
+            if strip_portal():
+                await self._broadcast("cursong", self.cursong_data)
+
+        if self.loop is None:
+            strip_portal()
+        elif not self.loop.is_closed():
+            asyncio.run_coroutine_threadsafe(clear(), self.loop)
+
     def clear_account(self):
         """Clear existing overlay clients before closing the old session."""
         if self.loop is None:

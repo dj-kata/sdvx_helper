@@ -1154,6 +1154,7 @@ class ConfigDialog(QDialog):
             self.rival_manager.load_cache(
                 self.config.rivals,
                 include_portal=bool(self.config.portal_token),
+                portal_epoch=self.config.portal_rival_epoch,
             )
         self._update_rival_status()
 
@@ -1813,8 +1814,14 @@ class ConfigDialog(QDialog):
                                 else "Could not save settings.")
             return
         if self.portal_manager is not None:
+            changed = self.portal_manager.token != self.config.portal_token
             excluded = self.portal_manager.update_token(
                 self.config.portal_token, history_path=self.config.portal_history)
+            if self.rival_manager is not None:
+                self.rival_manager.bind_portal(
+                    self.config.portal_rival_epoch, bool(self.config.portal_token))
+            if changed and self.result_database is not None and self.result_database.ws_server is not None:
+                self.result_database.ws_server.clear_portal_rivals()
             if excluded:
                 QMessageBox.information(
                     self, "Portal",

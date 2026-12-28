@@ -169,11 +169,14 @@ class MainWindow(MainWindowUI):
         self.rival_manager.load_cache(
             self.config.rivals,
             include_portal=bool(self.config.portal_token),
+            portal_epoch=self.config.portal_rival_epoch,
         )
-        portal_fn = (self.portal_manager.get_rivals
-                     if self.config.portal_token else None)
-        QTimer.singleShot(2000, lambda: self.rival_manager.start_fetch(
-            self.config.rivals, portal_fetch_fn=portal_fn) if not self._account_closing else None)
+        def fetch_startup_rivals():
+            if not self._account_closing:
+                self.rival_manager.start_fetch(
+                    self.config.rivals,
+                    portal_fetch_fn=self.portal_manager.get_rivals if self.portal_manager.token else None)
+        QTimer.singleShot(2000, fetch_startup_rivals)
 
         # アプリケーション状態
         self.current_mode: detect_mode = detect_mode.init
