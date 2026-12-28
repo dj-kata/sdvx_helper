@@ -67,15 +67,20 @@ def _ink_support(mask):
     return len(x) >= 45 and np.ptp(x) >= 12 and np.ptp(y) >= 4
 
 
-def _score(a, b):
-    """Require jointly supported glyphs and broad overlap, not background."""
+def _common_ink_support(a, b):
+    """Require jointly supported, spatially distributed glyphs, not background."""
     if a.shape != b.shape or not _ink_support(a) or not _ink_support(b):
-        return None
+        return False
     common = (a > 20) & (b > 20)
     either = (a > 20) | (b > 20)
     y, x = np.nonzero(common)
-    if (len(x) < 45 or np.ptp(x) < .55*a.shape[1] or np.ptp(y) < 4
-            or len(x) < .76*np.count_nonzero(either)):
+    return (len(x) >= 45 and np.ptp(x) >= .55*a.shape[1] and np.ptp(y) >= 4
+            and len(x) >= .76*np.count_nonzero(either))
+
+
+def _score(a, b):
+    """Require jointly supported glyphs and broad overlap, not background."""
+    if not _common_ink_support(a, b):
         return None
     # Pearson correlation supports small brightness differences, but residual
     # and glyph agreement also matter (constant/sparse/repeated traces fail).
@@ -243,6 +248,29 @@ def loop_pair(reference, current):
     return LoopPair(left,right)
 
 
+def translation_limit(width):
+    """Existing per-interval signed search extent, not a cumulative search."""
+    return min(96, width//4)
+
+
+def travel_overlap_supported(a, b, displacement):
+    """Check a known cumulative position for usable shared glyphs.
+
+    This does not estimate a shift, compare a different shift, or identify a
+    title. It only makes the rejection-only source residual test meaningful
+    when the signed travel was independently established interval by interval.
+    """
+    if not _mask(a) or not _mask(b) or a.shape != b.shape or not displacement:
+        return False
+    if a.shape[1] - abs(displacement) < 64:
+        return False
+    if displacement > 0:
+        a, b = a[:, displacement:], b[:, :-displacement]
+    else:
+        a, b = a[:, :displacement], b[:, -displacement:]
+    return _common_ink_support(a, b)
+
+
 def translation(a,b):
     """Return unique signed horizontal movement, or None if not established.
 
@@ -263,7 +291,7 @@ def translation(a,b):
         return None
     width=a.shape[1]
     candidates=[]
-    for dx in range(1,min(96,width//4)+1):
+    for dx in range(1,translation_limit(width)+1):
         for sign,x,y,z in ((1,a[:,dx:],b[:,:-dx],zero[:,dx:]),
                            (-1,a[:,:-dx],b[:,dx:],zero[:,:-dx])):
             delta=np.abs(x-y)

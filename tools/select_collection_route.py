@@ -213,6 +213,11 @@ class _ArrowWitness:
     # Mask evidence is transient, role-local, and tied to exact endpoint
     # observations in the uninterrupted mapped row history.
     down_phase_edges: dict | None = None
+    # Source-anchored signed travel is only a negative comparison locator.
+    # Once a mapped role has been observed, losing its history cannot make
+    # a later local motion chain a new source-based one for this operation.
+    down_phase_travel: dict | None = None
+    down_phase_seen: set = field(default_factory=set)
     # A measured, internally inconsistent interval is negative evidence
     # for this mapped role for the entire arrow. It survives a gap, pinned
     # repetition or a later coherent interval, unlike positive phase history.
@@ -459,7 +464,7 @@ class Route:
 
     def _clear_down_phase(self, w):
         w.down_phase_rows = w.down_phase_at = w.down_phase_uncertain = w.down_phase_direction = None
-        w.down_phase_edges = None
+        w.down_phase_edges = w.down_phase_travel = None
 
     def _down_phase_veto(self, w, rows, j, current, above, below, *, sequence, at, phase_candidates):
         """Treat a partial same-art title overlap as a hypothesis, not a permit.
@@ -475,6 +480,7 @@ class Route:
         previous_uncertain = w.down_phase_uncertain or {}
         previous_direction = w.down_phase_direction or {}
         previous_edges = w.down_phase_edges or {}
+        previous_travel = w.down_phase_travel or {}
         self._clear_down_phase(w)
         for name in phase_candidates:
             rows[name] = j.pairs[name]["text"] = "contradiction"
@@ -487,7 +493,8 @@ class Route:
             "below": (w.source.adjacent_two_below, below),
         }
         from tools.select_collection_capture import RowEvidence
-        latest, uncertain, directions, edges = {}, {}, {}, {}
+        from tools.select_collection_marquee import translation_limit, travel_overlap_supported
+        latest, uncertain, directions, edges, travels = {}, {}, {}, {}, {}
         fresh = previous_rows is not None and 0 < at-previous_at <= .35
         for name, (source, row) in pairs.items():
             if not isinstance(source, RowEvidence) or not source.same_art(row):
@@ -500,6 +507,8 @@ class Route:
             if name in w.down_phase_breaks:
                 retain_break(w.at)
                 continue
+            initial = name not in w.down_phase_seen
+            w.down_phase_seen.add(name)
             latest[name] = row
             old = previous_rows.get(name) if fresh else None
             linked = isinstance(old, RowEvidence) and old.same_art(row)
@@ -539,6 +548,16 @@ class Route:
             basis_pose = (prior_edges[5] if prior_edges[5] is not None
                           else previous_at if linked else w.at)
             pose = basis_pose if exact else at
+            # The first mapped row may appear after initial absent layout
+            # samples. Seed only by a fresh measured or exactly repeated
+            # source itself; never infer a source origin from local motion.
+            origin = initial and not linked and 0 < at-w.at <= .35
+            travel = previous_travel.get(name) if linked and prior_edges is stored else None
+            if exact:
+                if origin:
+                    travel = (0, None)
+            elif not movement:
+                travel = None
 
             def merge_edges(dest, evidence):
                 for side, extent in evidence.items():
@@ -554,6 +573,19 @@ class Route:
                     # later recognizable contradiction. Ambiguity alone is
                     # not a hard conflict.
                     continue
+                if origin:
+                    travel = (movement, at)
+                elif travel is not None:
+                    distance, last_motion_at = travel
+                    # In particular, the first source→row interval was not
+                    # a linked post-key pair. Preserve its own sign and
+                    # motion time; an exact repeat never renews that time.
+                    if (coherent and fresh_direction and (not distance or
+                            (distance > 0) == (movement > 0)) and
+                            (last_motion_at is None or 0 < at-last_motion_at <= .35)):
+                        travel = (distance + movement, at)
+                    else:
+                        travel = None
                 if not linked or coherent:
                     if not linked or (basis.title == source.title).all():
                         merge_edges(source_edges, before)
@@ -593,6 +625,18 @@ class Route:
                 # exempt when actual attenuation was witnessed for the
                 # exact source/current masks in this uninterrupted history.
                 shift = source.phase_motion(row)
+                distance = travel[0] if travel is not None else None
+                if distance is not None and shift is not None and distance != shift:
+                    # Competing measured positions cannot weaken an existing
+                    # contradiction. Do not choose whichever fits the text.
+                    return "unresolved"
+                if (shift is None and distance is not None
+                        and abs(distance) > translation_limit(source.title.shape[1])):
+                    if not travel_overlap_supported(source.title, row.title, distance):
+                        # The chain provides a position, but insufficient
+                        # visible shared glyphs to resolve a contradiction.
+                        return "unresolved"
+                    shift = distance
                 # Corroborate the *extent*, not just the side: an older
                 # narrow mask cannot explain a wider last-frame erasure.
                 # Two distinct endpoint acquisitions must cover every
@@ -603,10 +647,11 @@ class Route:
                 attested = tuple({side: min(extent, corroborated[side])
                                   for side, extent in endpoint.items() if side in corroborated}
                                  for endpoint in (source_edges, current_edges))
-                return bool(shift and not source.phase_alignment(
-                    row, shift, endpoint_edges=attested)[0])
+                return ("contradiction" if shift and not source.phase_alignment(
+                    row, shift, endpoint_edges=attested)[0] else "no_residual")
 
-            if linked and not pinned and not movement and source_residual():
+            if (linked and not pinned and not movement
+                    and source_residual() == "contradiction"):
                 # A same-phase glyph substitution may produce no local
                 # displacement at all, but an independent source alignment
                 # can still establish the residual.
@@ -616,6 +661,8 @@ class Route:
                 edges[name] = (source_edges, current_edges, known_edges,
                                (direction, at) if coherent else edge_move,
                                edge_samples, pose)
+                if travel is not None:
+                    travels[name] = travel
             if not linked:
                 continue
             if coherent:
@@ -644,15 +691,22 @@ class Route:
             # already present at its start. If the source and current
             # positions independently yield a measured alignment, that
             # alignment must not contradict the proposed phase history.
-            if source_residual():
-                retain_break(w.at)
+            residual = source_residual()
+            if residual != "no_residual":
+                if residual == "contradiction":
+                    retain_break(w.at)
+                else:
+                    # Preserve the pre-existing row contradiction without
+                    # mislabelling inadequate overlap as a detected glyph.
+                    j.pairs[name]["phase_travel_unresolved"] = True
+                    travels.pop(name, None)
                 continue
             rows[name] = j.pairs[name]["text"] = "unverified"
             j.pairs[name]["phase_ambiguity"] = True
             uncertain[name] = row
         w.down_phase_rows, w.down_phase_at = latest, at
         w.down_phase_uncertain, w.down_phase_direction = uncertain, directions
-        w.down_phase_edges = edges
+        w.down_phase_edges, w.down_phase_travel = edges, travels
 
     def prepare_down_arrival(self, ob, *, generation, sequence, at, after, passive=False):
         """Classify once against the final operation source, before pinning.
