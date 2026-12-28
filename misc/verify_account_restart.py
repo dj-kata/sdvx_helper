@@ -198,18 +198,20 @@ def main():
     app.setStyle("Fusion")
     with TemporaryDirectory(prefix="SDVX 再起動 ", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
-        with ZipFile(sys.argv[1]) as archive:
-            archive.extractall(root)
-        for mode, cmd in (("source", [sys.executable, str(Path.cwd() / "sdvx_helper.pyw")]),
-                          ("frozen", [str(root / "sdvx_helper/sdvx_helper.exe")])):
-            work = root / ("別 作業 " + mode)
-            work.mkdir()
-            try:
-                sessions(work, cmd)
-            finally:
-                for row in events(work):
-                    print(mode, *row)
-            print(mode, "four automatic switches and normal exit passed")
+        if len(sys.argv) == 2:
+            with ZipFile(sys.argv[1]) as archive:
+                archive.extractall(root)
+            mode, cmd = "frozen", [str(root / "sdvx_helper/sdvx_helper.exe")]
+        else:
+            mode, cmd = "source", [sys.executable, str(Path.cwd() / "sdvx_helper.pyw")]
+        work = root / ("別 作業 " + mode)
+        work.mkdir()
+        try:
+            sessions(work, cmd)
+        finally:
+            for row in events(work):
+                print(mode, *row)
+        print(mode, "four automatic switches and normal exit passed")
 
 
 if __name__ == "__main__":
