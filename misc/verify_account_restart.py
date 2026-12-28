@@ -89,8 +89,14 @@ def switch(hwnd, pid, index):
         press(menu, 0x28)
     press(menu, 0x0d)
     confirm = find(pid, lambda title, _: title == "Account", "switch confirmation")
-    press(confirm, 0x25)  # No -> Yes
-    press(confirm, 0x0d)
+    # Windows Fusion orders Yes, No at the bottom right. Target the
+    # button directly; hosted runners do not guarantee keyboard focus.
+    rect = wt.RECT()
+    assert ctypes.windll.user32.GetClientRect(confirm, ctypes.byref(rect))
+    pos = (rect.right - int(135 * scale)) | ((rect.bottom - int(23 * scale)) << 16)
+    post(confirm, 0x200, 0, pos)
+    post(confirm, 0x201, 1, pos)
+    post(confirm, 0x202, 0, pos)
 
 
 def ports():
@@ -170,8 +176,12 @@ def sessions(work, cmd):
             if n == 4:
                 post(hwnd, 0x10)  # WM_CLOSE, no switch
             else:
+                eventually(lambda: any(int(p) == pid and stage == "music-check-finished"
+                                       for _, p, _, stage in events(work)), 15, "initial background job")
                 switch(hwnd, pid, list(reg.profiles).index(sequence[n + 1]))
-            assert handles.wait(35, proc) == 0 and handles.clean_exit(proc), "old session did not exit cleanly"
+            if handles.wait(35, proc) != 0 or not handles.clean_exit(proc):
+                print("Remaining windows:", [kind for _, _, kind in windows(pid)])
+                raise AssertionError("old session did not exit cleanly")
     first.wait(timeout=5)
     records = events(work)
     stages = [row[3] for row in records]

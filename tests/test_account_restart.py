@@ -145,3 +145,91 @@ class RestartTests(unittest.TestCase):
             self.assertEqual(self.spawn.call_count, 2)
         w.close.assert_not_called()
         self.assertEqual(Accounts(self.registry.path).active_id, "default")
+
+    def test_no_restart_for_unrelated_edit_or_repeated_request(self):
+        accept, scope = load_accept_method()
+        launcher = scope["account_restart"] = Mock()
+        w = NS(_account_closing=False, _account_pending_registry=None, config=NS(language="en"),
+               _can_change_account=Mock(return_value=True), accounts=self.registry, close=Mock(),
+               refresh_account_menu=Mock())
+        untouched = self.registry.copy()
+        untouched.edit(self.other.id, "Renamed", "#123456")
+        accept(w, untouched)
+        self.assertEqual(Accounts(self.registry.path).profiles[self.other.id].name, "Renamed")
+        w._account_pending_registry = self.choice
+        accept(w, self.choice)
+        launcher.Restart.assert_not_called()
+        w.close.assert_not_called()
+
+    def test_three_gate_order_and_failed_shutdown(self):
+        from test_account_shutdown import load_close_method
+        close, _ = load_close_method()
+        accept, scope = load_accept_method()
+        factory = scope["account_restart"] = Mock()
+        with contextlib.chdir(self.root):
+            for fault in ("veto", "config", "db", "api", "portal", "waiter", "registry", None):
+                with self.subTest(fault=fault):
+                    request = factory.Restart.return_value = Mock(saved=False)
+                    original = self.registry.path.read_bytes()
+                    choice = self.registry.copy()
+                    choice.select(self.other.id)
+                    w = NS(_account_closing=False, _account_pending_registry=None,
+                           accounts=self.registry, _can_change_account=Mock(return_value=True),
+                           refresh_account_menu=Mock(), _mobile_url_discovery=None,
+                           _developer_play_diagnostics=None, _developer_api_server=None,
+                           _portal_pending_results=[], main_timer=Mock(), display_timer=Mock(),
+                           remove_global_hotkeys=Mock(), _stop_developer_api=Mock(),
+                           config=Mock(csv_export_path="", portal_token="", language="en"),
+                           obs_manager=Mock(), portal_manager=Mock(), _execute_obs_triggers=Mock(),
+                           game_overlay=Mock(), rival_manager=Mock(), score_viewer=None,
+                           result_database=Mock(), save_window_geometry=Mock(return_value=True),
+                           _save_summary_image_on_exit=Mock())
+                    if fault == "config":
+                        w.save_window_geometry.return_value = False
+                    if fault == "db":
+                        w.result_database.shutdown.side_effect = OSError
+                    if fault == "api":
+                        w._developer_api_server = object()
+                    if fault == "portal":
+                        w._portal_delete_job = NS(busy=True)
+                    if fault == "waiter":
+                        request.check.side_effect = TimeoutError
+                    if fault == "registry":
+                        choice.save = Mock(side_effect=OSError)
+                    if fault == "veto":
+                        w._can_change_account.side_effect = [True, True, False]
+                    def before_save(candidate):
+                        self.assertEqual(candidate, choice)
+                        w.result_database.shutdown.assert_called_once()
+                        self.assertEqual(self.registry.path.read_bytes(), original)
+                    if fault != "waiter":
+                        request.check.side_effect = before_save
+                    w.close = Mock(side_effect=lambda: close(w, Mock()))
+                    accept(w, choice)
+                    if fault:
+                        request.finish.assert_called_once_with(False)
+                        self.assertFalse(request.saved)
+                        self.assertEqual(self.registry.path.read_bytes(), original)
+                    else:
+                        self.assertTrue(request.saved)
+                        request.finish.assert_not_called()  # still inside Qt
+                        self.assertEqual(Accounts(self.registry.path).active_id, self.other.id)
+
+    def test_commit_permission_is_one_shot(self):
+        from contextlib import ExitStack
+        for saved, normal, signal in [(False, True, "cancel"), (True, False, "cancel"), (True, True, "go")]:
+            handles = ExitStack()
+            handles.process = self.h.process
+            handles.event = self.h.event
+            handles.wait = self.h.wait
+            handles.signal = Mock()
+            with patch.object(ar, "Handles", return_value=handles):
+                request = ar.Restart(self.choice)
+                request.check(self.choice)
+                request.saved = saved
+                if saved:
+                    with self.assertRaises(OSError):
+                        request.check(self.choice)
+                request.finish(normal)
+                request.finish(True)
+                handles.signal.assert_called_once_with(signal)

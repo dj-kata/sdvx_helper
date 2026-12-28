@@ -722,6 +722,7 @@ class MainWindow(MainWindowUI):
 
         def _fetch():
             ok = update_musiclist_from_remote()
+            account_restart.trace("music-check-finished")
             self.musiclist_update_finished.emit(ok)
 
         threading.Thread(target=_fetch, daemon=True, name="SDVXAccountJob").start()
@@ -868,9 +869,12 @@ class MainWindow(MainWindowUI):
             self.refresh_account_menu()
             return
         jp = self.config.language == "ja"
+        account_restart.trace("confirm")
         if not confirm_restart(self, self.accounts.profiles[account_id].name, jp):
+            account_restart.trace("cancelled")
             self.refresh_account_menu()
             return
+        account_restart.trace("approved")
         candidate = self.accounts.copy()
         candidate.select(account_id)
         self._accept_account_registry(candidate)
