@@ -28,7 +28,7 @@ from src.funcs import (
     convert_lamp,
     convert_difficulty,
 )
-from src.result import OneResult, OneBestData
+from src.result import OneResult, OneBestData, personal_result_from_row
 from src.volforce import calc_total_vf, calc_vf, VF_TOP_N
 from src.songinfo import SongDatabase
 from src.logger import get_logger
@@ -758,15 +758,7 @@ class ResultDatabase:
         committed_identities = {}
         pending_identities = {}
         for r in rows:
-            res = OneResult(
-                title=r["title"], difficulty=difficulty(r["difficulty"]),
-                lamp=clear_lamp(r["lamp"]), score=r["score"], exscore=r["exscore"],
-                level=r["level"], timestamp=r["timestamp"],
-                detect_mode=detect_mode(r["detect_mode"]) if r["detect_mode"] is not None else None,
-                bestscore=r["bestscore"], bestexscore=r["bestexscore"],
-                image_path=r["image_path"] if "image_path" in r.keys() else None,
-            )
-            res.id = r["id"]
+            res = personal_result_from_row(r)
             pending = self._pending_row_identities.get(res.id)
             identity = pending or self._committed_row_identities.get(res.id)
             signature = self._row_signature(r)

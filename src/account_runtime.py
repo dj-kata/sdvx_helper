@@ -5,7 +5,8 @@ import sqlite3
 import tempfile
 import os
 from src.accounts import DEFAULT_ID, AccountError
-from src.classes import detect_mode, difficulty, clear_lamp
+from src.classes import detect_mode
+from src.result import personal_result_from_row
 
 # These filenames are transient output products of the application. Never
 # enumerate or clean arbitrary files in a user-selected image directory.
@@ -42,8 +43,11 @@ def check_store(path, *, personal=True, writable=False):
     if not path.is_file():
         raise AccountError("Invalid database file")
     try:
-        mode = "rw" if writable else "ro"
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True)) as db:
+        # Always verify data through a read-only connection. A rejected
+        # destination must never reach the writable lock probe.
+        uri = path.resolve().as_uri()
+        with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise AccountError("Database integrity check failed")
             if personal:
@@ -52,24 +56,21 @@ def check_store(path, *, personal=True, writable=False):
                 columns = {r[1] for r in db.execute("PRAGMA table_info(personal_results)")}
                 if not required <= columns:
                     raise AccountError("Invalid personal score schema")
-                for diff, lamp, mode in db.execute(
-                    "SELECT DISTINCT difficulty, lamp, detect_mode FROM personal_results"
-                ):
-                    difficulty(diff)
-                    clear_lamp(lamp)
-                    if mode is not None:
-                        detect_mode(mode)
-                if db.execute("SELECT 1 FROM personal_results WHERE title IS NULL OR score IS NULL OR timestamp IS NULL LIMIT 1").fetchone():
-                    raise AccountError("Invalid personal score row")
+                # Validate every row, without migration or writes. A
+                # successful integrity check does not validate SQLite
+                # dynamic types, so use the exact startup decoder.
+                for row in db.execute("SELECT * FROM personal_results"):
+                    personal_result_from_row(row)
             else:
                 required = {"rival_name", "title", "difficulty", "score", "lamp", "exscore"}
                 columns = {r[1] for r in db.execute("PRAGMA table_info(rival_scores)")}
                 if not required <= columns:
                     raise AccountError("Invalid rival score schema")
                 db.execute("SELECT rival_name,title,difficulty,score,lamp FROM rival_scores LIMIT 1")
-            if writable:
-                # BEGIN IMMEDIATE acquires a real SQLite write lock but
-                # changes no row or schema. Permission/locking failures veto.
+        if writable:
+            # This separate probe acquires a real SQLite write lock but
+            # changes no row or schema. Permission/locking failures veto.
+            with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.rollback()
     except (sqlite3.Error, ValueError) as exc:

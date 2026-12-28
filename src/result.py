@@ -109,6 +109,54 @@ class OneResult:
                 f"ts:{ts}")
 
 
+def personal_result_from_row(row) -> OneResult:
+    """Decode persisted SQLite data for both startup and read-only preflight.
+
+    SQLite column affinity alone cannot enforce value types: INTEGER fields
+    may contain text, BLOBs or fractional numbers. Never coerce such values
+    into different scores. Nullable legacy fields and the old schema without
+    image_path remain supported.
+    """
+    def integer(name, *, nullable=False):
+        value = row[name]
+        if (nullable and value is None) or type(value) is int:
+            return value
+        raise ValueError(f"Invalid personal result field: {name}")
+
+    title = row["title"]
+    if not isinstance(title, str):
+        raise ValueError("Invalid personal result field: title")
+    timestamp = row["timestamp"]
+    if type(timestamp) not in (int, float):
+        raise ValueError("Invalid personal result field: timestamp")
+    # Legacy fractional Unix seconds can be used without losing precision.
+    # Ensure the same value can later be formatted by the viewer and CSV.
+    try:
+        datetime.datetime.fromtimestamp(timestamp)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("Invalid personal result field: timestamp") from exc
+    image_path = row["image_path"] if "image_path" in row.keys() else None
+    if image_path is not None and not isinstance(image_path, str):
+        raise ValueError("Invalid personal result field: image_path")
+
+    mode = integer("detect_mode", nullable=True)
+    result = OneResult(
+        title=title,
+        difficulty=difficulty(integer("difficulty")),
+        lamp=clear_lamp(integer("lamp")),
+        score=integer("score"),
+        exscore=integer("exscore", nullable=True),
+        level=integer("level", nullable=True),
+        timestamp=timestamp,
+        detect_mode=detect_mode(mode) if mode is not None else None,
+        bestscore=integer("bestscore", nullable=True),
+        bestexscore=integer("bestexscore", nullable=True),
+        image_path=image_path,
+    )
+    result.id = integer("id")
+    return result
+
+
 class OneBestData:
     """1譜面の自己ベスト情報（HTMLビュー・VFランキング用）。
 
