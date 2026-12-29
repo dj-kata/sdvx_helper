@@ -412,12 +412,14 @@ class _DiagnosticComplete(Halt):
     """An explicitly limited diagnostic reached its stop point."""
 
 
-def _passive_down(source, detector, region, win, route, trace, clock, sleep, log):
+def _passive_down(source, detector, region, win, route, trace, clock, sleep, log, comparison=None):
     """Compare publications only. The manual key time and count are unknown."""
     trace.start()
     log("[PASSIVE] 自動入力なし。画面を見ながら、できるだけ早く手動で↓を1回だけ押してください。5秒間観測、F9停止")
     start = clock()
     deadline = start + 5
+    if comparison is not None:
+        comparison.passive_start = start
     seq, at = trace.w.sequence, trace.w.at
     first_new = last_new = None
     status_counts = {}
@@ -431,6 +433,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
             win._check_target()  # Allow a manual arrow without sampling it.
             sample = source.poll()
             now = clock()
+            if comparison is not None:
+                comparison_safe(comparison, "poll", sample, now)
             win._check_target()
             guard(_sender_fresh(sample, now), "passive capture disconnected or stale")
             guard(sample.generation == trace.w.generation, "passive generation changed")
@@ -450,6 +454,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                     status = "processing_failed"
                     try:
                         ob = observe(detector, sample, region)
+                        if comparison is not None:
+                            comparison_safe(comparison, "observe", sample, ob, clock())
                         route.observe_passive_down(ob, generation=sample.generation, sequence=seq,
                                                    at=at, after=start)
                         status = (trace.w.passive_state or "unverified"
@@ -485,6 +491,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
         raise
     finally:
         ended_at = clock()
+        if comparison is not None:
+            comparison_safe(comparison, "trace_result", trace)
         trace.finish()
         skip_seen = trace.w.skip is not None
         conflict_seen = trace.w.conflict is not None
@@ -508,6 +516,9 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                       move_candidate_seen=move_candidate_seen, skip_seen=skip_seen,
                       conflict_seen=conflict_seen)
         log("[PASSIVE_RESULT] " + json.dumps(result, ensure_ascii=False, allow_nan=False))
+        if comparison is not None:
+            comparison.actual["passive_outcome"] = outcome
+            comparison.actual["passive_observed_until"] = ended_at
     raise _DiagnosticComplete("passive_observation_complete")
 
 
@@ -558,15 +569,31 @@ class _WriteCheck:
         walk.require_pending(self.ob, track.tracking, checkpoint=True)
 
 
+def comparison_safe(comparison, method, *args):
+    """Instrumentation failures never replace a real route outcome."""
+    try:
+        return getattr(comparison,method)(*args)
+    except Exception:
+        comparison.gap = True
+        comparison.archive_reason = "comparison_instrumentation_failed"
+        return None
+
+
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              diagnostic_archive=None, observe_down=False, diagnose_one=False,
-             movement_archive=None, variant_policy=False, clock=time.monotonic, sleep=time.sleep, log=log):
+             movement_archive=None, variant_policy=False, compare_movement=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
     if observe_down or diagnose_one:
         guard(observe_down != diagnose_one and diagnostic_archive is None and count == 2
               and (mode == "down" or diagnose_one and mode == "all"), "invalid movement diagnostic")
     guard(movement_archive is None or diagnose_one,
           "movement crops require a single-operation diagnostic")
+    guard(not compare_movement or (observe_down or diagnose_one),
+          "movement comparison requires explicit passive or single operation diagnostic")
+    comparison = None
+    if compare_movement:
+        from tools.select_collection_shadow_replay import ComparisonSession
+        comparison = ComparisonSession(detector,region)
     field_archive = field_polls = None
     if diagnose_one:
         from tools.select_collection_field_archive import FieldArchive, FieldPollingTrace
@@ -593,6 +620,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     latch = win.pressed(win.F8)  # held at launch cannot arm
     timing = StartTiming(clock)
     operations = OperationTrace(log, timing.trial)
+    if comparison is not None:
+        comparison.run_id = timing.trial
     last_observed_sample = None
     # Keep save checkpoints on the polling thread in acquisition order.
     # Each pending arrow retains its own pinned selection until the tap.
@@ -633,6 +662,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 sample = source.poll()
                 poll_end = clock()
             now = clock() if intermediate else poll_end
+            if comparison is not None and comparison.active:
+                comparison_safe(comparison, "poll", sample, now)
             unconfirmed = _unconfirmed_sender(source, sample)
             pending_witness = walk.route._arrow_witness if walk is not None else None
             echo_wait = (not intermediate and not unconfirmed and _sender_fresh(sample, now)
@@ -812,6 +843,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     recognition_ms = (clock()-recognition_start)*1000
                     arrival_start = clock()
                 timing.observed(ob)
+                if comparison is not None and comparison.active:
+                    comparison_safe(comparison, "observe", sample, ob, clock())
                 last_observed_sample = sample
                 if walk:
                     operations.observe(sample)
@@ -1008,6 +1041,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     def save(current):
                         nonlocal worker, in_flight
                         retain_static_arrival()
+                        if comparison is not None and comparison.active:
+                            comparison_safe(comparison, "ready", sample, clock(), True)
+                            comparison_safe(comparison, "record_stability", walk.stable_since,
+                                            walk.stable_frames, sample.at)
                         win.check()
                         if active_track is not None:
                             active_track.check_deadline(clock())
@@ -1224,8 +1261,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 for name, at in timestamps.items()}
                         if observe_down:
                             guard(key == "DOWN", "passive mode requires Down")
+                            if comparison is not None:
+                                comparison_safe(comparison, "start_passive", trace.w, walk.route.up, last_ob)
+                                comparison.actual["saved_before"] = recorder.saved
+                                comparison.actual["duplicates_before"] = recorder.duplicates
                             return _passive_down(source, detector, region, win, walk.route,
-                                                 trace, clock, sleep, log)
+                                                 trace, clock, sleep, log, comparison)
                         operations.movement = trace
                         entry["adapter_called"] = True
                         if hasattr(win, "last_tap_receipt"):
@@ -1238,6 +1279,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             # or disk I/O in the requested key hold.
                             if field_archive is not None:
                                 field_archive.note("source", final, last_ob)
+                            if comparison is not None:
+                                entry["_comparison_source"] = last_ob
 
                     def tap(key):
                         # Walk consumed pending before invoking this callback.
@@ -1283,6 +1326,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                                   "initial title motion; waiting for verified position"))
                     op_before = operations.number
                     timing.mark("walk_start")
+                    if comparison is not None and comparison.active:
+                        comparison_safe(comparison, "ready", sample, clock())
                     try:
                         walk.frame(initial_frame, generation=sample.generation, sequence=sample.sequence,
                                    timestamp=sample.at, save=save, tap=tap, now=now,
@@ -1297,6 +1342,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 and operations.movement.w.settled_at == sample.at):
                             operations.movement.reject_decision(sample)
                         raise
+                    if comparison is not None and comparison.active:
+                        comparison_safe(comparison, "ready", sample, clock())
+                    if (comparison is not None and not comparison.active and operations.active is not None
+                            and operations.number != op_before):
+                        comparison_safe(comparison, "start", walk, operations.active, recorder,
+                                        operations.active.get("_comparison_source"))
                     if (operations.number == op_before and not walk.done and active_track is not None
                             and walk.route.last is not None
                             and active_track.identity == walk.route.last.static_arrival_identity):
@@ -1308,6 +1359,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                         last_token = (in_flight.frame.generation, in_flight.frame.sequence)
                         in_flight = None
                     if operations.active is not None and (walk.pending is not None or walk.done):
+                        if comparison is not None and operations.movement:
+                            comparison_safe(comparison, "trace_result", operations.movement)
                         operations.end(walk, walk.reason if walk.done else None, sample)
                         if diagnose_one and not walk.done:
                             raise _DiagnosticComplete("single_operation_complete")
@@ -1424,6 +1477,25 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         if worker is not None:
             worker.shutdown(wait=True)
         win.disarm()
+        if comparison is not None:
+            # No comparison analysis or I/O until real input is disarmed.
+            # Also report invalid/failed taps even when no replay began.
+            try:
+                if not comparison.active and operations.active is not None and walk is not None:
+                    comparison_safe(comparison, "start", walk, operations.active, recorder,
+                                    operations.active.get("_comparison_source"))
+                if comparison.active and walk is not None:
+                    if operations.movement:
+                        comparison_safe(comparison, "trace_result", operations.movement)
+                    comparison_safe(comparison, "end_actual", walk, recorder, reason)
+                    comparison_safe(comparison, "finish", log, reason, terminal_end or clock())
+                    if comparison.archive_reason == "comparison_instrumentation_failed":
+                        log("[WARN] Movement comparison incomplete")
+                elif compare_movement:
+                    log("[MOVE_COMPARE] " + json.dumps(dict(comparison_only=True,
+                        actual_policy="unchanged",status="operation_not_observed",stop_reason=reason)))
+            except Exception:
+                log("[WARN] Movement comparison incomplete")
         if poll_pending:
             try:
                 field_polls.note(operation=poll_op, sample=sample,
@@ -1513,6 +1585,8 @@ def main(argv=None):
     diagnostics.add_argument("--diagnose-one", action="store_true", help="at most one automatic arrow")
     diagnostics.add_argument("--diagnose-start", action="store_true",
                         help="Spout: first save and post-save checks only, no arrow; write timing ZIP")
+    parser.add_argument("--compare-movement", action="store_true",
+                        help="diagnostic-only A/B/C/D replay; actual policy unchanged")
     parser.add_argument("--capture-movement-frames", action="store_true",
                         help="--diagnose-one only: local bounded raw crop archive")
     parser.add_argument("--reverse", action="store_true")
@@ -1546,6 +1620,8 @@ def main(argv=None):
     if (args.diagnose_start or args.observe_down or args.diagnose_one) and (args.mode not in ("down", "all") or args.simulate
                                 or args.count != 2 or not args.out or args.out.exists()):
         parser.error("diagnostics require live Down/All, count 2 and a new --out")
+    if args.compare_movement and not (args.observe_down or args.diagnose_one):
+        parser.error("--compare-movement requires --observe-down or --diagnose-one")
     if args.capture_movement_frames and not args.diagnose_one:
         parser.error("--capture-movement-frames requires --diagnose-one")
     if args.simulate:
@@ -1618,7 +1694,7 @@ def main(argv=None):
                     return run_auto(source, detector, recorder, win, mode=args.mode,
                                     count=args.count, reverse=args.reverse, region=args.region,
                                     variant_policy=variant_policy, observe_down=args.observe_down,
-                                    diagnose_one=args.diagnose_one,
+                                    diagnose_one=args.diagnose_one, compare_movement=args.compare_movement,
                                     movement_archive=catalog.root/"movement-frames.zip"
                                     if args.capture_movement_frames else None,
                                     diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)

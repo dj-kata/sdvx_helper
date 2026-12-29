@@ -584,3 +584,62 @@ manifestで区別し、全画面や送信元名・ローカルパスは含めな
 専用・明示指定時のみ・入力解除と処理終了後に書き込み、既存ファイルは上書きしない。
 画像はローカル検証専用でGitHubに添付しない。失敗・不一致時は通常巡回せず停止し、
 数値ログと必要な画像を非公開で確認する。実機での画像差の原因はこの模擬試験で断定しない。
+
+### 移動検出・表示安定・撮影判定の比較（実際の採否は現行のまま）
+
+単発診断と受動観測に限り `-CompareMovement`（Python CLI
+`--compare-movement`）を明示できる。通常のDown/Allでは指定不可。
+**比較結果を操作・保存・停止や次キーの許可に使わない。** 実際の操作は
+従来と同じ判定、最大1キー（受動は0キー）、12ms、F9、停止後の手動確認を守る。
+
+|方式|到着候補|安定・撮影審査|
+|---|---|---|
+|A|従来の送信直前取得＋400ms|実際の結果|
+|B|正常解放完了＋400ms|同じRoute/Walk・同じ取得の再評価。起算点のみ比較|
+|C|正常解放完了＋400ms|局所候補を先に観測、全認識・画質・同一性成立後200/300ms|
+|D|正常解放完了＋1000/1500ms|Cと同じ条件・同じ200/300ms|
+
+局所候補は右一覧の同一フレーム0/1/2行配置、または左の選択枠と右バッジの
+独立した一致のみ。共通絵、行不足、空白、別の選択枠、UI未成立は別扱い。
+撮影相当には既存の厳格なRoute/Walk・3欄・全レベル・周辺行・画質・
+個別承認・重複確認を通す。低精細のままでは撮影相当を出さず、途中の矛盾・
+復活禁止を保持する。実際に撮影するのはAのみ。復路・重複は再保存しない。
+比較後の新規画面の再確認は別欄、次キー直前の二重確認を再現できない区間は
+`next_key_permission=not_evaluated` とする。期限を採用する決定ではない。
+
+取得時刻・解放成功の完了時刻・処理時計は別。失敗、再解放、時刻欠測、
+取得世代・時刻異常、映像欠測は成功判定にしない。従来の350ms鮮度・
+必要な観測間隔・操作上限5秒は維持。受動では手動キー時刻不明なので
+期限付き比較・撮影相当を出さない。
+
+実際に使った取得のコピーを最大64件／生画素見積り320MiBまでメモリに保持し、
+実入力を解除した後で局所画像解析と比較を行う。追加のSpout取得、
+比較による画像保存・キー送信はない。上限・欠測等で観測が不完全な場合は
+`observation_incomplete`、現行停止後の未観測は `observation_unavailable`。
+取得時刻を延長したり、停止後の画像を補って成功扱いにしない。
+
+`[MOVE_COMPARE]` に操作ID、取得ID・時刻、同一世代、局所候補・根拠、
+詳細認識、各方式の安定開始/完了、仮の撮影可否・矛盾と初回失効、
+A実保存・API結果・停止理由、バッファ上限・コピー/解析負荷を記録する。
+従来の `[OP]`、`[MOVE]`、`[MOVE_POLL]`、`[PASSIVE_RESULT]` はそのまま。
+受動の手動操作は目視回答と比較し、入力回数や解放→到着分布へ混ぜない。
+ログ、画像、校正、作業パスは非公開。
+
+```powershell
+# 前回と同じ .env (WUV)、7枚校正、送信元と回転。各試行で新しい出力先。
+$run = Join-Path $base ("P-" + [Guid]::NewGuid().ToString("N"))
+.\tools\Collect-Select.ps1 -Mode Down -Count 2 -Rotate auto -Calibration $cal -Out $run -ObserveDown -CompareMovement *>&1 |
+    Tee-Object -FilePath "$run.log"
+# 受動観測結果と目視1行が一致した系統のみ、本人が次を判断。
+$run = Join-Path $base ("D-" + [Guid]::NewGuid().ToString("N"))
+.\tools\Collect-Select.ps1 -Mode Down -Count 2 -Rotate auto -Calibration $cal -Out $run -DiagnoseOne -CompareMovement -CaptureMovementFrames *>&1 |
+    Tee-Object -FilePath "$run.log"
+$run = Join-Path $base ("A-" + [Guid]::NewGuid().ToString("N"))
+.\tools\Collect-Select.ps1 -Mode All -Count 2 -Rotate auto -Calibration $cal -Variants $variants -Out $run -DiagnoseOne -CompareMovement -CaptureMovementFrames *>&1 |
+    Tee-Object -FilePath "$run.log"
+```
+
+READY→F8を押して離す。受動は手動↓1回、目視結果（0/1/2行以上/不明）の訂正を別記。
+単発はD=↓、A=NOV→ADVの→を最大1回。不一致や異常はF9、再送・逆補正なし。
+試行のSHA/tree、目視、実保存数と比較候補を別記し、
+`$run.log`、collection-progress、movement-frames.zip（存在時）を手元に保全する。

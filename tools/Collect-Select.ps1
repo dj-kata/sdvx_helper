@@ -17,6 +17,7 @@ param(
     [switch]$DiagnoseStart,
     [switch]$ObserveDown,
     [switch]$DiagnoseOne,
+    [switch]$CompareMovement,
     [switch]$CaptureMovementFrames,
     [string]$InputFile,
     [switch]$Screen,
@@ -57,6 +58,7 @@ try {
     if ($DiagnoseStart) { $cli += '--diagnose-start' }
     if ($ObserveDown) { $cli += "--observe-down" }
     if ($DiagnoseOne) { $cli += "--diagnose-one" }
+    if ($CompareMovement) { $cli += "--compare-movement" }
     if ($CaptureMovementFrames) { $cli += "--capture-movement-frames" }
     if ($Screen) { $cli += '--screen' }
     if ($PrepareOnly) { $cli += '--prepare-only' }

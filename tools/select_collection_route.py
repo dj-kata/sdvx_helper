@@ -160,6 +160,9 @@ class _ArrowWitness:
     sequence: int
     at: float
     first: Point | None = None
+    # Diagnostic replay only: do not alter acquisition/source clocks.
+    comparison_arrival_origin: float | None = None
+    comparison_arrival_window: float = .40
     identity: object | None = None
     arrived: bool = False
     valid: bool = True
@@ -235,6 +238,11 @@ class _ArrowWitness:
     # repetition or a later coherent interval, unlike positive phase history.
     # Only a new operation can discard it.
     down_phase_breaks: dict = field(default_factory=dict)
+
+    def arrival_expired(self, at):
+        # The real route never supplies a comparison origin.
+        origin = self.at if self.comparison_arrival_origin is None else self.comparison_arrival_origin
+        return at-origin > self.comparison_arrival_window
 
     def revoke_reset_quality(self, reason, sequence, at, *, failed=()):
         """Latch the earliest unproved frame; never reuse it as a fade origin."""
@@ -894,7 +902,7 @@ class Route:
         if w.jacket_first_sequence is not None and j.outcome != "one_row":
             w.jacket_continuous = False
         if (not passive and not w.arrived and w.down_provisional is not None
-                and at-w.at > .40 and w.skip is None and w.conflict is None):
+                and w.arrival_expired(at) and w.skip is None and w.conflict is None):
             # Do not rescue an uncorroborated earlier candidate by allowing
             # a late direct/fallback match. The first eligible arrival must
             # have occurred within the original pre-key witness window.
@@ -976,7 +984,7 @@ class Route:
                         if _raw_stationary_support(w.reset_source_observation, ob):
                             w.reset_source_continuous = False
                     echo = Point.from_observation(ob)
-                    if w.source.variant_anchor or w.arrived or at-w.at > .40:
+                    if w.source.variant_anchor or w.arrived or w.arrival_expired(at):
                         # Approved title variants do not establish a general
                         # marquee link. They still cannot erase a recognized
                         # level or surrounding-row contradiction.
@@ -1224,7 +1232,7 @@ class Route:
             return
         if ob.kind != "song" or ob.sig is None:
             return
-        if at-w.at > .40:
+        if w.arrival_expired(at):
             w.link_reason = "arrival_expired"
             w.arrived = True
             return

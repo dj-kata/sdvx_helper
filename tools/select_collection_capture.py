@@ -753,7 +753,7 @@ class RowEvidence:
         return None
 
 
-def _list_row_evidence(image, offset, title=None):
+def _list_row_evidence(image, offset, title=None, *, require_title=True):
     """Read a row only with visible list structure at the normalized pitch.
 
     A guessed vertical offset alone is insufficient. Verify a dark header,
@@ -774,7 +774,9 @@ def _list_row_evidence(image, offset, title=None):
         title = _right_title_mask(image.crop((648, 1002+offset, 1056, 1044+offset)))
     # A clipped title is a candidate, not proof of continuity. Stability
     # and position-preserving comparison are mandatory for its use.
-    if not _ink(title):
+    # Shadow-only artwork layout may represent unavailable title text;
+    # existing route callers retain the default full title-evidence gate.
+    if require_title and not _ink(title):
         return None
     thumbnail = small(image.crop((578, 884+offset, 724, 972+offset)), (24, 16))
     if np.std(thumbnail.mean(axis=2)) < 12:
