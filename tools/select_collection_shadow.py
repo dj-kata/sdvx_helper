@@ -15,6 +15,7 @@ from PIL import Image
 
 from tools import select_collection_capture as cap
 from tools.select_collection_jackets import evaluate_rows, observation_rows
+from tools.select_collection_badge_diagnostic import expected_badge_coverage, observed_badge_diagnostic
 from tools.select_propose_image import recognize_digit, right_measure
 
 
@@ -112,11 +113,19 @@ def local_evidence(detector, image, source, key, up="RIGHT", down="LEFT",
     digits and right badge. Missing local evidence stays missing. Full folder
     recognition (when available) distinguishes a folder from transient blank.
     """
+    coverage = expected_badge_coverage(detector, source, key, up, down)
+
+    def badge_detail(measurement=None, *, reason="badge_not_observed"):
+        return ({"right_badge_diagnostic": observed_badge_diagnostic(
+            coverage, measurement, reason=reason)} if coverage is not None else {})
+
     if full_observation is not None and full_observation.kind == "folder":
-        return LocalEvidence("folder", "explicit_full_folder_evidence")
+        return LocalEvidence("folder", "explicit_full_folder_evidence",
+                             badge_detail(reason="folder_observed"))
     norm = _local_image(detector, image, getattr(source, "geometry", None))
     if norm is None:
-        return LocalEvidence("unknown", "pinned_normalization_unavailable")
+        return LocalEvidence("unknown", "pinned_normalization_unavailable",
+                             badge_detail(reason="pinned_normalization_unavailable"))
     if key == "DOWN":
         result = _row_layout(source, norm)
         state = {"one_row": "candidate", "source_echo": "source_echo",
@@ -137,16 +146,22 @@ def local_evidence(detector, image, source, key, up="RIGHT", down="LEFT",
         return LocalEvidence("unknown", "unsupported_key")
     old_slot = getattr(source, "slot", None)
     if type(old_slot) is not int or not 0 <= old_slot < len(cap.SLOTS):
-        return LocalEvidence("unknown", "source_slot_unavailable")
+        return LocalEvidence("unknown", "source_slot_unavailable",
+                             badge_detail(reason="source_slot_unavailable"))
     expected = old_slot + (1 if key == up else -1)
     levels = getattr(source, "levels", ())
     if not 0 <= expected < len(levels) or levels[expected] is None:
-        return LocalEvidence("unknown", "expected_slot_unavailable")
+        return LocalEvidence("unknown", "expected_slot_unavailable",
+                             badge_detail(reason="expected_slot_unavailable"))
     panel = norm.crop(cap.BOXES["levels"])
     badge = norm.crop(cap.BOXES["difficulty"])
     slot_name, details = cap.tab_measure(panel)
     if slot_name is None:
-        return LocalEvidence("unknown", "left_tab_unverified", {"tab": details})
+        # Report independently measured right components even though this
+        # acquisition cannot prove a same-frame pair without a left tab.
+        right = right_measure(badge, detector.calibration["right"], None, None)
+        return LocalEvidence("unknown", "left_tab_unverified",
+                             {"tab": details, **badge_detail(right)})
     slot = cap.SLOTS.index(slot_name)
     digits = [recognize_digit(cap.digit_crop(panel, slot_name, p),
                               detector.calibration["digits"]) for p in ("tens", "ones")]
@@ -155,7 +170,8 @@ def local_evidence(detector, image, source, key, up="RIGHT", down="LEFT",
     right = right_measure(badge, detector.calibration["right"], slot_name, value)
     detail = {"tab": details, "slot": slot, "level": value,
               "expected_slot": expected, "right_status": right["status"],
-              "right_slot": right["matched_slot"], "right_level": right["matched_level"]}
+              "right_slot": right["matched_slot"], "right_level": right["matched_level"],
+              **badge_detail(right)}
     if right["status"] == "conflict":
         # A tab/badge disagreement during switching is not itself a
         # positively identified different song/slot. Wait for agreement.
@@ -190,6 +206,10 @@ class Proof:
     stable_started_at: float | None = None
     stable_completed_at: float | None = None
     stable_frames: int | None = None
+    # Supplied by an actual private Walk. Synthetic fact-only tests may
+    # instead use the model window without any Walk.
+    authoritative_stability: bool = False
+    route_complete: bool = False
 
     @property
     def detailed(self):
@@ -249,6 +269,7 @@ class _Profile:
         self.last_reason = "no_observation"
         self._stable_identity = None
         self.stable_frames = 0
+        self.route_complete = False
 
     def fail(self, reason, at, sequence=None):
         if self.first_failure is None:
@@ -321,7 +342,7 @@ class ShadowComparison:
             if name != "B":
                 trial.fail(reason, at, sequence)
 
-    def observe(self, frame: ShadowFrame):
+    def observe(self, frame: ShadowFrame, *, split_proof=None):
         if not self._valid:
             return
         if (frame.generation != self.generation or type(frame.sequence) is not int
@@ -384,7 +405,8 @@ class ShadowComparison:
         for name, trial in self.profiles.items():
             if trial.first_failure is not None:
                 continue
-            proof = frame.proof(name)
+            proof = (split_proof(name, fresh) if name != "B" and split_proof is not None
+                     else frame.proof(name))
             if proof.contradiction:
                 trial.fail(proof.contradiction, frame.at, frame.sequence)
                 continue
@@ -425,6 +447,32 @@ class ShadowComparison:
             if trial.candidate_at is None:
                 trial.last_reason = "arrival_deadline_exceeded" if not within else "movement_unconfirmed"
                 continue
+            if proof.authoritative_stability:
+                # The actual replay uses a single, gated strict Walk window.
+                # Project its measurements; never run a competing timer or
+                # accept a stale would-save proof on a subsequent frame.
+                if trial.route_complete:
+                    continue
+                if proof.detailed and state in ("candidate", "fallback") and trial.detailed_at is None:
+                    trial.detailed_at = frame.at
+                trial.stable_start = proof.stable_started_at
+                trial.stable_complete = proof.stable_completed_at
+                trial.stable_frames = proof.stable_frames or 0
+                if proof.capture or proof.route_complete:
+                    if (not fresh or not proof.detailed or state not in ("candidate", "fallback")
+                            or not _at(trial.stable_start) or not _at(trial.stable_complete)
+                            or not trial.candidate_at <= trial.stable_start <= trial.stable_complete <= frame.at
+                            or trial.stable_frames < self.min_frames):
+                        trial.fail("comparison_replay_stability_inconsistent", frame.at, frame.sequence)
+                        continue
+                    trial.route_complete = True
+                    if proof.capture:
+                        trial.capture_at = frame.at
+                trial.last_reason = ("strict_route_capture" if trial.capture_at is not None
+                                     else proof.reason or "settling_or_strict_route_unverified")
+                continue
+            # Synthetic supplied facts exercise the abstract comparison gate;
+            # they have no private Walk or persistence/route transitions.
             if trial.capture_at is not None:
                 # The opportunity and its actual stable interval are
                 # historical evidence. A later replay-complete sentinel

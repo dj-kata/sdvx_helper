@@ -9,7 +9,7 @@ from math import isfinite
 from time import perf_counter
 
 from tools.select_collection_capture import apply_region
-from tools.select_collection_route import Halt, Point, SLOTS
+from tools.select_collection_route import Halt, Point, SLOTS, _Stability
 from tools.select_collection_start import InitialSelection
 from tools.select_collection_panes import compare_panes
 
@@ -72,6 +72,50 @@ def snapshot_walk(walk):
     return deepcopy(walk, memo)
 
 
+class _SplitStability(_Stability):
+    """One window for an offline split profile's strict Walk and report.
+
+    The unchanged Walk still checks every eligible publication against the
+    same first/previous images, tracking and approved reference. Gate only
+    the stability credit, not the arrival/continuity checks preceding it.
+    The duration is checked here on the original acquisition clock (no
+    rounding or subtraction cancellation at large monotonic origins).
+    """
+    def __init__(self, settle, variant_policy):
+        self.settle = settle
+        self.eligible = False
+        self.current_identity = None
+        self.last_push = None
+        super().__init__(0., variant_policy)
+
+    def reset(self):
+        super().reset()
+        self.bound_identity = None
+        self.completed_at = None
+
+    def push(self, ob, at, *, assessed_anchor=None, tracking=None):
+        if not self.eligible:
+            self.reset()
+            return False
+        if self.bound_identity != self.current_identity:
+            self.reset()
+        # The base verifies >=3 distinct, compatible frames and the
+        # current tracking/anchor proof. The split profile owns its clock.
+        strict = super().push(ob, at, assessed_anchor=assessed_anchor, tracking=tracking)
+        self.bound_identity = self.current_identity
+        complete = strict and at >= self.start + self.settle
+        if complete:
+            if self.completed_at is None:
+                self.completed_at = at
+        else:
+            self.completed_at = None
+        # Walk resets its window after completing a route (also returns and
+        # duplicates). Preserve the current-frame measurements, not a proof
+        # that could subsequently be used for a different publication.
+        self.last_push = (self.start, self.completed_at, self.count)
+        return complete
+
+
 class OfflineRouteReplay:
     """Apply the existing, unmodified decision machinery to a private Walk.
 
@@ -86,7 +130,10 @@ class OfflineRouteReplay:
         self.walk = snapshot_walk(snapshot)
         self.walk.clock = lambda: self.now
         self.walk.log = lambda *_: None
-        self.walk._stable.seconds = settle
+        if split:
+            self.walk._stable = _SplitStability(settle, self.walk.route.variant_policy)
+        else:
+            self.walk._stable.seconds = settle
         self.witness = self.walk.route._arrow_witness
         self.witness.comparison_arrival_origin = t_up
         # Split profiles enforce the early local deadline independently,
@@ -98,6 +145,7 @@ class OfflineRouteReplay:
         self.stable_started_at = self.stable_completed_at = None
         self.stable_frames = 0
         self.post_capture_confirmed_at = None
+        self.post_route_confirmed_at = None
         self.terminal = None
         self.first_candidate = None
         self.duplicate_check = duplicate_check
@@ -116,7 +164,8 @@ class OfflineRouteReplay:
         self.confirmed = True
         self.captured = self.duplicate_status == "saved"
         self.stable_started_at = self.walk.stable_since
-        self.stable_completed_at = self.current_at
+        self.stable_completed_at = (self.walk._stable.completed_at if self.split
+                                    else self.current_at)
         self.stable_frames = self.walk.stable_frames
         return self.duplicate_status
 
@@ -124,21 +173,25 @@ class OfflineRouteReplay:
     def _no_tap(key):
         raise Halt("shadow_must_not_send")
 
-    def process(self, acquisition, local):
+    def process(self, acquisition, local, *, split_fresh=True, split_quality_pending=False):
         from tools.select_collection_shadow import Proof
+        def report(**fields):
+            # Split facts are the actual Walk window, not a second elapsed
+            # time estimate in ShadowComparison.
+            return Proof(authoritative_stability=self.split, **fields)
         s, ob = acquisition.sample, acquisition.observation
         if self.terminal is not None:
-            return Proof(contradiction=self.terminal, reason=self.terminal)
+            return report(contradiction=self.terminal, reason=self.terminal)
         if self.confirmed or self.returned:
             # Check the available genuinely later publications independently
             # of a would-save. Never call tap or run the next operation. B
             # retains its ordinary completed route; C/D retain late vetoes.
             w=self.walk
             if w.done and not self.split:
-                return Proof(reason="hypothetical_route_completed")
+                return report(reason="hypothetical_route_completed")
             try:
                 if s.at <= w._after:
-                    return Proof(reason="post_capture_new_publication_not_observed")
+                    return report(reason="post_capture_new_publication_not_observed")
                 self.now=acquisition.decision_at or acquisition.processed_at or acquisition.now
                 if ob is None or ob.kind!="song" or not s.sender_new or not w._fresh(
                         s.generation,s.sequence,s.at,self.now):
@@ -154,14 +207,18 @@ class OfflineRouteReplay:
                 else:
                     w.route.last.require_unchanged(ob,w.route.variant_policy,
                         "post_capture_selection_changed",tracking=evidence)
-                if self.post_capture_confirmed_at is None:
-                    self.post_capture_confirmed_at=s.at
-                return Proof(reason="post_capture_confirmation_observed")
+                if self.captured:
+                    if self.post_capture_confirmed_at is None:
+                        self.post_capture_confirmed_at=s.at
+                    return report(reason="post_capture_confirmation_observed")
+                if self.post_route_confirmed_at is None:
+                    self.post_route_confirmed_at=s.at
+                return report(reason="post_no_save_route_confirmation_observed")
             except Exception as exc:
                 self.terminal=str(exc) if isinstance(exc,Halt) else "post_capture_check_unavailable"
-                return Proof(contradiction=self.terminal,reason=self.terminal)
+                return report(contradiction=self.terminal,reason=self.terminal)
         if self.split and local.state == "candidate" and self.local_at is None:
-            if s.at-self.t_up <= self.candidate_window:
+            if self.t_up < s.at <= self.t_up + self.candidate_window:
                 self.local_at = s.at
         if ob is None:
             # Keep the existing temporal rejection on a cached/pre-release
@@ -170,13 +227,13 @@ class OfflineRouteReplay:
             try:
                 if not self.walk.route.arrival_fresh(generation=s.generation,sequence=s.sequence,
                         at=s.at,after=self.walk._after):
-                    return Proof(reason="pre_completion_publication")
+                    return report(reason="pre_completion_publication")
             except Halt as exc:
                 self.terminal=str(exc)
-                return Proof(contradiction=self.terminal,reason=self.terminal)
+                return report(contradiction=self.terminal,reason=self.terminal)
             self.walk.route.break_horizontal_echo_history()
             self.walk._stable.reset()
-            return Proof(reason="full_recognition_not_observed")
+            return report(reason="full_recognition_not_observed", stable_frames=0)
         try:
             self.now = acquisition.decision_at or acquisition.processed_at or acquisition.now
             self.current_at = s.at
@@ -221,7 +278,10 @@ class OfflineRouteReplay:
                     raise Halt("fixed pane contradiction during difficulty movement")
             # The route retains sticky vetoes even before a stable frame.
             if self.split and witness and (witness.skip is not None or witness.conflict is not None
-                or witness.reset_quality_revocation is not None or witness.static_failure is not None):
+                or witness.reset_quality_revocation is not None or witness.static_failure is not None
+                or witness.first is not None and not witness.valid
+                or witness.horizontal_intervals is not None
+                   and witness.horizontal_intervals.echo_conflict is not None):
                 raise Halt("route_continuity_or_contradiction")
             if witness and witness.arrived and witness.first is not None and witness.valid:
                 self.first_candidate = self.first_candidate or s.at
@@ -235,29 +295,66 @@ class OfflineRouteReplay:
             full = (ob.kind == "song" and ob.parts is not None and ob.sig is not None
                     and (original or bool(evidence and evidence.continuous)) and not suppress)
             ready = full and quality
-            frame = ob if ready or ob.kind == "folder" else replace(ob,kind="unknown",reason="comparison waiting")
             pre_id = self.track.identity if self.track is not None else None
+            stable_identity = (ob.slot, tuple(ob.levels), str(pre_id)) if ready else None
+            identity_ready = bool((pre_id or (witness and witness.source.variant_anchor)) and ready)
+            # A full observation of the old horizontal slot (or old DOWN
+            # row) is not recognition of the destination. Keep this a
+            # diagnostic distinction for B; do not change B's strict rule.
+            detail_destination = False
+            if full and witness is not None:
+                if witness.key == "DOWN":
+                    detail_destination = down_status == "destination"
+                else:
+                    target = witness.source.slot + (1 if witness.key == route.up else -1)
+                    detail_destination = (ob.slot == target and tuple(ob.levels or ()) == witness.source.levels
+                                          and 0 <= target < len(witness.source.levels)
+                                          and witness.source.levels[target] is not None)
+            if self.split:
+                # Only same-frame, valid strict evidence can substitute for
+                # a local fallback. The first candidate's deadline is fixed.
+                route_candidate = bool(witness and witness.arrived and witness.first is not None and witness.valid)
+                current_candidate = local.state == "candidate" or (local.state == "fallback" and route_candidate)
+                if current_candidate and self.local_at is None and self.t_up < s.at <= self.t_up + self.candidate_window:
+                    self.local_at = s.at
+                quality = quality and not split_quality_pending
+                # All readiness conditions must hold *before* the Walk may
+                # earn any credit or complete; a recoverable local miss cuts
+                # the window without restarting the route or its deadline.
+                w._stable.last_push = None
+                w._stable.current_identity = stable_identity
+                w._stable.eligible = bool(self.local_at is not None and current_candidate
+                    and s.at >= self.local_at and split_fresh and ready and detail_destination
+                    and identity_ready and quality and self.duplicate_check is not None)
+            else:
+                route_candidate = self.first_candidate is not None
+            frame = ob if ready or ob.kind == "folder" else replace(ob,kind="unknown",reason="comparison waiting")
             before_last = route.last
             w.frame(frame,generation=s.generation,sequence=s.sequence,timestamp=s.at,save=self._would_capture,
                     tap=self._no_tap,now=acquisition.now,tracking=evidence,candidate_identity=pre_id)
             self.returned = (not self.confirmed and route.last is not before_last
                              and route._arrow_witness is None and route.last is not None)
-            route_candidate = self.first_candidate is not None
             # Only a real Route/Walk hypothetical result can certify all
             # final conditions, including approved variants and no re-save.
-            approved = self.confirmed or self.returned
             stable_started = self.stable_started_at if self.confirmed else w.stable_since
+            stable_complete = self.stable_completed_at
             stable_frames = self.stable_frames if self.confirmed else w.stable_frames
-            return Proof(candidate=route_candidate,detail_ready=full,quality_ready=quality,
-                         identity_ready=bool((pre_id or (witness and witness.source.variant_anchor)) and ready),guards_ready=ready,
-                         duplicate_clear=ready and self.duplicate_check is not None,stable_identity=(ob.slot, tuple(ob.levels), str(pre_id)) if ready else None,
-                         stable_started_at=stable_started,stable_completed_at=self.stable_completed_at,
-                         stable_frames=stable_frames,capture=self.captured,reason=("duplicate" if self.duplicate_status == "duplicate"
+            if self.split and not self.confirmed:
+                stable_complete = w._stable.completed_at
+                if self.returned and w._stable.last_push is not None:
+                    stable_started, stable_complete, stable_frames = w._stable.last_push
+            return report(candidate=route_candidate,detail_ready=detail_destination,quality_ready=quality,
+                         identity_ready=identity_ready,
+                         guards_ready=ready and (not self.split or current_candidate and split_fresh),
+                         duplicate_clear=ready and self.duplicate_check is not None,stable_identity=stable_identity,
+                         stable_started_at=stable_started,stable_completed_at=stable_complete,
+                         stable_frames=stable_frames,capture=self.captured,route_complete=self.confirmed or self.returned,
+                         reason=("duplicate" if self.duplicate_status == "duplicate"
                          else "return_no_save" if self.returned else "hypothetical_capture" if self.captured
                          else "awaiting_full_route_proof"))
         except Exception as exc:
             self.terminal = str(exc) if isinstance(exc,Halt) else "comparison_replay_unavailable"
-            return Proof(contradiction=self.terminal,reason=self.terminal)
+            return report(contradiction=self.terminal,reason=self.terminal)
 
 
 class ComparisonSession:
@@ -440,16 +537,26 @@ class ComparisonSession:
                             w.key,self.up,self.back,full_observation=ob)
                 checked=tracker.observe(ob,sequence=sample.sequence,at=sample.at,local=local)
                 if checked and checked.mixed and local.state=="candidate":
-                    local=LocalEvidence("mixed","mixed_titles")
-                proofs={name: replay.process(entry,local) if entry.gap_verified else
-                        Proof(contradiction="acquisition_continuity_unverified")
-                        for name,replay in replays.items()}
-                if checked and checked.quality_pending:
-                    proofs={name:replace(proof,quality_ready=False) if name!="B" else proof
-                            for name,proof in proofs.items()}
+                    local=LocalEvidence("mixed","mixed_titles",local.detail)
+                proofs={}
+                if "B" in replays:
+                    proofs["B"] = (replays["B"].process(entry,local) if entry.gap_verified else
+                                   Proof(contradiction="acquisition_continuity_unverified"))
+                def split_proof(name, fresh):
+                    # The common timeline and sticky local vetoes run first.
+                    # Pending quality is passed into the same-frame gate, not
+                    # retroactively applied to an already accepted capture.
+                    if name not in replays:
+                        return Proof()
+                    proofs[name] = replays[name].process(entry,local,split_fresh=fresh,
+                        split_quality_pending=bool(checked and checked.quality_pending))
+                    return proofs[name]
                 comparison.observe(ShadowFrame(sample.generation,sample.sequence,sample.at,local,
                     proofs=proofs,processed_at=entry.decision_at or entry.processed_at or entry.now,
-                    gap_verified=entry.gap_verified,contradiction=checked.contradiction if checked else None))
+                    gap_verified=entry.gap_verified,contradiction=checked.contradiction if checked else None),
+                    split_proof=split_proof if replays else None)
+                for name in replays:
+                    proofs.setdefault(name,Proof(reason="publication_not_eligible_for_replay"))
                 records.append(dict(sequence=sample.sequence,at=sample.at,
                     same_generation=sample.generation==w.generation,acquisition_now=entry.now,
                     processed_at=entry.decision_at or entry.processed_at,
@@ -458,6 +565,8 @@ class ComparisonSession:
                     contradiction=checked.contradiction if checked else None,
                     profiles={name:dict(candidate=proof.candidate,detail_ready=proof.detail_ready,
                        quality_ready=proof.quality_ready,identity_ready=proof.identity_ready,
+                       stable_start_at=proof.stable_started_at,stable_complete_at=proof.stable_completed_at,
+                       stable_frames=proof.stable_frames,route_complete=proof.route_complete,
                        strict_capture=proof.capture,reason=proof.reason)
                        for name,proof in proofs.items()}))
             except Exception:
@@ -473,6 +582,7 @@ class ComparisonSession:
         for name,replay in replays.items():
             profile=summary["profiles"][name]
             profile.update(post_capture_confirmed_at=replay.post_capture_confirmed_at,
+                post_no_save_route_confirmed_at=replay.post_route_confirmed_at,
                 next_key_permission="not_evaluated",
                 would_duplicate=replay.duplicate_status=="duplicate",
                 would_return_no_save=replay.returned,
@@ -489,6 +599,8 @@ class ComparisonSession:
                     profile["capture_possible_at"]=None
                     profile["status"]="observation_incomplete"
                     profile["reason"]=self.archive_reason or ("actual_safety_interruption" if interrupted else "comparison_observation_gap")
+        from tools.select_collection_badge_diagnostic import apply_badge_calibration_summary
+        apply_badge_calibration_summary(summary,self.detector,self.source,w.key,self.up,self.back)
         summary.update(run_id=self.run_id,operation_id=self.operation,
                        buffer=dict(poll_count=self.polls,cached=self.cached,missing=self.missing,
                            dropped=self.dropped,retained=len(self.frames),bytes=self.pixels_bytes,

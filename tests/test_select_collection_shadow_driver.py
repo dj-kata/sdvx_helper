@@ -120,6 +120,9 @@ class ComparisonDriver(unittest.TestCase):
                     r=next(json.loads(x.partition(" ")[2]) for x in logs if x.startswith("[MOVE_COMPARE] "))
                     self.assertTrue(r["profiles"]["B"]["would_duplicate"])
                     self.assertTrue(all(v.get("capture_possible_at") is None for k,v in r["profiles"].items() if k!="A"))
+                    self.assertTrue(all(v.get("post_capture_confirmed_at") is None
+                                        for k,v in r["profiles"].items() if k!="A"))
+                    self.assertTrue(all(v.get("would_duplicate") for k,v in r["profiles"].items() if k!="A"))
                     self.assertEqual(r["profiles"]["A"]["duplicates"],2)
 
     def test_focus_loss_after_release_has_identical_stop(self):
