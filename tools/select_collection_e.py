@@ -14,7 +14,9 @@ from PIL import Image, ImageOps
 from tools import select_collection_capture as cap
 from tools.select_collection_jackets import compare_jackets, evaluate_rows, observation_rows
 from tools.select_collection_quality import detail_refinement, _gradient
-from tools.select_propose_image import levels_measure, right_measure, tab_measure, title_features
+from tools.select_propose_image import (levels_measure, right_measure, right_reference_coverage,
+                                     tab_measure, title_features)
+from tools.select_collection_badge_diagnostic import (expected_badge_coverage,observed_badge_diagnostic)
 
 LEFT = (116, 263, 424, 450)
 RIGHT = (578, 884, 724, 972)
@@ -192,6 +194,8 @@ def inspect_frame(detector, image, geometry=None, *, full_observation=None):
                      and (details[3]['status']!='blank' or cap._blank_cell(parts['levels'],(391,20,445,70))))
     badge = right_measure(parts['difficulty'],detector.calibration['right'],name,
                           levels[tab] if tab is not None else None)
+    badge['coverage']=right_reference_coverage(detector.calibration['right'],name,
+                                              levels[tab] if tab is not None else None)
     masks = cap._collection_text_masks(parts)
     identity_ready = (all(cap._ink(mask) for mask in masks)
                       and title_features({k+'.png':v for k,v in parts.items()}) is not None)
@@ -509,12 +513,18 @@ class MethodE:
         rec=dict(sequence=sequence,at=at,processed_at=now,kind=f.kind,reason=f.reason,
                  tab=f.tab_slot,slot=f.slot,levels=f.levels,offset=f.offset,boundaries=f.boundaries,
                  quality=f.quality,quality_ready=f.quality_ready,identity_ready=f.identity_ready,
-                 badge_status=f.badge.get('status'),left_vs_source=_mae(self.source_left,f.left),
+                 badge_status=f.badge.get('status'),badge_reason=f.badge.get('reason'),
+                 badge_coverage=f.badge.get('coverage'),badge_measured_slot=f.badge.get('matched_slot'),
+                 badge_measured_level=f.badge.get('matched_level'),left_vs_source=_mae(self.source_left,f.left),
                  left_vs_previous=_mae(old.left if old else None,f.left),
                  right_vs_previous=_mae(old.right if old else None,f.right),
                  right_vs_source=_mae(self.source_right_raw,f.right),
                  left_vs_window_start=_mae(self.first.left if self.first else None,f.left),
                  right_vs_window_start=_mae(self.first.right if self.first else None,f.right))
+        if self.key!='DOWN':
+            coverage=expected_badge_coverage(self.detector,self.source,self.key,self.up,
+                                              'LEFT' if self.up=='RIGHT' else 'RIGHT')
+            rec['right_badge_diagnostic']=observed_badge_diagnostic(coverage,f.badge if f.badge else None)
         row=f.rows.get('selected')
         rec['right_vs_source_thumbnail']=_mae(self.source_right,row.thumbnail if row else None)
         if f.masks:

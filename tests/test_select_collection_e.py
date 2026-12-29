@@ -164,6 +164,23 @@ class MethodETests(unittest.TestCase):
             e=self.method(self.nov,'RIGHT');e.observe(self.adv,generation=1,sequence=1,at=.16,now=.16)
             e.observe(self.adv,**args);self.assertIsNotNone(e.finish()['first_failure'])
 
+    def test_badge_reference_outside_and_readable_conflict_separate(self):
+        from tools.select_propose_image import _right_feature
+        reduced=dict(self.cal,right={k:v for k,v in self.cal['right'].items() if k[1]!=8})
+        reduced['right']['adv',11]=[_right_feature(demo.difficulty_image('adv',11))]
+        d=cap.Detector(reduced);source=d.observe(self.nov)
+        self.assertEqual(source.kind,'song')
+        f=inspect_frame(d,self.adv)
+        self.assertEqual(f.badge['coverage']['level']['coverage_status'],'outside_calibration')
+        self.assertEqual(f.badge['status'],'unverified');self.assertTrue(f.eligible)
+        e=MethodE(d,source,'RIGHT',generation=1,sequence=0,at=0.,t_up=.01,source_observation=source)
+        for i in range(1,4):e.observe(self.adv,generation=1,sequence=i,at=i*.16,now=i*.16)
+        r=e.finish();self.assertTrue(r['profiles']['E400_300']['movement_confirmed'])
+        self.assertEqual(r['frames'][0]['right_badge_diagnostic']['status'],'outside_calibration')
+        # Outside coverage must not erase positive slot contradiction.
+        wrong=self.adv.copy();wrong.paste(self.nov.crop(cap.BOXES['difficulty']),cap.BOXES['difficulty'])
+        self.assertFalse(inspect_frame(d,wrong).eligible)
+
     def test_release_origin_is_not_pre_send_processing_interval(self):
         d=cap.Detector(self.cal);ob=d.observe(self.nov)
         e=MethodE(d,ob,'RIGHT',generation=1,sequence=0,at=0.,t_up=.265,source_observation=ob)
