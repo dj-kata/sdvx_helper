@@ -19,7 +19,8 @@ from tools.select_propose_image import levels_measure, right_measure, tab_measur
 LEFT = (116, 263, 424, 450)
 RIGHT = (578, 884, 724, 972)
 ROWS = {"above": -174, "selected": 0, "below": 174, "two_below": 348}
-MAX_GAP = .350
+MAX_GAP = .350  # processing/acquisition age, never arrival deadline
+OBSERVATION_GAP = .400  # existing general route interval
 OPERATION_LIMIT = 5.
 # Only a local transition registration proposal, not a permitted row jump.
 OFFSET_SEARCH = 12
@@ -299,7 +300,7 @@ class ManualCaptureWindow:
             self._stop('generation_changed');return None
         if self.sequence is not None:
             if sequence==self.sequence and at==self.last_at:return None
-            if sequence<=self.sequence or at<=self.last_at or at>self.last_at+MAX_GAP:
+            if sequence<=self.sequence or at<=self.last_at or at>self.last_at+OBSERVATION_GAP:
                 self._stop('acquisition_continuity_lost');return None
         self.generation,self.sequence,self.last_at=generation,sequence,at
         f=inspect_frame(self.detector,image,self.geometry)
@@ -443,7 +444,8 @@ class MethodE:
         self.origin=(passive_start if passive_start is not None else at) if passive else t_up
         self.up=up;self.source_observation=source_observation
         self.first_change=self.candidate=self.aligned=self.stable_start=self.quality_at=None
-        self.first_failure=None;self.last_reason='awaiting_observation';self.last_outcome='unknown'
+        self.first_failure=None;self.last_reason='awaiting_observation';self.last_outcome='unknown';self.seen_after=False
+        self.current_linkage=None
         self.first=self.previous=None;self.previous_chart=None;self.count=0;self.records=[]
         self.results={name:{'candidate_at':None,'provisional_capture_at':None,
                            'movement_confirmed_at':None,'linkage':None} for name in PROFILES}
@@ -485,10 +487,15 @@ class MethodE:
             self.fail('acquisition_identity_or_freshness_unverified',at,sequence);return None
         if sequence==self.sequence and at==self.at:
             self.cached+=1;return None
-        if sequence<=self.sequence or at<=self.at or at>self.at+MAX_GAP:
+        # The verified release divides pre-send evidence from acquisition
+        # continuity after release. Host/key time is not a missing image.
+        interval_origin=(max(self.at,self.origin) if not self.passive and not self.seen_after
+                         and at>self.origin else self.at)
+        if sequence<=self.sequence or at<=self.at or at>interval_origin+OBSERVATION_GAP:
             self.fail('acquisition_continuity_lost',at,sequence);return None
         self.sequence,self.at=sequence,at
         if at<=self.origin:return None
+        self.seen_after=True
         if at>self.origin+OPERATION_LIMIT or now>self.origin+OPERATION_LIMIT:
             self.fail('operation_limit',at,sequence);return None
         # Byte-identical pixels may reuse *pure* readout work, not freshness.
@@ -560,9 +567,12 @@ class MethodE:
         # A future continue candidate needs identity/position evidence
         # independent of art stability and the hypothetical capture bit.
         self.continuation_evidence=False;self.continuation_reason='position_link_unverified'
+        self.current_linkage=None
         if arrived:
             if self.key=='DOWN':
                 self.continuation_evidence=True;self.continuation_reason='unique_aligned_row_relation'
+                self.current_linkage=('proposal_candidate' if f.identity_ready and move['pairs']['expected']['text']=='match'
+                                      else 'manual_link_required')
             else:
                 before=observation_rows(self.source)
                 retained=[_mapped_pair(before.get(k),f.rows.get(k)) for k in ('above','below','two_below')]
@@ -570,6 +580,8 @@ class MethodE:
                 pane_links=bool(self.source_masks and f.masks and all(cap.text_matches(x,y) for x,y in zip(self.source_masks,f.masks)))
                 self.continuation_evidence=bool(row_links>=2 or pane_links or variant_approved)
                 if self.continuation_evidence:self.continuation_reason='retained_independent_identity_or_position'
+                self.current_linkage=('proposal_candidate' if f.identity_ready and (pane_links or variant_approved)
+                                      else 'manual_link_required')
         self.last_outcome=outcome
         rec['movement']=outcome
         for name,(arrival,_) in PROFILES.items():
@@ -610,7 +622,7 @@ class MethodE:
                 if r['movement_confirmed_at'] is None:
                     r['movement_confirmed_at']=at
                     r['stable_start_at']=self.stable_start;r['stable_complete_at']=at;r['stable_frames']=self.count
-                    r['linkage']='proposal_candidate' if f.identity_ready else 'manual_link_required'
+                    r['linkage']=self.current_linkage or 'manual_link_required'
                     if not self.passive:r['provisional_capture_at']=at
         self.last_reason='eligible_stability_observed' if any(r['movement_confirmed_at'] is not None for r in self.results.values()) else 'awaiting_stability'
         return rec
@@ -634,4 +646,5 @@ class MethodE:
                     first_change_at=self.first_change,candidate_at=self.candidate,aligned_at=self.aligned,
                     stable_start_at=self.stable_start,stable_frames=self.count,quality_at=self.quality_at,
                     first_failure=self.first_failure,last_outcome=self.last_outcome,cached_count=self.cached,
+                    current_linkage=self.current_linkage,
                     profiles=profiles,frames=self.records)

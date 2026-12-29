@@ -160,9 +160,20 @@ class MethodETests(unittest.TestCase):
         for args in (dict(generation=2,sequence=2,at=.32,now=.32),
                      dict(generation=1,sequence=0,at=.32,now=.32),
                      dict(generation=1,sequence=2,at=.32,now=.68),
-                     dict(generation=1,sequence=2,at=.52,now=.52)):
+                     dict(generation=1,sequence=2,at=.60,now=.60)):
             e=self.method(self.nov,'RIGHT');e.observe(self.adv,generation=1,sequence=1,at=.16,now=.16)
             e.observe(self.adv,**args);self.assertIsNotNone(e.finish()['first_failure'])
+
+    def test_release_origin_is_not_pre_send_processing_interval(self):
+        d=cap.Detector(self.cal);ob=d.observe(self.nov)
+        e=MethodE(d,ob,'RIGHT',generation=1,sequence=0,at=0.,t_up=.265,source_observation=ob)
+        for i,at in enumerate((.468,.625,.800),1):e.observe(self.adv,generation=1,sequence=i,at=at,now=at)
+        r=e.finish();self.assertIsNone(r['first_failure'],r['first_failure'])
+        self.assertEqual(r['profiles']['E400_300']['capture_possible_at'],.8)
+        self.assertEqual(r['first_change_at'],.468)
+        # Later .401 gap remains unsafe; no extension/retry.
+        e.observe(self.adv,generation=1,sequence=4,at=1.201,now=1.201)
+        self.assertIsNotNone(e.finish()['first_failure'])
 
     def test_manual_gate_same_frame_original_parts_and_provenance(self):
         d=cap.Detector(self.cal);window=ManualCaptureWindow(d)
