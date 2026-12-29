@@ -35,6 +35,10 @@ PROFILES = {f"E{int(arrival*1000)}_{int(settle*1000)}": (arrival, settle)
             for arrival in (.4, 1., 1.5) for settle in (.2, .3)}
 
 
+def _finite_time(value):
+    return type(value) in (int,float) and isfinite(value)
+
+
 def _mae(a, b):
     if a is None or b is None or a.shape != b.shape:
         return None
@@ -467,12 +471,13 @@ class MethodE:
         source_row=observation_rows(source).get('selected')
         self.source_right=source_row.thumbnail if source_row is not None else None
         self.source_masks=getattr(getattr(source,'sig',None),'titles',())
-        if self.origin is None or not isfinite(self.origin) or self.origin<at:
+        if not _finite_time(self.origin) or not _finite_time(at) or self.origin<at or type(sequence) is not int:
             self.fail('release_or_time_unverified',at,sequence)
 
     def fail(self,reason,at=None,sequence=None):
         if self.first_failure is None:
-            self.first_failure=dict(reason=reason,at=at,sequence=sequence)
+            self.first_failure=dict(reason=reason,at=at if _finite_time(at) else None,
+                                    sequence=sequence if type(sequence) is int else None)
         self.last_reason=self.first_failure['reason']
 
     def _reset(self):
@@ -481,12 +486,13 @@ class MethodE:
     def observe(self,image,*,generation,sequence,at,now,sender_new=True,gap_verified=True,
                 full_observation=None,variant_approved=False):
         if self.first_failure is not None:
-            if len(self.records)<64:self.records.append(dict(sequence=sequence,at=at,ignored='after_sticky_stop'))
+            if len(self.records)<64:self.records.append(dict(sequence=sequence if type(sequence) is int else None,
+                                                            at=at if _finite_time(at) else None,ignored='after_sticky_stop'))
             return None
         if len(self.records)>=64:
             self.fail('observation_limit',at,sequence);return None
         if (generation!=self.generation or not sender_new or type(sequence) is not int
-                or not all(type(x) in (int,float) and isfinite(x) for x in (at,now))
+                or not all(_finite_time(x) for x in (at,now))
                 or not at<=now<=at+MAX_GAP or not gap_verified):
             self.fail('acquisition_identity_or_freshness_unverified',at,sequence);return None
         if sequence==self.sequence and at==self.at:
@@ -649,7 +655,7 @@ class MethodE:
                      continue_reason=self.continuation_reason,
                      next_key_permission='not_authorized',
                      reason=self.first_failure['reason'] if self.first_failure else self.last_reason,
-                     arrival_deadline=None if self.passive or self.origin is None else self.origin+arrival,
+                     arrival_deadline=None if self.passive or not _finite_time(self.origin) else self.origin+arrival,
                      settle_seconds=settle)
             profiles[name]=r
         return dict(method='E',comparison_only=True,key=self.key,passive=self.passive,
