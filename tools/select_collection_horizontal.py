@@ -1,7 +1,7 @@
 """Local, operation-scoped interval evidence for horizontal source echoes."""
 from tools.select_collection_capture import RowEvidence, _pinned_text_position
-from tools.select_collection_marquee import _ink_support, _mask, translation
-from tools.select_collection_start import _position_shift
+from tools.select_collection_marquee import _ink_support, _mask, loop_witness, translation
+from tools.select_collection_start import _complete, _position_shift
 
 NAMES = ("left_title", "artist", "right_title")
 ROWS = ("adjacent_above", "adjacent_below")
@@ -22,6 +22,60 @@ def compare_interval(a, b):
                       "unverified")
         out[name] = dict(status=status, dx=dx)
     return out
+
+
+def strict_interval(a, b, dx):
+    """Use the already measured displacement; demand strict full overlap."""
+    if dx is None or dx < 0 or a.shape != b.shape:
+        return False
+    if dx:
+        return _pinned_text_position(a[:, dx:], b[:, :-dx])
+    return _pinned_text_position(a, b)
+
+
+def reset_pane_support(saved, source, arrival, echoes):
+    """Corroborate the *visible* reset pane using independent actual crops.
+
+    A candidate wrap is not a period-based match. The saved crop must
+    overlap the new crop strictly, and the actual source head must cover
+    every newly exposed glyph, including a broad overlap across the seam.
+    Each actual source echo's newly exposed columns must also agree.
+    No synthesized crop is returned, and no transition link is minted.
+    """
+    if not all(_mask(x) and _ink_support(x) and x.shape == arrival.shape
+               for x in (saved, source, arrival)):
+        return False
+    if (_complete(arrival) and _pinned_text_position(saved, arrival)
+            and _pinned_text_position(source, arrival)):
+        return all(dx == 0 and _pinned_text_position(mask, arrival)
+                   for mask, dx in echoes)
+    shift = translation(saved, arrival)
+    if shift is None or shift >= 0:
+        return False
+    missing = -shift
+    if not _pinned_text_position(saved[:, :-missing], arrival[:, missing:]):
+        return False
+    wrap = loop_witness(arrival, source)
+    if wrap is None:
+        return False
+    start, width = wrap.head.start, wrap.head.width
+    end = start + width
+    if (start > missing or end < missing + 64
+            or (arrival[:, :start] > 20).any()
+            or not _pinned_text_position(arrival[:, start:end],
+                                         source[:, wrap.gap_end:wrap.gap_end+width])):
+        return False
+    # The head/overlap checks cover the entire destination. For every
+    # preceding source echo, verify the newly exposed suffix in that same
+    # head coordinate system, using measured travel, never a guessed period.
+    first_new = source.shape[1] - wrap.gap_end + start
+    for mask, dx in echoes:
+        if dx < 0 or first_new + dx > arrival.shape[1]:
+            return False
+        if dx and not _pinned_text_position(mask[:, -dx:],
+                                            arrival[:, first_new:first_new+dx]):
+            return False
+    return True
 
 
 class HorizontalIntervals:
@@ -50,6 +104,55 @@ class HorizontalIntervals:
         self.echo_previous = None
         self.echo_token = None
         self.chained = False
+        # Stronger, separate observation history solely for direct-path
+        # quality refinement. Failure of the ordinary destination interval
+        # does not revive this chain or permit a horizontal link.
+        self.reset_echoes = []
+        self.reset_travel = dict.fromkeys(NAMES, 0)
+        self.reset_echo_valid = True
+
+    def invalidate_reset(self):
+        self.reset_echo_valid = False
+
+    def _retain_reset_echo(self, point, sequence, at, panes):
+        if not self.reset_echo_valid:
+            return
+        if (len(self.reset_echoes) >= 32 or sequence <= self.token[0]
+                or not 0 < at-self.token[1] <= .35
+                or self.echo_conflict is not None or self.failure is not None
+                or self.rows != ROWS or not self.source.sig.nontext_matches(point.sig)
+                or not all(strict_interval(a,b,panes[name]["dx"])
+                           for name,a,b in zip(NAMES,self.previous.sig.titles,
+                                                point.sig.titles,strict=True))):
+            self.invalidate_reset()
+            return
+        for name in NAMES:
+            self.reset_travel[name] += panes[name]["dx"]
+        self.reset_echoes.append((point, dict(self.reset_travel)))
+
+    def reset_support(self, endpoint, first, sequence, at):
+        if (not self.reset_echo_valid or not self.reset_echoes
+                or self.failure is not None or self.echo_conflict is not None
+                or self.rows != ROWS or sequence <= self.token[0]
+                or not 0 < at-self.token[1] <= .35):
+            return False
+        # Each role supplies its own evidence. A still, complete artist is
+        # independent corroboration, not a substitute for either title.
+        a,b,c = (p.sig.titles[1] for p in (endpoint,self.source,first))
+        if (not _complete(c) or not _pinned_text_position(a,c)
+                or not _pinned_text_position(b,c)):
+            return False
+        if any(travel["artist"] or not _pinned_text_position(p.sig.titles[1],c)
+               for p,travel in self.reset_echoes):
+            return False
+        if not any(self.reset_travel[n] > 0 for n in ("left_title","right_title")):
+            return False
+        return all(reset_pane_support(endpoint.sig.titles[i], self.source.sig.titles[i],
+                                     first.sig.titles[i],
+                                     [(p.sig.titles[i],travel[NAMES[i]])
+                                      for p,travel in self.reset_echoes])
+                   for i in (0,2))
+
 
     def break_echo_history(self):
         self.echo_previous = None
@@ -70,6 +173,7 @@ class HorizontalIntervals:
 
     def lose(self, sequence, at, reason):
         self.break_echo_history()
+        self.invalidate_reset()
         if self.failure is None:
             self.failure = reason
         self.latest = dict(source_sequence=self.token[0], source_at=self.token[1],
@@ -213,6 +317,7 @@ class HorizontalIntervals:
         if destination:
             self.break_echo_history()
         if self.failure:
+            self.invalidate_reset()
             if not destination and self.echo_conflict is None:
                 # The failed positive interval is never reopened. Preserve
                 # direct and adjacent negative checks independently.
@@ -256,6 +361,8 @@ class HorizontalIntervals:
                 self.directions[name] = direction
         if reason:
             self.failure = reason
+        if not destination:
+            self._retain_reset_echo(point,sequence,at,panes)
         self.latest = dict(source_sequence=self.token[0], source_at=self.token[1],
                            destination_sequence=sequence, destination_at=at,
                            panes=panes, source_rows=rows, interval_rows=segment_rows,

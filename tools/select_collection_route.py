@@ -190,6 +190,10 @@ class _ArrowWitness:
     quality_previous_time: tuple | None = None
     quality_fading_slot: int | None = None
     quality_fade_seen: bool = False
+    reset_source_continuous: bool = True
+    reset_source_observation: object | None = None
+    reset_quality_support: bool = False
+    reset_quality_fade_seen: bool = False
     quality_checks: dict = field(default_factory=dict)
     quality_arrival_checks: dict = field(default_factory=dict)
     quality_point: Point | None = None
@@ -412,11 +416,18 @@ class Route:
         if key != "DOWN" and not old.variant_anchor and ob.parts is not None:
             from tools.select_collection_quality import center
             self._arrow_witness.quality_source = center(ob)
+            # Same-slot actual raw observations protect the exceptional
+            # reset path. Ordinary horizontal recognition is unchanged.
+            if source.tracking_identity is not None:
+                self._arrow_witness.reset_source_observation = ob
 
     def break_horizontal_echo_history(self):
         w = self._arrow_witness
-        if w is not None and w.horizontal_intervals is not None:
-            w.horizontal_intervals.break_echo_history()
+        if w is not None:
+            w.reset_source_continuous = False
+            if w.horizontal_intervals is not None:
+                w.horizontal_intervals.break_echo_history()
+                w.horizontal_intervals.invalidate_reset()
 
     def arrival_fresh(self, *, generation, sequence, at, after):
         """Verify a post-completion token without consuming a cached probe."""
@@ -944,6 +955,11 @@ class Route:
                 if (ob.kind != "song" or ob.sig is None) and not w.arrived:
                     intervals.lose(sequence, at, "unreadable_intermediate")
                 elif readable_echo:
+                    if (not w.arrived and w.reset_source_continuous
+                            and w.reset_source_observation is not None):
+                        from tools.select_collection_start import _raw_stationary_support
+                        if _raw_stationary_support(w.reset_source_observation, ob):
+                            w.reset_source_continuous = False
                     echo = Point.from_observation(ob)
                     if w.source.variant_anchor or w.arrived or at-w.at > .40:
                         # Approved title variants do not establish a general
@@ -989,16 +1005,43 @@ class Route:
                 checks["retained_rows"] = list(w.horizontal_rows)
                 checks["horizontal_link"] = w.horizontal
                 checks["endpoint_first"], checks["endpoint_current"] = None, None
+                same_pixels = same_quality_pixels(ref, ob)
+                endpoint = w.endpoint_source
+                if endpoint is not None and (w.reset_quality_support or not same_pixels):
+                    checks["endpoint_first"] = bool(endpoint.sig.same_song(ref.sig))
+                    if checks["endpoint_first"] and ob.sig is not None:
+                        checks["endpoint_current"] = bool(endpoint.sig.same_song(ob.sig))
+                direct = bool(checks["endpoint_first"] and checks["endpoint_current"])
                 checks["refinement"] = None
                 w.quality_checks = checks
                 w.quality_fading_slot = None
-                # A fading old selection is relevant only to a positively
-                # linked horizontal, still-coarse destination. Never relax
-                # ordinary digit continuity or a failed/late arrival.
-                fading = (w.source.slot if current_origin and w.horizontal
+                # An independently corroborated reset can use the existing
+                # direct endpoint route, not a fabricated horizontal link.
+                reset_path = bool(w.reset_quality_support and w.reset_source_continuous
+                                  and current_origin and direct and not w.horizontal
+                                  and previous_at is not None and 0 < at-previous_at <= .35
+                                  and w.horizontal_rows == ("adjacent_above","adjacent_below")
+                                  and w.quality_state == "pending"
+                                  and _same_selection_geometry(ref,ob) and ob.parts is not None)
+                checks["direct_reset_quality"] = reset_path
+                if w.reset_quality_fade_seen and not reset_path:
+                    w.quality_state = "rejected"
+                    w.quality_reason = "direct_reset_continuity_lost"
+                    raise Halt("unconfirmed destination image quality: direct reset continuity lost")
+                fading = (w.source.slot if current_origin and (w.horizontal or reset_path)
                           and w.horizontal_rows and w.quality_state == "pending"
                           and _same_selection_geometry(ref, ob) and ob.parts is not None
                           else None)
+                checks["departed_glow_path"] = ("horizontal" if fading is not None and w.horizontal
+                                                else "direct_reset" if fading is not None
+                                                else "not_evaluated")
+                checks["departed_glow_not_evaluated_reason"] = (
+                    None if fading is not None else
+                    "quality_not_pending" if w.quality_state != "pending" else
+                    "arrival_continuity_unverified" if not current_origin else
+                    "reset_or_horizontal_support_missing" if not (w.horizontal or reset_path) else
+                    "destination_geometry_or_rows_unverified")
+
                 # The previous genuine publication must also corroborate
                 # the direction; returning to an earlier glow is not a new
                 # monotonic fade. Other digit changes keep their usual guards.
@@ -1018,6 +1061,19 @@ class Route:
                         checks["departed_glow_comparisons"] = dict(
                             slot=fading, observed=dict(sequence=sequence, at=at),
                             first=first, previous=previous)
+                if reset_path:
+                    from tools.select_collection_start import departed_glow_state
+                    # Both the immutable first capture and the immediately
+                    # preceding real publication must prove every raw change
+                    # of the departed tab, even when digit masks are equal.
+                    proof = [departed_glow_state(reference, ob, fading)
+                             for reference in (ref, w.quality_previous)]
+                    checks["direct_reset_fade_proof"] = proof
+                    if "unverified" in proof:
+                        w.quality_state = "rejected"
+                        w.quality_reason = "direct_reset_fade_unverified"
+                        raise Halt("unconfirmed destination image quality: direct reset fade unverified")
+                    w.reset_quality_fade_seen |= 'fade' in proof
                 if fading is not None:
                     strict_failures = digit_failures(w.quality_previous, ob)
                     failures = (digit_failures(w.quality_previous, ob, fading_slot=fading)
@@ -1033,7 +1089,7 @@ class Route:
                         w.quality_fade_seen = True
                 checks["departed_glow_slot"] = fading
                 checks["departed_glow_seen"] = w.quality_fade_seen
-                if same_quality_pixels(ref, ob):
+                if same_pixels:
                     if w.quality_state == "pending":
                         reason = (stationary_arrival_failure(ref, ob, w.horizontal_rows,
                                                             validated_reference=True, fading_slot=fading)
@@ -1054,19 +1110,20 @@ class Route:
                     # Distinguish an unmeasured comparator from its failure.
                     # The already-saved endpoint is not the final pre-key
                     # observation. Neither is replaced by a restored jacket.
-                    endpoint = w.endpoint_source
-                    if endpoint is not None:
-                        checks["endpoint_first"] = bool(endpoint.sig.same_song(ref.sig))
-                        if checks["endpoint_first"] and ob.sig is not None:
-                            checks["endpoint_current"] = bool(endpoint.sig.same_song(ob.sig))
-                    direct = bool(checks["endpoint_first"] and checks["endpoint_current"])
                     if current_origin and w.horizontal_rows and (w.horizontal or direct):
                         checks["refinement"] = {}
                         refined = refinement_proven(ref,ob,w.quality_source,w.horizontal_rows,
                                                     fading_slot=fading, checks=checks["refinement"])
                     else:
                         refined = False
+                    if refined and w.reset_quality_fade_seen:
+                        # For the exceptional reset+fade route, require the
+                        # returned detailed artwork to be exactly the
+                        # verified pre-send center, not just similar art.
+                        refined = bool(reset_path and checks["refinement"]["source_restored"])
                     if refined:
+                        checks["refinement_path"] = ("direct_reset" if w.reset_quality_fade_seen
+                                                     else "horizontal" if w.horizontal else "direct")
                         w.quality_point = Point.from_observation(ob)
                         w.quality_state = "refined"
                         w.quality_reason = "independently_proven_refinement"
@@ -1092,6 +1149,11 @@ class Route:
                 else:
                     reason = stationary_arrival_failure(
                         w.static_reference, ob, w.horizontal_rows, validated_reference=True)
+                    if w.reset_quality_fade_seen:
+                        from tools.select_collection_start import departed_glow_state
+                        if (not w.reset_source_continuous
+                                or departed_glow_state(w.static_reference,ob,w.source.slot) != "unchanged"):
+                            reason = reason or "refined_direct_reset_changed"
                 w.record_static_failure(reason, ob, sequence, at)
                 if w.static_failure is None:
                     w.static_frames += 1
@@ -1165,6 +1227,22 @@ class Route:
             pre_send_match = text_match
             interval_match = None
             intervals = w.horizontal_intervals
+            reset_support = False
+            if (not pre_send_match and w.valid and w.reset_source_continuous
+                    and w.quality_state == "pending" and w.quality_reference is ob
+                    and intervals is not None and intervals.echoes
+                    and w.endpoint_source is not None and w.confirmed_time is not None
+                    and w.confirmed_time == w.endpoint_source_time
+                    and w.endpoint_source_time[0] < w.sequence
+                    and w.endpoint_source_time[1] < w.at
+                    and w.source.tracking_identity is not None
+                    and w.source.tracking_identity == w.endpoint_source.tracking_identity
+                    and w.source.row_stable and w.endpoint_source.row_stable
+                    and w.source.levels == w.endpoint_source.levels == first.levels
+                    and w.source.geometry == w.endpoint_source.geometry == first.geometry
+                    and all(v == "match" for v in row_checks.values())
+                    and w.endpoint_source.sig.same_song(first.sig)):
+                reset_support = intervals.reset_support(w.endpoint_source, first, sequence, at)
             if intervals is not None and intervals.echoes:
                 interval_match = intervals.observe(first, sequence, at, self._compare_row,
                                                    destination=True)
@@ -1179,7 +1257,16 @@ class Route:
                              "readable_source_echo_conflict" if echo_conflict else
                              "transition_text_unverified" if not text_match else
                              "no_matching_neighbor" if not w.horizontal_rows else "linked")
+            # Keep the lost ordinary interval as lost. This support is used
+            # only by quality checks on the existing direct comparison path.
+            w.reset_quality_support = bool(reset_support and not text_match
+                                           and not echo_conflict
+                                           and intervals.rows == ("adjacent_above","adjacent_below")
+                                           and intervals.failure in ("left_title:unverified","right_title:unverified")
+                                           and all(x["status"] in ("unverified","same_position")
+                                                   for x in intervals.latest["panes"].values()))
             w.quality_arrival_checks = dict(pre_send_transition=pre_send_match,
+                                            reset_quality_support=w.reset_quality_support,
                                             interval_match=interval_match, rows=row_checks,
                                             horizontal_link=w.horizontal, reason=w.link_reason)
             if (w.valid and w.horizontal and ob.parts is not None
@@ -1543,6 +1630,9 @@ class Route:
                     w.link_reason = "stationary_arrival_lost"
                     raise Halt("stationary arrival proof lost: " + (w.static_failure or "destination continuity lost"))
             direct = same_song = self.last.sig.same_song(point.sig)
+            if w is not None and w.reset_quality_fade_seen:
+                guard(direct and w.quality_point is not None and w.reset_source_continuous,
+                      "refined direct reset not independently confirmed")
             tracked = (self.last.tracking_identity != point.tracking_identity
                        and (self.last.tracking_identity is not None or
                             getattr(self,"_last_titles_stationary",False))

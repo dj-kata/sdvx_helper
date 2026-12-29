@@ -472,6 +472,22 @@ def _departed_glow_fades(before, after, index):
     return bool(np.all(b <= a) and _glow_preserves_digits(before, after, index, departed=True))
 
 
+def departed_glow_state(reference, current, index):
+    """Raw equality or the existing decreasing illumination proof."""
+    try:
+        before, after = reference.parts["levels"], current.parts["levels"]
+        x = DIGIT_X[index]
+        box = (x, 20-DIGIT_HEIGHT//5, x+2*DIGIT_WIDTH, 20+DIGIT_HEIGHT)
+        if (before.size != after.size or before.mode != "RGB" or after.mode != "RGB"
+                or before.width < box[2] or before.height < box[3]):
+            return "unverified"
+        if before.crop(box).tobytes() == after.crop(box).tobytes():
+            return "unchanged"
+        return "fade" if _departed_glow_fades(before, after, index) else "unverified"
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return "unverified"
+
+
 def departed_glow_evidence(reference, current, index):
     """Numeric, advisory comparison of a real pair, never an acceptance gate.
 
