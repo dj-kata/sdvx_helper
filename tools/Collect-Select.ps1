@@ -19,6 +19,7 @@ param(
     [switch]$DiagnoseOne,
     [switch]$CompareMovement,
     [switch]$CaptureMovementFrames,
+    [switch]$CapturePassiveFrames,
     [string]$InputFile,
     [switch]$Screen,
     [string]$ReviewDir,
@@ -60,6 +61,7 @@ try {
     if ($DiagnoseOne) { $cli += "--diagnose-one" }
     if ($CompareMovement) { $cli += "--compare-movement" }
     if ($CaptureMovementFrames) { $cli += "--capture-movement-frames" }
+    if ($CapturePassiveFrames) { $cli += "--capture-passive-frames" }
     if ($Screen) { $cli += '--screen' }
     if ($PrepareOnly) { $cli += '--prepare-only' }
     Write-Host '[WAIT] Windows uv: preparing fixed dependencies in an isolated environment (.venv unchanged)'

@@ -412,9 +412,51 @@ class _DiagnosticComplete(Halt):
     """An explicitly limited diagnostic reached its stop point."""
 
 
-def _passive_down(source, detector, region, win, route, trace, clock, sleep, log, comparison=None):
+def _record_passive_tail(source, win, trace, clock, sleep, archive, comparison,
+                         seq, at, deadline):
+    """Strictly record after A has stopped; never call Detector/Route or send.
+
+    The original observation deadline is retained. This phase is available
+    only with an explicit local archive and a row conflict/skip stop.
+    """
+    while clock() < deadline:
+        guard(not win.pressed(win.F9), "F9 stop")
+        win._check_target()
+        sample = source.poll()
+        now = clock()
+        guard(not win.pressed(win.F9), "F9 stop")
+        win._check_target()
+        guard(_sender_fresh(sample, now), "passive capture disconnected or stale")
+        guard(sample.generation == trace.w.generation, "passive generation changed")
+        if (sample.sequence, sample.at) != (seq, at):
+            guard(sample.sequence > seq and sample.at > at, "passive publication regressed")
+            seq, at = sample.sequence, sample.at
+            # A poll may itself cross the deadline; do not accept evidence
+            # that was not observed within the original five-second window.
+            if at <= deadline and now <= deadline:
+                archive.note(sample, now, phase="post_a_stop", status="record_only")
+                if comparison is not None:
+                    # Record-only E failure must never mark the frozen A-D
+                    # timeline incomplete. Record the E-specific gap only.
+                    try:
+                        comparison.observe_passive_record_only(sample, None, now)
+                    except Exception:
+                        comparison.post_gap = True
+        wait = min(.05, deadline-clock())
+        if wait > 0:
+            sleep(wait)
+    return "passive_recording_deadline"
+
+
+def _passive_down(source, detector, region, win, route, trace, clock, sleep, log, comparison=None,
+                  archive=None, source_sample=None):
     """Compare publications only. The manual key time and count are unknown."""
     trace.start()
+    if archive is not None:
+        try:
+            archive.start(source_sample, trace.w.source.geometry, region, trace.tags.get("run_id"), clock())
+        except Exception:
+            log("[WARN] Passive diagnostic source archive incomplete")
     log("[PASSIVE] 自動入力なし。画面を見ながら、できるだけ早く手動で↓を1回だけ押してください。5秒間観測、F9停止")
     start = clock()
     deadline = start + 5
@@ -426,6 +468,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
     max_gap = None
     move_candidate_seen = destination_seen = False
     failure = None
+    a_end = None
+    record_reason = None
     pane_tracker = pane_state = None
     try:
         while clock() < deadline:
@@ -483,14 +527,34 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                         trace.observe(sample, ob, None, False, clock()-now)
                     finally:
                         status_counts[status] = status_counts.get(status, 0) + 1
+                        if archive is not None:
+                            try:
+                                j = getattr(trace.w, "jackets", None)
+                                archive.note(sample, now, processed_at=clock(), phase="a_active", status=status,
+                                             conflict=bool(trace.w.skip or trace.w.conflict is not None),
+                                             old_pairs=None if j is None else j.as_dict())
+                            except Exception:
+                                archive.missing += 1
                     guard(not trace.w.skip, "passive suspected skip")
                     guard(trace.w.conflict is None, "passive row contradiction")
             sleep(.05)
     except BaseException as exc:
         failure = "Ctrl+C" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        a_end = clock()
+        if archive is not None and isinstance(exc, Halt) and failure in (
+                "passive suspected skip", "passive row contradiction"):
+            try:
+                log("[PASSIVE_RECORD] A停止確定。元の5秒枠内で記録のみ継続、自動入力・保存なし")
+                record_reason = _record_passive_tail(source, win, trace, clock, sleep, archive,
+                                                     comparison, seq, at, deadline)
+            except BaseException as record_exc:
+                record_reason = ("Ctrl+C" if isinstance(record_exc, KeyboardInterrupt) else
+                                 str(record_exc) if isinstance(record_exc, Halt) else "passive_recording_failed")
+                # The original actual decision is authoritative; recording
+                # exceptions are separate and must not overwrite it.
         raise
     finally:
-        ended_at = clock()
+        ended_at = clock() if a_end is None else a_end
         if comparison is not None:
             comparison_safe(comparison, "trace_result", trace)
         trace.finish()
@@ -519,6 +583,20 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
         if comparison is not None:
             comparison.actual["passive_outcome"] = outcome
             comparison.actual["passive_observed_until"] = ended_at
+        if archive is not None:
+            record_end = clock()
+            actual_reason = failure if failure is not None else "passive_observation_complete"
+            archive.conclusion(start=start, deadline=deadline, old_end=ended_at,
+                               old_reason=actual_reason, record_end=record_end,
+                               record_reason=record_reason or actual_reason)
+            if comparison is not None:
+                comparison.passive_recorded_until = record_end
+                comparison.passive_record_stop_reason = record_reason or actual_reason
+            log("[PASSIVE_RECORD_RESULT] " + json.dumps(dict(trace.tags, a_ended_at=ended_at,
+                a_stop_reason=actual_reason, record_ended_at=record_end,
+                record_stop_reason=record_reason or actual_reason, deadline=deadline,
+                retained_stages=len(archive.frames), missing=archive.missing, automatic_inputs=0),
+                ensure_ascii=False, allow_nan=False))
     raise _DiagnosticComplete("passive_observation_complete")
 
 
@@ -581,13 +659,19 @@ def comparison_safe(comparison, method, *args):
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              diagnostic_archive=None, observe_down=False, diagnose_one=False,
-             movement_archive=None, variant_policy=False, compare_movement=False, clock=time.monotonic, sleep=time.sleep, log=log):
+             movement_archive=None, passive_archive=None, variant_policy=False, compare_movement=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
     if observe_down or diagnose_one:
         guard(observe_down != diagnose_one and diagnostic_archive is None and count == 2
               and (mode == "down" or diagnose_one and mode == "all"), "invalid movement diagnostic")
     guard(movement_archive is None or diagnose_one,
           "movement crops require a single-operation diagnostic")
+    guard(passive_archive is None or observe_down,
+          "passive crops require explicit passive observation")
+    passive_record = None
+    if passive_archive is not None:
+        from tools.select_collection_passive_archive import PassiveArchive
+        passive_record = PassiveArchive(passive_archive)
     guard(not compare_movement or (observe_down or diagnose_one),
           "movement comparison requires explicit passive or single operation diagnostic")
     comparison = None
@@ -1263,10 +1347,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                             guard(key == "DOWN", "passive mode requires Down")
                             if comparison is not None:
                                 comparison_safe(comparison, "start_passive", trace.w, walk.route.up, last_ob)
+                                try:
+                                    comparison.set_source_pixels(final.image)
+                                except Exception:
+                                    comparison.e_source_gap = True
                                 comparison.actual["saved_before"] = recorder.saved
                                 comparison.actual["duplicates_before"] = recorder.duplicates
                             return _passive_down(source, detector, region, win, walk.route,
-                                                 trace, clock, sleep, log, comparison)
+                                                 trace, clock, sleep, log, comparison,
+                                                 archive=passive_record, source_sample=final)
                         operations.movement = trace
                         entry["adapter_called"] = True
                         if hasattr(win, "last_tap_receipt"):
@@ -1281,6 +1370,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 field_archive.note("source", final, last_ob)
                             if comparison is not None:
                                 entry["_comparison_source"] = last_ob
+                                try:
+                                    comparison.set_source_pixels(final.image, last_ob.geometry)
+                                except Exception:
+                                    comparison.e_source_gap = True
 
                     def tap(key):
                         # Walk consumed pending before invoking this callback.
@@ -1488,7 +1581,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     if operations.movement:
                         comparison_safe(comparison, "trace_result", operations.movement)
                     comparison_safe(comparison, "end_actual", walk, recorder, reason)
-                    comparison_safe(comparison, "finish", log, reason, terminal_end or clock())
+                    old_end = (comparison.actual.get("passive_observed_until")
+                               if passive_record is not None else None)
+                    comparison_safe(comparison, "finish", log, reason,
+                                    old_end if old_end is not None else terminal_end or clock())
                     if comparison.archive_reason == "comparison_instrumentation_failed":
                         log("[WARN] Movement comparison incomplete")
                 elif compare_movement:
@@ -1537,6 +1633,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                                 log("[MOVE_ARCHIVE] local diagnostic crops saved")
                         except Exception:
                             log("[WARN] Movement diagnostic archive incomplete")
+                    if passive_record is not None:
+                        try:
+                            recorder.catalog._check()
+                            if passive_record.finish():
+                                log("[PASSIVE_ARCHIVE] local right-list diagnostic saved")
+                        except Exception:
+                            log("[WARN] Passive diagnostic archive incomplete")
 
 
 def run_images(path, detector, recorder, *, once=False, region=None):
@@ -1589,6 +1692,8 @@ def main(argv=None):
                         help="diagnostic-only A/B/C/D replay; actual policy unchanged")
     parser.add_argument("--capture-movement-frames", action="store_true",
                         help="--diagnose-one only: local bounded raw crop archive")
+    parser.add_argument("--capture-passive-frames", action="store_true",
+                        help="--observe-down only: bounded right-list recording, including post-A-stop evidence")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--session", type=int, default=1)
     parser.add_argument("--out", type=Path)
@@ -1624,6 +1729,8 @@ def main(argv=None):
         parser.error("--compare-movement requires --observe-down or --diagnose-one")
     if args.capture_movement_frames and not args.diagnose_one:
         parser.error("--capture-movement-frames requires --diagnose-one")
+    if args.capture_passive_frames and not args.observe_down:
+        parser.error("--capture-passive-frames requires --observe-down")
     if args.simulate:
         if args.mode not in ("down", "all"):
             parser.error("--simulate requires Down or All")
@@ -1697,6 +1804,8 @@ def main(argv=None):
                                     diagnose_one=args.diagnose_one, compare_movement=args.compare_movement,
                                     movement_archive=catalog.root/"movement-frames.zip"
                                     if args.capture_movement_frames else None,
+                                    passive_archive=catalog.root/"passive-frames.zip"
+                                    if args.capture_passive_frames else None,
                                     diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)
             finally:
                 source.close()

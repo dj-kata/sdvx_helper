@@ -1,22 +1,33 @@
-# 未統合の自動収集を検証する条件
+# 未統合の自動収集を検証する条件（P2受動を先行）
 
 [PR #75](https://github.com/dj-kata/sdvx_helper/pull/75) 専用。main やこの文書の導入ブランチでは実行不可。
-[main統合後の記録](https://github.com/dj-kata/sdvx_helper/pull/75#issuecomment-8116296954)に対応する別の隔離環境でのみ使う。
+PR #75 の最新最終検証コメントが指定する完全な HEAD/tree に対応する隔離環境でのみ使う。旧手順の固定SHA・キットは流用しない。
 [実機課題 #76](https://github.com/dj-kata/sdvx_helper/issues/76) の解決や操作許可を意味しない。
 
 ## 開始前の停止条件
 
-1. Windows PowerShell で対象リポジトリ直下の `git status --short` が空か確認。
-   `git rev-parse HEAD` が bb495312823fc83e3220139da16c05894e613722、
-   `git rev-parse 'HEAD^{tree}'` が eac6e926330bc238e6eb3a775777acb06194a195 と一致し、キットの生成元・同梱手順・ファイルの照合ができなければ停止。別版は手順と回帰結果を更新して再判断する。
-2. [.env の WUV と校正の準備](https://github.com/dj-kata/sdvx_helper/blob/bb495312823fc83e3220139da16c05894e613722/tools/select_collection.md#L7-L26)に従う。既存 .venv は変更しない。校正JSONと参照PNGの組・ハッシュを照合。原本、既存収集先、レビュー固定コピーを別媒体に退避して読み戻し、試行別に新規出力先を使う。
-3. [オフライン回帰](https://github.com/dj-kata/sdvx_helper/blob/bb495312823fc83e3220139da16c05894e613722/tools/select_collection.md#L368)と[関連事例](../pitfalls.md)を確認。
+1. Windows PowerShell の隔離checkout直下で `git status --short` が空か確認。
+   PR #75 の最新の独立レビュー対象・最終検証コメントから**完全SHAとtreeの両方**を取得し、常に固定版を比較する。
+   指定SHA/treeに一致しなければ停止し、最新版を推定して別版で実行しない。
+2. [WUVと校正の準備](../../tools/select_collection.md)に従う。既存 .venv は変更せず、校正JSONと参照PNGの組・ハッシュを旧7枚のまま照合。
+   原本、既存の収集先、固定レビューコピーを別媒体に退避し、試行別に新規出力先を使う。送信元・回転も前回確認値を維持。
+3. [オフライン回帰](../../tools/select_collection.md)と[関連事例](../pitfalls.md)を確認。
    `.\tools\Collect-Select.ps1 -Mode All -Count 3 -Simulate` は人工2曲でキー送信なし。実画像や実機の成功に数えない。
+
+## 次の本人試験は P2 受動1回のみ
+
+FLOOR INFECTION Medley の MXM 18、旧7枚、前回の WUV/送信元/回転を確認。新規出力先で `-ObserveDown -CompareMovement -CapturePassiveFrames` を指定。READY 後に前面で F8 を押して離し、`[PASSIVE]` の表示後に手動で↓を1回だけ押す。自動キー送信は0。A停止が発生しても明示した記録専用経路は元の5秒の枠内のみ後続の右一覧を取得する。F9/失焦/供給断/取得異常では即終了。記録後に A を復活させない。
+
+`[PASSIVE_RESULT]` を旧Aの判定、`[PASSIVE_RECORD_RESULT]` を記録終了、`[MOVE_COMPARE]` を仮比較として別々に読む。終了コードや撮影候補だけで移動成功と見なさない。目視結果（0/1/2行以上/不明）を必ず別記し、右一覧の原本と照合。後続が未収録なら未評価のまま。
+
+本人の別指示まで自動単発（D2/A2を含む）・通常巡回を行わない。Manualの撮影のみと確認GUIは別試験。
 
 ## 通常巡回は保留
 
-↓1回で2行進む現象を切り分け中。[観測手順](https://github.com/dj-kata/sdvx_helper/blob/bb495312823fc83e3220139da16c05894e613722/tools/select_collection.md#L181-L221)に従い、許可された監視者が Spout と前面ウィンドウを確認。
-**Down と All は独立して判定する。** [系統別の判定条件と追加の停止条件](https://github.com/dj-kata/sdvx_helper/blob/bb495312823fc83e3220139da16c05894e613722/tools/select_collection.md#L395-L469)を各系統に適用し、試行ごとに新しい出力先を使う。
+↓1回で2行進む現象を切り分け中。[観測手順](../../tools/select_collection.md)に従い、許可された監視者が Spout と前面ウィンドウを確認。
+**Down と All は独立して判定する。** [系統別の判定条件と追加の停止条件](../../tools/select_collection.md)を各系統に適用し、試行ごとに新しい出力先を使う。
+
+以下は今回の続行許可ではない。後日本人が明示判断した時だけ適用する。
 
 1. 各系統でまず `-ObserveDown`（自動送信0回）を行う。READY 後にゲーム前面で F8 を押して離し、`[PASSIVE]` 後に手動で↓1回。`[PASSIVE_RESULT]` の `completed_move_confirmed` と目視1行がともに必要。終了コード0だけでは判定できず、観測成功も送信許可にはならない。
 2. 当該系統の明示許可がある場合のみ、Down と All を別々に `-DiagnoseOne` で最大1操作ずつ確認する。Down の行移動、All の NOV→ADV について、それぞれ正本の期待条件と目視を照合する。
@@ -26,9 +37,13 @@
 
 単発成功だけでは開始しない。以下は上記条件を満たした系統の範囲に限る。
 
-[境界確認の正本](https://github.com/dj-kata/sdvx_helper/blob/bb495312823fc83e3220139da16c05894e613722/tools/select_collection.md#L303-L319)に従い Manual 後、Down は2曲、All は2曲から安定後に連続10曲。両方を試す場合は Down、All の順。3枠では EXH まで。4枠との往復で架空枠・二重保存がないことを確認。
+[境界確認の正本](../../tools/select_collection.md)に従い Manual 後、Down は2曲、All は2曲から安定後に連続10曲。両方を試す場合は Down、All の順。3枠では EXH まで。4枠との往復で架空枠・二重保存がないことを確認。
 All で末尾残り3曲から Count 3 は次の↓なし、4 はフォルダ到達後の撮影・追加入力とも0。先頭循環は別記録。全曲とパックを分ける。
 
 異常時は F9 または Ctrl+C。フォーカス喪失・Spout途絶・飛びでは追加入力なしを確認し、自動再開しない。
 停止を確認して最終確定枠とログを照合。異常出力は隔離し、既存データに差があれば上書きせず退避物から別の場所へ復元・比較する。
 ログ・ZIP・画像は手元に保全し、版、校正識別子、目視移動、保存数、送信数、停止理由だけを匿名化して[報告](../../docs/development/verification.md)する。
+
+
+非公開回収ZIPには今回の `passive-frames.zip`、試行ログ、collection-progress.json、使用HEAD/treeと本人の目視回答を含める。
+試行別ZIPを新規作成し、外部公開・コミットしない。元画像・校正は旧版を維持し、未収録を補完しない。

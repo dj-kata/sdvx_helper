@@ -668,3 +668,35 @@ READY→F8を押して離す。受動は手動↓1回、目視結果（0/1/2行�
 モデルでは厳格判定の合成済み事実を入力するため全経路試験とは区別する。
 Bの従来fallbackは到着候補の期限を超えても別の既存根拠で撮影相当を認める場合がある。
 そのため期限内候補数と厳格仮撮影数の分母・意味は別に報告する。
+
+
+### P2受動観測の追加ローカル収録（比較以外に明示指定）
+
+次の本人実機確認は P2 受動一回のみ。通常操作は引き続き保留。
+
+```powershell
+# 最新の最終検証コメントで指定された完全HEAD/treeと旧7枚校正を最初に照合。
+# $cal / $base は従来のローカル校正・検証先。WUV・回転・送信元を維持。
+$run = Join-Path $base ("P2-passive-" + [Guid]::NewGuid().ToString("N"))
+.\tools\Collect-Select.ps1 -Mode Down -Count 2 -Rotate auto -Calibration $cal -Out $run -ObserveDown -CompareMovement -CapturePassiveFrames *>&1 |
+    Tee-Object -FilePath "$run.log"
+```
+
+`-CapturePassiveFrames` / `--capture-passive-frames` は `-ObserveDown` 時のみ有効。
+F8を押して離して `[PASSIVE]` 後に手動↓を一回。Aは従来通り最初の行矛盾や
+飛び越しで停止し、Aの判定・保存・入力・B/C/Dの比較には後続を加えない。
+記録だけを初回の5秒枠内で継続し、F9/Ctrl+C・失焦・途絶・鮮度不良・
+取得世代や順序異常で終了。比較指定だけでは記録を延長しない。
+`[PASSIVE_RESULT]` をAの決定、`[PASSIVE_RECORD_RESULT]` を記録専用の終了と分けて扱う。
+
+`passive-frames.zip` には右一覧の正規化座標 (568,675,1056,1460)、上下・2行下、
+選択枠と行境界を含む原画像領域を、最大5つの重要な取得（元、初変化、初矛盾、
+後の静穏候補、最後）について保持。位置補正した画像を保存しない。各取得のsequence、
+取得・処理時刻、A/記録専用の区別、正規化、行ピッチ174、固定座標比較と
+共通縦ずれの診断をmanifestに記録。静穏候補は移動や撮影の成立を意味しない。
+未収録・欠測・上限による診断不足は明示する。書込みは観測終了・disarm後のみ、
+既存ZIPを上書きしない。記録は人の調査専用で自動収集のC/D/E許可に使わない。
+
+本人の目視移動と比較し、未確認ならD2/A2や通常巡回へ進まない。
+ログ・collection-progress.json・passive-frames.zip・目視回答（後日訂正可）を手元の
+非公開ZIPにまとめる。公開・コミットしない。固定版の案内はPR最新最終報告を参照。
