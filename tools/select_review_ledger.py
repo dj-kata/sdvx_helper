@@ -40,6 +40,20 @@ def _normal_conflicts(normal, groups, charts):
     return bad
 
 
+def _manual_link_valid(inputs, row, key):
+    chart = inputs.charts.get(key)
+    if chart is None or row.get("invalid") or row["status"] == "invalid" or not valid_hash(row.get("hash16")):
+        return False
+    levels = inputs.master["titles"][chart["song"]][3:7]
+    right = row.get("right_check") or {}
+    return (row.get("slot") == chart["slot"]
+            and tuple(row.get("levels") or ()) == tuple(v or None for v in levels)
+            and right.get("matched_slot") in (None, chart["slot"])
+            and right.get("matched_level") in (None, chart["level"])
+            and right.get("status") != "conflict"
+            and not row.get("exception_matches"))
+
+
 def _decision_files(inputs, exported):
     # A snapshot is explicit, not inferred from an approved UI label.
     require(isinstance(exported, dict), "explicit exported decisions are required")
@@ -52,7 +66,8 @@ def _decision_files(inputs, exported):
             allowed |= {"capture_only", "manual", "reason"}
             require(d.get("status") == "approved" and d.get("capture_only") is True
                     and d.get("manual") is True and isinstance(d.get("reason"), str)
-                    and d["reason"].strip(), "manual link is not individually approved")
+                    and d["reason"].strip() and _manual_link_valid(inputs,r,d.get("key")),
+                    "manual link is not individually approved")
         require(set(d) <= allowed
                 and d["key"] in inputs.charts
                 and d["digest"] is not None and d["digest"] == r["digest"],
@@ -381,7 +396,9 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
             if r.get("invalid") or r["status"] == "invalid":
                 status = "invalid"
             elif status == "approved" and (d.get("manual") is not True or
-                    not d.get("stable_normal") or d.get("recheck")):
+                    d.get("stable_normal") is not True or d.get("recheck")
+                    or not isinstance(d.get("reason"),str) or not d["reason"].strip()
+                    or not _manual_link_valid(inputs,r,d.get("key"))):
                 status = "pending"
             manual_counts[status] += 1
             if status != "approved":

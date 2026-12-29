@@ -107,6 +107,14 @@ class CaptureOnlyReviewTests(unittest.TestCase):
         self.assertFalse((self.base/"approved"/"decisions.json").exists())
         self.assertEqual(again.ledger(exported=out)["charts"][key]["approved_count"],1)
         self.assertIn(source, again.batch_preview([source])["excluded"])
+        # A manually edited decision cannot restore ordinary approval.
+        prior=dict(again.decisions[source])
+        again.decisions[source]["manual"]=False
+        with self.assertRaises(ValueError):
+            again.save()
+        from tools.select_review_ledger import build_ledger
+        self.assertEqual(build_ledger(again.inputs,again.decisions)["charts"][key]["approved_count"],0)
+        again.decisions[source]=prior
         # PR1 validates manual source metadata and its own hash and level data.
         rows = register.scan(again.inputs.root,None)
         values=list(register.approved(rows,out,again.inputs.charts))
