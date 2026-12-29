@@ -239,5 +239,113 @@ class ResetQuality(unittest.TestCase):
         with self.assertRaises(Halt):
             self.feed(self.final,8,1.53)
 
+
+    def assert_reset_revoked(self, reason, sequence, at):
+        self.assertFalse(self.w.reset_quality_support)
+        self.assertEqual(self.w.quality_state, "rejected")
+        record = self.w.reset_quality_revocation
+        self.assertEqual(record["reason"], reason)
+        self.assertEqual(record["observed"], dict(sequence=sequence, at=at))
+        self.assertEqual(self.route.last.slot, 0)
+        # Even a consumer that catches the rejection cannot redeem the
+        # operation with a later normal image or another direct save.
+        with self.assertRaises(Halt):
+            self.feed(self.final, sequence+1, at+.12)
+        self.assertEqual(self.w.reset_quality_revocation, record)
+        with self.assertRaises(Halt):
+            self.route.step(self.final, candidate_identity=self.identity)
+        self.assertEqual(self.route.last.slot, 0)
+
+    def test_pending_reset_gap_revokes_before_any_fade(self):
+        for gap in (.351, .379, .401):
+            for earlier_fade in (False, True):
+                with self.subTest(gap=gap, earlier_fade=earlier_fade):
+                    self.setUp()
+                    self.arrived()
+                    self.assertTrue(self.w.reset_quality_support)
+                    previous = self.coarse
+                    seq, at = 7, 1.28
+                    if earlier_fade:
+                        seq, at = 8, 1.49
+                        previous = self.mid
+                        self.feed(previous, seq, at)
+                    self.assertEqual(self.w.reset_quality_fade_seen, earlier_fade)
+                    with self.assertRaisesRegex(Halt, "direct reset continuity lost"):
+                        self.feed(previous, seq+1, at+gap, diagnostics=True)
+                    self.assertIn("reset_interval", self.w.reset_quality_revocation["failed"])
+                    self.assertEqual(self.w.reset_quality_revocation["previous_accepted"],
+                                     (seq, at))
+                    self.assert_reset_revoked("direct_reset_continuity_lost", seq+1, at+gap)
+
+    def test_fresh_unchanged_then_monotonic_reset_keeps_both_origins(self):
+        self.arrived()
+        self.feed(self.coarse, 8, 1.625, diagnostics=True)
+        self.assertFalse(self.w.reset_quality_fade_seen)
+        self.assertEqual(self.w.quality_checks["direct_reset_fade_proof"],
+                         ["unchanged", "unchanged"])
+        self.feed(self.mid, 9, 1.84, diagnostics=True)
+        self.assertTrue(self.w.reset_quality_fade_seen)
+        self.assertEqual(self.w.quality_checks["direct_reset_fade_proof"], ["fade", "fade"])
+        self.assertEqual(self.feed(self.final, 10, 2.01), "quality_refined")
+        for seq, at in ((11,2.23),(12,2.45),(13,2.67)):
+            self.feed(self.final,seq,at)
+        self.route._next_titles_stationary = self.route._next_row_stable = True
+        self.route._next_above_consistent = self.route._next_adjacent_consistent = True
+        self.assertEqual(self.route.step(self.final,candidate_identity=self.identity),(True,"RIGHT"))
+        self.assertIsNone(self.w.reset_quality_revocation)
+
+    def test_generated_brightening_before_or_after_first_fade_is_sticky(self):
+        from tools.select_collection_start import departed_glow_state
+        for prior_fade in (False, True):
+            for gap in (.345,.355,.385):
+                with self.subTest(prior_fade=prior_fade,gap=gap):
+                    self.setUp()
+                    self.arrived()
+                    first = self.coarse
+                    seq, at = 7, 1.28
+                    if prior_fade:
+                        seq, at = 8, 1.48
+                        self.feed(self.mid,seq,at)
+                        first = self.mid
+                    # Generated lighting gradient, not an acquired crop.
+                    brighter = self.ob(1,(0,0),coarse=True,fade=42 if not prior_fade else 24)
+                    self.assertEqual(departed_glow_state(first,brighter,0),"unverified")
+                    self.assertEqual(departed_glow_state(brighter,self.final,0),"fade")
+                    reason = ("direct_reset_fade_unverified" if gap < .35
+                              else "direct_reset_continuity_lost")
+                    with self.assertRaises(Halt):
+                        self.feed(brighter,seq+1,at+gap,diagnostics=True)
+                    self.assert_reset_revoked(reason,seq+1,at+gap)
+
+    def test_duplicate_publication_does_not_refresh_reset_interval(self):
+        self.arrived()
+        self.feed(self.coarse,7,1.28)
+        self.assertEqual(self.w.quality_previous_time,(7,1.28))
+        with self.assertRaises(Halt):
+            self.feed(self.final,8,1.631)
+        self.assert_reset_revoked("direct_reset_continuity_lost",8,1.631)
+
+    def test_reset_lost_identity_or_source_history_is_not_recoverable(self):
+        for kind in ("identity", "history"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.arrived()
+                if kind == "history":
+                    self.route.break_horizontal_echo_history()
+                with self.assertRaises(Halt):
+                    self.feed(self.coarse,8,1.45,
+                              identity=object() if kind == "identity" else None)
+                self.assert_reset_revoked("direct_reset_continuity_lost",8,1.45)
+
+
+    def test_missing_observation_cannot_become_a_fade_reference(self):
+        self.arrived()
+        unreadable = replace(self.coarse, sig=None, parts=None)
+        with self.assertRaises(Halt):
+            self.feed(unreadable, 8, 1.47, diagnostics=True)
+        self.assertIn("parts_available", self.w.reset_quality_revocation["failed"])
+        self.assert_reset_revoked("direct_reset_continuity_lost",8,1.47)
+
+
 if __name__=="__main__":
     unittest.main()

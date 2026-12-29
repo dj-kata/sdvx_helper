@@ -519,6 +519,14 @@ R80の再修正では、緑色がごく弱くなった縁を色差だけで判�
   この経路では元枠の原RGBが初回・直前それぞれに対して同一または既存減光証明を
   満たし、送信前の確認済み中央画像の原寸一致と精細化を必要とする。
   非選択枠を除外せず、通常の桁照合は従来通り。精細化後は新規の通常安定窓が必要。
+  最初の減光成立前も、例外的な直接reset経路では初回から直前の受理フレームと今回まで
+  の操作内連続性を必要とする。350msを超える取得間隔、比較前提の喪失、初回または
+  直前との原RGB減光の未確認で根拠を失効させ、低精細の中間画像を新たな減光起点に
+  置き換えない。通常の直接・区間照合を一律に変更せず、安全停止後の再送はしない。
+  `quality.reset_quality_revocation` の `observed` (sequence/at)、`reason`、
+  `previous_accepted`、`failed` はこの経路の最初の失効時点と理由を保持する。
+  `quality.checks.direct_reset_prerequisites` で各前提の成否を区別し、比較不能と
+  比較の結果が矛盾した場合を混同しない。
   `quality.arrival_checks.reset_quality_support` は独立した条件の成否、
   `quality.checks.departed_glow_path` / `departed_glow_not_evaluated_reason` は
   比較候補経路と未実行理由、`direct_reset_fade_proof` は両比較の原RGB判定、

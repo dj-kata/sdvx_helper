@@ -194,6 +194,8 @@ class _ArrowWitness:
     reset_source_observation: object | None = None
     reset_quality_support: bool = False
     reset_quality_fade_seen: bool = False
+    # First loss of the exceptional reset proof is sticky for this arrow.
+    reset_quality_revocation: dict | None = None
     quality_checks: dict = field(default_factory=dict)
     quality_arrival_checks: dict = field(default_factory=dict)
     quality_point: Point | None = None
@@ -233,6 +235,16 @@ class _ArrowWitness:
     # repetition or a later coherent interval, unlike positive phase history.
     # Only a new operation can discard it.
     down_phase_breaks: dict = field(default_factory=dict)
+
+    def revoke_reset_quality(self, reason, sequence, at, *, failed=()):
+        """Latch the earliest unproved frame; never reuse it as a fade origin."""
+        if self.reset_quality_revocation is None:
+            self.reset_quality_revocation = dict(
+                reason=reason, observed=dict(sequence=sequence, at=at),
+                previous_accepted=self.quality_previous_time, failed=list(failed))
+        self.reset_quality_support = False
+        self.quality_state = "rejected"
+        self.quality_reason = self.reset_quality_revocation["reason"]
 
     def record_static_failure(self, reason, ob, sequence, at):
         """Retain the actual first failed stationary comparison, not a later rejection."""
@@ -912,7 +924,10 @@ class Route:
         if w is None or not self.arrival_fresh(generation=generation,sequence=sequence,
                                                at=at,after=after):
             return
-        previous_at = w.latest[1] if w.latest is not None else None
+        guard(w.reset_quality_revocation is None,
+              "unconfirmed destination image quality: direct reset proof revoked")
+        previous_token = w.latest
+        previous_at = previous_token[1] if previous_token is not None else None
         if w.latest is not None:
             if (sequence, at) == w.latest:
                 return
@@ -1017,16 +1032,33 @@ class Route:
                 w.quality_fading_slot = None
                 # An independently corroborated reset can use the existing
                 # direct endpoint route, not a fabricated horizontal link.
-                reset_path = bool(w.reset_quality_support and w.reset_source_continuous
-                                  and current_origin and direct and not w.horizontal
-                                  and previous_at is not None and 0 < at-previous_at <= .35
-                                  and w.horizontal_rows == ("adjacent_above","adjacent_below")
-                                  and w.quality_state == "pending"
-                                  and _same_selection_geometry(ref,ob) and ob.parts is not None)
+                reset_path = False
+                if w.reset_quality_support or w.reset_quality_fade_seen:
+                    prerequisites = dict(
+                        initial_support=w.reset_quality_support,
+                        source_continuity=w.reset_source_continuous,
+                        current_origin=current_origin,
+                        direct_endpoint=direct,
+                        no_horizontal_link=not w.horizontal,
+                        consecutive_accepted=previous_token == w.quality_previous_time,
+                        reset_interval=(previous_at is not None and 0 < at-previous_at <= .35),
+                        retained_rows=w.horizontal_rows == ("adjacent_above","adjacent_below"),
+                        pending=w.quality_state == "pending",
+                        geometry=(ob.sig is not None and ob.parts is not None
+                                  and ob.levels is not None and _same_selection_geometry(ref, ob)),
+                        parts_available=ob.parts is not None)
+                    checks["direct_reset_prerequisites"] = prerequisites
+                    reset_path = all(prerequisites.values())
                 checks["direct_reset_quality"] = reset_path
-                if w.reset_quality_fade_seen and not reset_path:
-                    w.quality_state = "rejected"
-                    w.quality_reason = "direct_reset_continuity_lost"
+                # The reset proof must remain continuous even BEFORE the
+                # first observed fade. An unexamined coarse publication
+                # must not become the next origin and hide an earlier
+                # raw contradiction. This veto is exclusive to this route.
+                if (w.reset_quality_support or w.reset_quality_fade_seen) and not reset_path:
+                    checks["departed_glow_path"] = "not_evaluated"
+                    checks["departed_glow_not_evaluated_reason"] = "direct_reset_continuity_lost"
+                    w.revoke_reset_quality("direct_reset_continuity_lost", sequence, at,
+                                           failed=[k for k, v in prerequisites.items() if not v])
                     raise Halt("unconfirmed destination image quality: direct reset continuity lost")
                 fading = (w.source.slot if current_origin and (w.horizontal or reset_path)
                           and w.horizontal_rows and w.quality_state == "pending"
@@ -1070,8 +1102,9 @@ class Route:
                              for reference in (ref, w.quality_previous)]
                     checks["direct_reset_fade_proof"] = proof
                     if "unverified" in proof:
-                        w.quality_state = "rejected"
-                        w.quality_reason = "direct_reset_fade_unverified"
+                        w.revoke_reset_quality("direct_reset_fade_unverified", sequence, at,
+                                               failed=[name for name, result in zip(("first","previous"), proof)
+                                                       if result == "unverified"])
                         raise Halt("unconfirmed destination image quality: direct reset fade unverified")
                     w.reset_quality_fade_seen |= 'fade' in proof
                 if fading is not None:
@@ -1079,9 +1112,13 @@ class Route:
                     failures = (digit_failures(w.quality_previous, ob, fading_slot=fading)
                                 if strict_failures else [])
                     if failures:
-                        if w.quality_fade_seen:
-                            w.quality_state = "rejected"
-                            w.quality_reason = "departed_glow_continuity_lost"
+                        if reset_path or w.quality_fade_seen:
+                            if reset_path:
+                                w.revoke_reset_quality("departed_glow_continuity_lost", sequence, at,
+                                                       failed=("digit_continuity",))
+                            else:
+                                w.quality_state = "rejected"
+                                w.quality_reason = "departed_glow_continuity_lost"
                             checks["departed_glow_failure"] = failures
                             raise Halt("unconfirmed destination image quality: departed glow continuity lost")
                         fading = None

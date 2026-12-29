@@ -109,6 +109,8 @@ class MovementTrace:
                     reason=getattr(w,"quality_reason",None),
                     checks=getattr(w,"quality_checks",{}),
                     arrival_checks=getattr(w,"quality_arrival_checks",{}),
+                    **({"reset_quality_revocation": w.reset_quality_revocation}
+                       if getattr(w,"reset_quality_revocation",None) is not None else {}),
                     first_arrival=self._token(first_arrival),
                     within_arrival_deadline=(first_arrival[1]-w.at <= .40
                                              if first_arrival is not None else None),
