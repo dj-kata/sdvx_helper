@@ -1,0 +1,219 @@
+"""Independent E comparison and explicit zero-key manual evidence tests.
+
+All scenes are generated. The acquisition clock, sender generation and sequence
+are separate from pixels; repeating a cached identity never adds stability.
+"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from PIL import Image, ImageDraw
+from tools import demo_select_propose as demo, select_collection_capture as cap
+from tools.select_collection_e import (inspect_frame, ManualCaptureWindow, MethodE,
+    down_row_assessment, same_static_selection)
+from tools.select_collection_simulate import frame
+from tests.test_select_collection_r47 import chart
+from tests.test_select_collection_r40 import neighbor
+from tests.test_select_collection_r34 import strokes
+from tests.test_select_collection_quality import artwork, low, with_center
+
+
+def move_strip(scene,dy,*,one_row=False):
+    # Keep the independently fixed selection border, move only the row
+    # content. A one-row edit intentionally lacks a common registration.
+    out=scene.copy()
+    for y in (867,1046):
+        out.paste('black',(568,y,1050,y+7))
+    box=(568,1053,1056,1227) if one_row else (568,675,1056,1460)
+    shifted=out.crop(box)
+    out.paste('black',box)
+    out.paste(shifted,(box[0],box[1]+dy))
+    for y in (867,1046):
+        out.paste(scene.crop((568,y,1050,y+7)),(568,y))
+    return out
+
+
+class MethodETests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with TemporaryDirectory() as tmp:
+            p=Path(tmp);demo.calibration(p);cls.cal=cap.load_calibration(p/'calibration.json')
+        cls.a=chart(0,0,91);cls.b=chart(1,0,791);cls.c=chart(0,1,531)
+        cls.before=neighbor(neighbor(cls.a,cls.b,174),cls.c,348)
+        cls.after=neighbor(neighbor(cls.b,cls.a,-174),cls.c,174)
+        cls.skip=neighbor(cls.c,cls.b,-174)
+        cls.bad=neighbor(cls.after,chart(0,1,829),174)
+        cls.art=artwork(697)
+        cls.nov=with_center(chart(0,0,51),cls.art)
+        cls.adv=with_center(chart(0,1,51),cls.art)
+        cls.coarse=with_center(cls.adv,low(cls.art))
+        cls.blank=cls.adv.copy()
+        cls.blank.paste('black',cap.BOXES['title']);cls.blank.paste('black',cap.BOXES['title_right'])
+
+    def method(self,source,key='DOWN',*,passive=False,up='RIGHT'):
+        d=cap.Detector(self.cal);o=d.observe(source)
+        self.assertEqual(o.kind,'song',o.reason)
+        return MethodE(d,o,key,generation=1,sequence=0,at=0.,t_up=None if passive else .01,
+                       passive=passive,source_observation=o,up=up)
+
+    def run_frames(self,source,frames,key='DOWN',*,passive=False,up='RIGHT'):
+        e=self.method(source,key,passive=passive,up=up)
+        for index,im in enumerate(frames,1):
+            at=index*.16
+            e.observe(im,generation=1,sequence=index,at=at,now=at)
+        return e.finish()
+
+    def test_registered_transition_never_mints_aligned_capture(self):
+        for dy in (-5,-3,2,3,5):
+            with self.subTest(dy=dy):
+                shifted=move_strip(self.after,dy)
+                a=down_row_assessment(self.before,shifted)
+                self.assertEqual(a['offset'],dy);self.assertEqual(a['outcome'],'transition')
+                self.assertTrue(a['common_offset_supported'])
+                result=self.run_frames(self.before,[self.before,shifted,self.after,self.after,self.after],passive=True)
+                self.assertTrue(result['profiles']['E1500_300']['movement_confirmed'],result)
+                self.assertEqual(result['profiles']['E1500_300']['movement_confirmed_at'],.8)
+                self.assertIsNone(result['profiles']['E1500_300']['capture_possible_at'])
+                pending=self.run_frames(self.before,[shifted]*4,passive=True)
+                self.assertFalse(pending['profiles']['E1500_300']['movement_confirmed'])
+
+    def test_true_neighbor_and_jump_conflict_sticky_after_recovery(self):
+        for bad in (self.bad,move_strip(self.bad,3),self.skip,move_strip(self.skip,-3)):
+            with self.subTest(bad=bad is self.skip):
+                result=self.run_frames(self.before,[self.before,bad,self.after,self.after,self.after],passive=True)
+                self.assertIsNotNone(result['first_failure'],result)
+                self.assertFalse(result['profiles']['E1500_300']['movement_confirmed'])
+                self.assertEqual(result['first_failure']['sequence'],2)
+        # Row-only shift has disagreeing junctions; it cannot be explained
+        # by convenient per-row crop placement.
+        result=down_row_assessment(self.before,move_strip(self.after,3,one_row=True))
+        self.assertEqual(result['outcome'],'unknown');self.assertIsNone(result['offset'])
+
+    def test_zero_reverse_and_shared_art_need_independent_row_evidence(self):
+        reverse_source=neighbor(neighbor(self.before,self.c,-174),self.b,174)
+        reverse=neighbor(self.c,self.a,174)
+        assessment=down_row_assessment(reverse_source,reverse)
+        self.assertEqual(assessment['outcome'],'reverse',assessment)
+        normal=down_row_assessment(self.before,self.before)
+        self.assertEqual(normal['outcome'],'zero_row')
+        # Same chart artwork with distinct generated titles; the independent
+        # titles reject competing mappings. A common blank title cannot.
+        a,b,c=(chart(0,0,s) for s in (91,791,531))
+        src=neighbor(neighbor(a,b,174),c,348);dst=neighbor(neighbor(b,a,-174),c,174)
+        pos=down_row_assessment(src,dst)
+        self.assertEqual(pos['outcome'],'one_row',pos)
+        blank=dst.copy()
+        for dy in (-174,0,174):blank.paste('black',(648,1002+dy,1056,1044+dy))
+        self.assertNotEqual(down_row_assessment(src,blank)['outcome'],'one_row')
+
+    def test_horizontal_tab_starts_quality_wait_and_refinement_new_window(self):
+        normal=self.run_frames(self.nov,[self.adv]*5,key='RIGHT')
+        p=normal['profiles']['E400_300'];self.assertTrue(p['movement_confirmed'],normal)
+        self.assertEqual(p['capture_possible_at'],.48);self.assertTrue(p['continue_candidate'])
+        self.assertEqual(p['next_key_permission'],'not_authorized')
+        coarse=self.run_frames(self.nov,[self.coarse]*5,key='RIGHT')
+        self.assertFalse(coarse['profiles']['E400_300']['movement_confirmed'])
+        self.assertEqual(coarse['first_change_at'],.16)
+        refined=self.run_frames(self.nov,[self.coarse,self.coarse,self.adv,self.adv,self.adv],key='RIGHT')
+        self.assertEqual(refined['profiles']['E400_300']['capture_possible_at'],.8)
+        rev=self.run_frames(self.nov,[self.adv]*3+[self.coarse,self.adv,self.adv],key='RIGHT')
+        self.assertEqual(rev['first_failure']['reason'],'quality_regression')
+        self.assertIsNone(rev['profiles']['E400_300']['capture_possible_at'])
+
+    def test_blank_title_can_capture_but_not_authorize_continuation(self):
+        r=self.run_frames(self.nov,[self.blank]*5,key='RIGHT')
+        p=r['profiles']['E400_300']
+        self.assertTrue(p['movement_confirmed']);self.assertEqual(p['linkage'],'manual_link_required')
+        self.assertIsNotNone(p['capture_possible_at']);self.assertFalse(p['continue_candidate'])
+        self.assertEqual(p['next_key_permission'],'not_authorized')
+        # Retained independent neighboring rows support position, separate
+        # from missing titles. Neither can authorize a real key.
+        source=neighbor(neighbor(self.nov,self.b,-174),self.c,174)
+        target=neighbor(neighbor(self.blank,self.b,-174),self.c,174)
+        p=self.run_frames(source,[target]*4,key='RIGHT')['profiles']['E400_300']
+        self.assertTrue(p['movement_confirmed']);self.assertTrue(p['continue_candidate'])
+
+    def test_folder_badges_and_art_mixture_are_not_capture(self):
+        folder=frame(1,0,folder=True)
+        mixed=self.adv.copy();mixed.paste(chart(1,0,22).crop((578,884,724,972)),(578,884))
+        f=inspect_frame(cap.Detector(self.cal),mixed)
+        self.assertFalse(f.eligible);self.assertEqual(f.reason,'left_right_art_mixed_or_unverified')
+        p=self.run_frames(self.nov,[folder]*4,key='RIGHT')['profiles']['E400_300']
+        self.assertFalse(p['movement_confirmed']);self.assertEqual(p['status'],'folder_boundary')
+        wrong=self.adv.copy();wrong.paste(self.nov.crop(cap.BOXES['difficulty']),cap.BOXES['difficulty'])
+        r=self.run_frames(self.nov,[wrong,wrong,self.adv,self.adv,self.adv],key='RIGHT')
+        self.assertEqual(r['first_failure']['reason'],'persistent_badge_conflict')
+        # Dark/covered UI or absent digit evidence is not a playable chart.
+        blocked=self.adv.copy();blocked.paste('black',cap.BOXES['levels'])
+        self.assertFalse(inspect_frame(cap.Detector(self.cal),blocked).eligible)
+
+    def test_new_publication_only_and_late_contradiction(self):
+        e=self.method(self.nov,'RIGHT')
+        for at,seq in ((.16,1),(.16,1),(.16,1),(.32,2)):
+            e.observe(self.adv,generation=1,sequence=seq,at=at,now=at)
+        self.assertFalse(e.finish()['profiles']['E400_200']['movement_confirmed']);self.assertEqual(e.cached,2)
+        e.observe(self.adv,generation=1,sequence=3,at=.48,now=.48)
+        self.assertTrue(e.finish()['profiles']['E400_300']['movement_confirmed'])
+        e.observe(self.nov,generation=1,sequence=4,at=.64,now=.64)
+        self.assertFalse(e.finish()['profiles']['E400_300']['movement_confirmed'])
+        self.assertEqual(e.finish()['first_failure']['reason'],'source_slot_returned')
+        for args in (dict(generation=2,sequence=2,at=.32,now=.32),
+                     dict(generation=1,sequence=0,at=.32,now=.32),
+                     dict(generation=1,sequence=2,at=.32,now=.68),
+                     dict(generation=1,sequence=2,at=.52,now=.52)):
+            e=self.method(self.nov,'RIGHT');e.observe(self.adv,generation=1,sequence=1,at=.16,now=.16)
+            e.observe(self.adv,**args);self.assertIsNotNone(e.finish()['first_failure'])
+
+    def test_manual_gate_same_frame_original_parts_and_provenance(self):
+        d=cap.Detector(self.cal);window=ManualCaptureWindow(d)
+        for n in range(1,4):
+            at=n*.16;e=window.observe(self.blank,generation=1,sequence=n,at=at,now=at)
+        self.assertIs(window.accepted,e);self.assertTrue(e.eligible);self.assertFalse(e.identity_ready)
+        self.assertEqual(window.count,3);self.assertEqual(window.start,.16);self.assertEqual(window.last,.48)
+        self.assertEqual({k:im.tobytes() for k,im in e.parts.items()},{k:im.tobytes() for k,im in cap.crops(self.blank).items()})
+        self.assertTrue(same_static_selection(e,inspect_frame(d,self.adv)))
+        self.assertFalse(same_static_selection(e,inspect_frame(d,self.nov)))
+        self.assertIsNone(window.observe(self.blank,generation=1,sequence=3,at=.48,now=.48));self.assertIsNone(window.accepted)
+        for n in range(4,7):
+            at=n*.16;window.observe(self.coarse,generation=1,sequence=n,at=at,now=at)
+        self.assertTrue(window.failed);self.assertEqual(window.reason,'quality_regression')
+
+    def test_independent_long_panes_and_missing_phase_do_not_require_common_still(self):
+        strips=(strokes(451,380,28,long=True),strokes(573,380,28,long=True),strokes(761,408,30,long=True))
+        def phases(im,offsets,blank=False):
+            f=im.copy()
+            for i,(x,y,w,h) in enumerate(((150,915,380,28),(150,947,380,28),(648,1007,408,30))):
+                if blank and i==1:f.paste('black',(x,y,x+w,y+h))
+                else:f.paste(strips[i].crop((offsets[i],0,offsets[i]+w,h)),(x,y))
+            return f
+        src=phases(self.nov,(0,0,0))
+        frames=[phases(self.adv,o,blank=i==3) for i,o in enumerate(((2,0,4),(6,3,4),(10,6,8),(14,9,12),(18,12,12)))]
+        result=self.run_frames(src,frames,key='RIGHT')
+        p=result['profiles']['E400_300']
+        self.assertTrue(p['movement_confirmed'],result['first_failure'])
+        self.assertTrue(any(any(v not in (None,0) for v in f.get('pane_motion',())) for f in result['frames']))
+        self.assertEqual(p['next_key_permission'],'not_authorized')  # independently linked scrolling panes can corroborate position
+
+    def test_internal_changed_glyph_common_shift_is_not_redeemed(self):
+        bad=self.after.copy()
+        # Change one interior stroke in a retained row with both flanks still
+        # visible. The whole title stays mostly similar.
+        box=(648+70,1007+174,648+87,1037+174)
+        bad.paste((28,28,28),box)
+        ImageDraw.Draw(bad).rectangle((box[0]+1,box[1]+2,box[0]+14,box[1]+5),fill=(245,245,245))
+        aligned=down_row_assessment(self.before,bad)
+        self.assertEqual(aligned['outcome'],'contradiction',aligned)
+        r=self.run_frames(self.before,[move_strip(bad,3),self.after,self.after,self.after],passive=True)
+        self.assertEqual(r['first_failure']['reason'],'mapped_row_readable_title_conflict')
+
+    def test_reverse_direction_three_slots_and_same_level(self):
+        source=chart(1,2,271);target=chart(1,1,271)
+        r=self.run_frames(source,[target]*4,key='RIGHT',up='LEFT')
+        self.assertTrue(r['profiles']['E400_300']['movement_confirmed'])
+        self.assertIsNone(inspect_frame(cap.Detector(self.cal),target).levels[3])
+        wrong=chart(1,0,271)
+        r=self.run_frames(source,[wrong,target,target,target],key='RIGHT',up='LEFT')
+        self.assertEqual(r['first_failure']['reason'],'unexpected_difficulty')
+
+
+if __name__=='__main__':unittest.main()

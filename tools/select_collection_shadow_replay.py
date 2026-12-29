@@ -375,6 +375,10 @@ class ComparisonSession:
     def __init__(self, detector, region):
         self.detector, self.region = detector, region
         self.frames = []
+        self.post_frames = []
+        self.post_bytes = self.post_dropped = self.post_cached = self.post_missing = 0
+        self.post_gap = False
+        self.post_token = None
         self.pixels_bytes = 0
         self.dropped = self.cached = self.polls = 0
         self.missing = 0
@@ -386,6 +390,7 @@ class ComparisonSession:
         self.archive_reason = None
         self.receipt = None
         self.first_source = None
+        self.source_pixels = None
         self.capture_region = None
         self.copy_seconds = 0.
         self.snapshot_seconds = 0.
@@ -467,6 +472,47 @@ class ComparisonSession:
             self.archive_reason = "comparison_copy_failed"
         self.copy_seconds += perf_counter()-t
 
+    def set_source_pixels(self,image,geometry=None):
+        """Only retain the needed normalized ROIs, not another raw frame."""
+        from tools.select_collection_e import source_rois
+        geom=geometry or getattr(self.source,'geometry',None)
+        if geom is not None:
+            try:
+                self.source_pixels=source_rois(self.detector,apply_region(image,self.region),geom)
+            except Exception:
+                self.source_pixels=None
+
+    def observe_passive_record_only(self,sample,ob,now):
+        """Explicit after-A-stop acquisition; never extends the A-D replay."""
+        if not self.active or not self.passive:
+            return
+        if sample is None or not sample.sender_new:
+            self.post_missing += 1
+            self.post_gap = True
+            return
+        token = sample.generation,sample.sequence,sample.at
+        if token == (self.post_token or self.last_token):
+            self.post_cached += 1
+            return
+        self.post_token = token
+        if len(self.frames)+len(self.post_frames) >= MAX_FRAMES:
+            self.post_dropped += 1
+            self.post_gap = True
+            return
+        image = sample.image
+        n = image.width*image.height*max(4,len(image.getbands()))
+        if self.pixels_bytes+self.post_bytes+n > MAX_PIXELS_BYTES:
+            self.post_dropped += 1
+            self.post_gap = True
+            return
+        try:
+            pixels=image.copy()
+            self.post_frames.append(Acquisition(replace(sample,image=pixels),now,pixels,
+                                     observation=ob,processed_at=now,gap_verified=not self.post_gap))
+            self.post_bytes+=n
+        except Exception:
+            self.post_gap=True
+
     def observe(self,sample,ob,now):
         if self.frames and (self.frames[-1].sample.generation,self.frames[-1].sample.sequence,
                             self.frames[-1].sample.at) == (sample.generation,sample.sequence,sample.at):
@@ -525,7 +571,7 @@ class ComparisonSession:
             log("[MOVE_COMPARE] " + __import__("json").dumps(dict(comparison_only=True,
                 actual_policy="unchanged",status="operation_witness_unavailable",actual=self.actual,
                 stop_reason=reason),allow_nan=False))
-            self.frames.clear()
+            self.frames.clear(); self.post_frames.clear()
             return
         t_up=successful_release(self.receipt,w.at)
         comparison=ShadowComparison(w.key,w.generation,w.sequence,w.at,t_up,passive=self.passive,passive_start=getattr(self,"passive_start",None))
@@ -609,6 +655,42 @@ class ComparisonSession:
                     profile["reason"]=self.archive_reason or ("actual_safety_interruption" if interrupted else "comparison_observation_gap")
         from tools.select_collection_badge_diagnostic import apply_badge_calibration_summary
         apply_badge_calibration_summary(summary,self.detector,self.source,w.key,self.up,self.back)
+        # Method E consumes the retained acquisitions independently of all
+        # legacy route results. Explicit record-only extension is visible to
+        # E alone. A-D timing, gaps, counters and verdicts are unchanged.
+        from tools.select_collection_e import MethodE
+        try:
+            method_e=MethodE(self.detector,self.source,w.key,generation=w.generation,
+                             sequence=w.sequence,at=w.at,t_up=t_up,passive=self.passive,
+                             passive_start=self.passive_start,up=self.up,source_observation=self.first_source,
+                             source_pixels=self.source_pixels)
+            for entry in (*self.frames,*self.post_frames):
+                sm=entry.sample
+                approved=False
+                if self.snapshot is not None and self.source.variant_anchor and entry.observation is not None:
+                    try:
+                        route=self.snapshot.route
+                        approved=route._authorize_crossing(route._point(entry.observation),w.key)
+                    except Exception:
+                        pass
+                method_e.observe(apply_region(entry.image,self.region),generation=sm.generation,
+                    sequence=sm.sequence,at=sm.at,now=entry.decision_at or entry.processed_at or entry.now,
+                    sender_new=sm.sender_new,gap_verified=entry.gap_verified,
+                    full_observation=entry.observation,
+                    variant_approved=approved)
+            post_reason=getattr(self,'passive_record_stop_reason','')
+            post_interrupted=any(x in str(post_reason).lower() for x in (
+                'f9','focus','ctrl+c','disconnect','generation','regressed','sender','gap','failed'))
+            e_result=method_e.finish(incomplete=bool(self.gap or interrupted or self.post_gap or post_interrupted))
+            e_result.update(operation_id=self.operation,run_id=self.run_id,
+                            record_only_retained=len(self.post_frames),record_only_bytes=self.post_bytes,
+                            record_only_missing=self.post_missing,record_only_dropped=self.post_dropped,
+                            record_only_cached=self.post_cached,record_only_stop_reason=post_reason,
+                            recorded_until=getattr(self,'passive_recorded_until',None))
+            summary['method_e']=e_result
+        except Exception:
+            summary['method_e']={'method':'E','comparison_only':True,'status':'observation_unavailable',
+                                 'reason':'method_e_analysis_failed'}
         summary.update(run_id=self.run_id,operation_id=self.operation,
                        buffer=dict(poll_count=self.polls,cached=self.cached,missing=self.missing,
                            dropped=self.dropped,retained=len(self.frames),bytes=self.pixels_bytes,
@@ -618,5 +700,5 @@ class ComparisonSession:
                            first_gap=self.first_gap),
                        actual_policy="unchanged", comparison_only=True,frames=records)
         log("[MOVE_COMPARE] " + __import__("json").dumps(summary,ensure_ascii=False,allow_nan=False))
-        self.frames.clear()
+        self.frames.clear(); self.post_frames.clear(); self.source_pixels=None
         return summary
