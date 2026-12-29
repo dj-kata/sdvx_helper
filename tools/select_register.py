@@ -285,6 +285,30 @@ def merge(values, groups, charts):
     return {k: sorted(v) for k, v in candidates.items()}, conflicts, sorted(near)
 
 
+def manual_conflicts(rows, values, groups, charts):
+    """Preserve PR5's near-other-song/known-exception guard at final input.
+
+    Existing ordinary registration semantics remain unchanged. A manual
+    approval cannot authorize a collision with an imported/added group.
+    """
+    manual = [r for r in rows if r.get("capture_only") and r.get("status") == "approved"]
+    if not manual:
+        return []
+    from tools.select_propose_match import NearHashIndex
+    by_hash = defaultdict(set)
+    for key, value in values:
+        by_hash[int(value, 16)].add(charts[key]["song"])
+    exceptions = {int(sample, 16) for group in groups.values() for sample in group["samples"]}
+    index = NearHashIndex(by_hash.keys() | exceptions)
+    conflicts = set()
+    for r in manual:
+        song = charts[r["key"]]["song"]
+        h = int(r["hash"], 16)
+        if any(value in exceptions or by_hash[value] - {song} for value, _ in index.near(h)):
+            conflicts.add(r["key"])
+    return sorted(conflicts)
+
+
 def reports(
     root, work, charts, rows, candidates, conflicts, groups, near, assign, errors
 ):
@@ -429,6 +453,7 @@ def run(root, work, inputs=(), assign=None):
             "以前の承認元が不明です。旧作業先を保存し、新規作業先で再構築してください"
         )
     candidates, conflicts, near = merge(values, groups, charts)
+    conflicts.update(manual_conflicts(rows, values, groups, charts))
     for row in rows:
         if "previous_keys" in row:
             conflicts.update(row["previous_keys"])

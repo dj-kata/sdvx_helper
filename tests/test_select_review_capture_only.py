@@ -219,6 +219,15 @@ class CaptureOnlyReviewTests(unittest.TestCase):
             self.assertEqual(ledger["capture_only_counts"],{"approved":1})
             self.assertEqual(register.read(registration/"addon.json")["normal"],
                              {key:session.rows[source]["hash16"]})
+            # A new conflicting association or exception, introduced only
+            # at registration, must not be authorized by the manual export.
+            h=session.rows[source]["hash16"]
+            near=f"{int(h,16)^1:064x}"
+            registered=register.scan(session.inputs.root,None)
+            list(register.approved(registered,exported,session.inputs.charts))
+            other=demo.chart_key("B","nov")
+            self.assertEqual(register.manual_conflicts(registered,[(key,h),(other,near)],{},session.inputs.charts),[key])
+            self.assertEqual(register.manual_conflicts(registered,[(key,h)],{"hold":{"samples":[near]}},session.inputs.charts),[key])
 
     def test_legacy_marker_is_not_a_capture_only_record(self):
         demo.write_json(self.root/"chart_A_nov"/"meta.json",{"capture_only":True,"requires_manual_link":True})

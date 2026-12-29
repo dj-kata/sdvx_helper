@@ -14,7 +14,7 @@ import re
 
 from src.select_addon import exception_errors, parse, require, validate, valid_hash
 from tools.select_propose import MAX_JSON_BYTES, REPO, overlap, read_bytes, safe_path
-from tools.select_register import add_group, scan_capture
+from tools.select_register import add_group, scan_capture, manual_conflicts
 from tools.select_review_inputs import _registration_safe_root
 from tools.select_portal_text import master_artist, portal_search_text
 
@@ -176,6 +176,8 @@ def _verify_registration(inputs, decisions, exported, registration):
                 and capture.get("key") == (d["key"] if d else None)
                 and sorted(capture.get("exceptions", [])) == sorted(local_sources.get(source, [])),
                 "registration capture verdict changed")
+        if r.get("capture_only"):
+            require(capture.get("capture_only") is True, "registration manual marker differs")
         records[source] = capture
     # PR1 may omit physically missing or unreadable invalid chart_* entries;
     # every valid source and every actual decision must still be represented.
@@ -184,6 +186,8 @@ def _verify_registration(inputs, decisions, exported, registration):
                     if r.get("digest") is not None
                     or (r["status"] != "invalid" and not r.get("invalid"))),
             "registration capture list incomplete")
+    require(not manual_conflicts(list(records.values()), addon["normal"].items(), groups, inputs.charts),
+            "manual registration conflict")
     verified_exceptions = set()
     condition = (inputs.identity.get("settings", {}).get("condition")
                  if isinstance(inputs.identity, dict) else None)
@@ -476,6 +480,10 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
             "registration_missing_keys": sorted(missing) if missing is not None else None}
     if manual_counts:
         result["capture_only_counts"] = dict(manual_counts)
+        result["normal_capture_count"] = len(seen) - sum(manual_counts.values())
+        result["capture_only_total"] = sum(manual_counts.values())
+        result["capture_only_duplicates"] = sum(bool(r.get("duplicate_of"))
+                                                 for r in inputs.rows if r.get("capture_only"))
     return result
 
 
