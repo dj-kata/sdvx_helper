@@ -554,7 +554,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                 # exceptions are separate and must not overwrite it.
         raise
     finally:
-        ended_at = clock() if a_end is None else a_end
+        recording_end = clock()
+        ended_at = recording_end if a_end is None else a_end
         if comparison is not None:
             comparison_safe(comparison, "trace_result", trace)
         trace.finish()
@@ -584,7 +585,7 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
             comparison.actual["passive_outcome"] = outcome
             comparison.actual["passive_observed_until"] = ended_at
         if archive is not None:
-            record_end = clock()
+            record_end = recording_end
             actual_reason = failure if failure is not None else "passive_observation_complete"
             archive.conclusion(start=start, deadline=deadline, old_end=ended_at,
                                old_reason=actual_reason, record_end=record_end,

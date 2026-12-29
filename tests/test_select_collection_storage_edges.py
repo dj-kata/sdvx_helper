@@ -368,6 +368,58 @@ class CaptureOnlyStorage(unittest.TestCase):
             self.assertEqual(c.progress,{})
         self.assertFalse((self.root/cap.PROGRESS).exists())
 
+    def test_capture_only_real_entry_to_fixed_review_and_registration_input(self):
+        from tools import select_collection_manual as manual
+        from tools import select_register as register
+        from tools.select_review_ui import chart_search, approval_images
+        from types import SimpleNamespace
+        from tools.select_collection_e import inspect_frame
+        from tools.select_collection_route import Halt
+        # A fabricated evidence object is not an admitted stability window.
+        with cap.Catalog(self.base/"forged") as catalog:
+            store = manual.ManualCaptureStore(catalog, log=quiet)
+            ob = inspect_frame(self.det,self.valid)
+            sample = app.Sample(self.valid,1,1,1.,sender_new=True)
+            with self.assertRaises(Halt):
+                store.record(ob,sample=sample,window=SimpleNamespace(accepted=ob))
+            self.assertEqual(store.saved,0)
+        self.assertEqual(self.drive(self.blank,main=True),0)
+        captured, = manual.discover_manual(self.root)
+        source = captured.relative_to(self.root).as_posix()
+        # Master is synthetic, independently supplied, and not a capture
+        # from the collector. Explicit chart choice uses the original key.
+        demo.generate(self.base/"master-fixture")
+        master = self.base/"master-fixture"/"master.json"
+        rounds = self.base/"manual-review-rounds"
+        def open_review():
+            return review.review_round(self.root,rounds,self.cal,synthetic_master=master,status=quiet)
+        s, fixed, resumed = open_review()
+        self.assertFalse(resumed)
+        row = s.rows[source]
+        self.assertTrue(row["capture_only"])
+        self.assertEqual(row["status"],"review")
+        self.assertFalse(row["invalid"],row["reasons"])
+        self.assertIsNone(row["proposal_key"])
+        self.assertEqual(row["evidence_count"],0)
+        self.assertEqual(len(approval_images(s.inputs,row)),5)
+        key = demo.chart_key("A","nov")
+        self.assertIn(key,chart_search(s.inputs.charts,s.inputs.charts[key]["title"],"nov",s.inputs.master))
+        self.assertIn(source,s.batch_preview([source])["excluded"])
+        self.assertEqual(s.export(self.base/"empty-export"),{})
+        self.assertEqual(s.ledger()["charts"][key]["capture_count"],0)
+        s.decide(source,key,"approved",manual=True,stable_normal=True,reason="generated independent review")
+        s.save()
+        again,path,resumed = open_review()
+        self.assertTrue(resumed)
+        self.assertEqual(fixed,path)
+        exported = again.export(self.base/"manual-export")
+        self.assertEqual(exported[source]["key"],key)
+        self.assertTrue(exported[source]["capture_only"])
+        self.assertIn(source,again.batch_preview([source])["excluded"])
+        rows=register.scan(again.inputs.root,None)
+        self.assertEqual(list(register.approved(rows,exported,again.inputs.charts)),[(key,row["hash16"])])
+        self.assertEqual(again.ledger(exported=exported)["charts"][key]["approved_count"],1)
+
     def test_capture_only_exact_duplicate_resume_preserves_material(self):
         from tools import select_collection_manual as manual
         import json

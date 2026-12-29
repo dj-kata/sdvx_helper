@@ -700,3 +700,64 @@ F8を押して離して `[PASSIVE]` 後に手動↓を一回。Aは従来通り�
 本人の目視移動と比較し、未確認ならD2/A2や通常巡回へ進まない。
 ログ・collection-progress.json・passive-frames.zip・目視回答（後日訂正可）を手元の
 非公開ZIPにまとめる。公開・コミットしない。固定版の案内はPR最新最終報告を参照。
+
+### 比較方式E（自動採用なし）と明示「撮影のみ」
+
+`-CompareMovement` に Method E の独立評価を追加。`[MOVE_COMPARE].method_e` で、
+移動開始、定位置・行移動量、領域ごとのMAE（移動元・直前・安定窓先頭）、画質、
+撮影可否、仮紐付け、続行候補を分ける。同一フレームの共通縦ずれは右一覧の複数の
+境界と絵で照合し、補正は評価だけ、撮影画像は加工しない。文字が不足しても撮影可否と
+曲の確定を混同しない。真の矛盾・2行飛び・逆方向・欠測・取得異常・画質逆行は保留/停止。
+到着窓は正常解放から400/1000/1500ms、安定窓は200/300ms・最低3新規取得の比較用。
+手動キー時刻不明の受動では解放起算も撮影可否も出さず移動結果だけ。比較はA〜Dと
+同じ保持済み時系列（明示記録の後続はEのみ）を再生し、実保存、重複、送信、次操作を
+増やさない。区間を欠いた場合は未評価。合成の精細化・静止等の判定は実ゲームの全画質・
+ロック/未所持の画面を保証しない。実機で共通領域が曖昧なら採用しない。
+
+次は別試験の手動単発。通常Manualとは別指定。新規/旧対象のフォルダを確認し、
+本人が適格な選択画面で明示的に撮影する。1譜面ずつ。自動入力は0回。
+
+```powershell
+.\tools\Collect-Select.ps1 -Mode Manual -Once -CaptureOnly -Calibration $cal -Out $root
+.\tools\Collect-Select.ps1 -Mode ReviewNew -Calibration $cal -Out $root
+```
+
+Python は `python -B -m tools.select_collection --mode manual --once --capture-only --calibration <校正> --out <収集先>`。
+`--capture-only` は既定OFF、Manual + Onceの確認済みライブSpout限定。
+Screen/Input/ForceOnce、診断、Down/All、比較と併用不可。READY後にゲーム前面でF8押下/解放、
+新規取得・安定・枠・数字・画質・同一画面を確認。F9/失焦/供給断/保存失敗で停止。
+旧版の送信器を生成せず、収録5画像は同一取得の原本。低画質・枠/明確な文字矛盾、
+選曲UI不明・フォルダ・混在は不適格。タイトルの根拠不足のみ手動紐付けに渡せる。
+
+`capture-only/capture_*` の専用PNG名と必須 `capture.json` は通常PR4入力と互換でなく、
+旧版は普通の撮影として取り込めない。完全一致のみ重複扱いし、別絵/BEST/枠を残す。
+`capture-only-progress.json` は撮影のみ・重複・不適格・次の手動位置のヒント、
+通常収集の確定曲/枠/再開位置を埋めない。ReviewNewの固定集合で「撮影のみ・未紐付け」
+を選択、5画像・理由/取得順・候補/距離を確認し、候補なしも公開マスタの実在譜面を検索。
+実在キー・枠・全レベル・警告と理由を個別確認するまでは書き出し、登録、既確定譜面の
+網羅に数えない。承認後も他枠の推定元・一括承認にはしない。原本と同一取得の
+タイトル画像は提示するが、別時点の断片を合成しない。別途断片収録はない。
+登録・Portal送信・既存addonの書換えは行わない（ローカル書き出しと本人の確認のみ）。
+
+### Linux隔離回帰の段階
+
+日常の短時間確認例（本番操作なし）：
+
+```sh
+py=.venv-agent/bin/python
+"$py" -B -m unittest tests.test_select_collection_route.Safety.test_cached_and_pre_arm_frames_not_counted tests.test_select_collection_route.Safety.test_regressed_sequence_or_timestamp_stops tests.test_select_collection_route.Traversals.test_adjacency_mismatch_stops tests.test_select_collection_marquee.LoopTests.test_both_fragments_required_even_common_prefix tests.test_select_collection_continuous_driver.ContinuousCollector.test_shared_fixtures_preserve_phase_overrides_and_detector_isolation
+```
+
+対象機能回帰：`tests.test_select_collection_e`、`tests.test_select_collection_passive_archive`、
+`tests.test_select_collection_storage_edges`、`tests.test_select_review_capture_only`、比較は
+`tests.test_select_collection_shadow`・`tests.test_select_collection_shadow_driver`・`tests.test_select_collection_shadow_timing`。
+共有合成準備の回帰：badge_edges/capture/r27/r32/r34/r39/r40/tracked_route/continuous_driver/r45/r46。
+既存個別IDと異常系を削除しない。最終検証は各モジュールの隔離実行とmiscを両Pillow版で：
+
+```sh
+for f in tests/test_*.py; do "$py" -B -m unittest discover -s tests -p "${f##*/}" || exit; done
+"$py" -B -m unittest discover -s misc
+```
+
+Windows `make test` はWUVを介するmisc側の試験。Linuxで同じコマンドを装わず依存固定の
+隔離Pythonからmiscを実行した結果、tests発見、実機/GUIの確認を別報告する。
