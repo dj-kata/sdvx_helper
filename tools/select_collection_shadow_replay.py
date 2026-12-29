@@ -196,6 +196,14 @@ class OfflineRouteReplay:
                 if ob is None or ob.kind!="song" or not s.sender_new or not w._fresh(
                         s.generation,s.sequence,s.at,self.now):
                     raise Halt("post_capture_continuity_unverified")
+                # The private Walk may have cleared its arrow witness on
+                # completion. Re-check the original operation's retained
+                # neighbors, not just the first destination (which may
+                # have lacked a row). Never mint evidence after the key.
+                if self.split:
+                    conflict = w.route.horizontal_neighbor_conflict(self.witness, ob)
+                    if conflict is not None:
+                        raise Halt("neighboring row contradiction during difficulty movement: " + conflict)
                 evidence=None
                 if self.track is not None:
                     original=self.track.observe_fresh(ob,s,acquisition.now,log=lambda *_:None)

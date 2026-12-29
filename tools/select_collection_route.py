@@ -406,6 +406,22 @@ class Route:
         compare = getattr(a, "compare_row", None)
         return compare(b, tracked=tracked) if compare is not None else "unverified"
 
+    def horizontal_neighbor_conflict(self, witness, ob):
+        """A readable non-source slot may contradict a retained source row.
+
+        This is veto-only: missing evidence is not a contradiction, and no
+        new source row is learned here. The operation's original witness is
+        also used by comparison replay after its private Walk completes.
+        """
+        if (witness.key == "DOWN" or ob.kind != "song" or ob.sig is None
+                or ob.slot == witness.source.slot):
+            return None
+        for name in ("adjacent_above", "adjacent_below"):
+            if self._compare_row(getattr(witness.source, name),
+                                 getattr(ob, name, None)) == "contradiction":
+                return name
+        return None
+
     def before_arrow(self, key, ob, *, generation, sequence, at, temporal=True):
         """Store the final validated observation from the real key adapter.
 
@@ -955,14 +971,13 @@ class Route:
             if status == "destination" and not w.arrived and w.jackets is not None and w.jackets.outcome == "one_row":
                 w.jacket_first_sequence = sequence
                 w.jacket_continuous = True
-        if w.key != "DOWN" and ob.kind == "song" and ob.sig is not None and ob.slot != w.source.slot:
-            # A direct title match must not override contradictory list rows,
-            # including after the short-lived transition link has expired.
-            for name in ("adjacent_above", "adjacent_below"):
-                if self._compare_row(getattr(w.source, name), getattr(ob, name, None)) == "contradiction":
-                    w.valid = False
-                    w.link_reason = name + "_contradiction"
-                    raise Halt("neighboring row contradiction during difficulty movement")
+        # A direct title match must not override contradictory list rows,
+        # including after the short-lived transition link has expired.
+        neighbor_conflict = self.horizontal_neighbor_conflict(w, ob)
+        if neighbor_conflict is not None:
+            w.valid = False
+            w.link_reason = neighbor_conflict + "_contradiction"
+            raise Halt("neighboring row contradiction during difficulty movement")
         if w.key != "DOWN":
             readable_echo = ob.kind == "song" and ob.sig is not None and ob.slot == w.source.slot
             if not w.source.variant_anchor or readable_echo:
