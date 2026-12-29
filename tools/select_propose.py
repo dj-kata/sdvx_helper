@@ -401,6 +401,18 @@ def calculate(root, calibration_path, *, synthetic_master=None, addon_path=None,
     folders = discover(root)
     require(bool(folders), "no chart_* capture directories")
     rows = [read_capture(folder, root, calibration) for folder in folders]
+    manual_records = [(root / row["source"], row["capture_provenance"])
+                      for row in rows if row.get("capture_only") and "capture_provenance" in row]
+    if manual_records:
+        # The recorder's order/link warning is display-only. A missing
+        # predecessor must not prove identity, but no row can become ordinary.
+        from tools.select_collection_manual import manual_order_issues
+        warnings = manual_order_issues(manual_records)
+        for row in rows:
+            warning = warnings.get(root / row["source"])
+            if warning:
+                row["manual_order_issue"] = warning
+                row["reasons"].append("manual_order_unverified")
     rows = propose(rows, master, charts, addon=addon, condition=condition, exclude_songs=exclude_songs)
     for row in rows:
         row.pop("features", None)

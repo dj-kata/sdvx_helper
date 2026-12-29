@@ -42,7 +42,9 @@ def capture_order(rows, session=None):
 
 def manual_capture_order(rows):
     return sorted((r for r in rows if r.get("capture_only")),
-                  key=lambda r: (r.get("capture_provenance", {}).get("capture_order", 0),
+                  key=lambda r: (not bool(r.get("capture_provenance")),
+                                 bool(r.get("manual_order_issue")),
+                                 r.get("capture_provenance", {}).get("capture_order", 0),
                                  r.get("capture_provenance", {}).get("captured_at", ""),
                                  r["source"]))
 
@@ -218,6 +220,9 @@ def review_detail_text(row, decision, warnings, charts, master=None):
     if row.get("capture_only"):
         out.append("撮影のみ・個別紐付け専用。候補は検索補助であり、未確認の曲・枠は未確定。")
         out.append("撮影順・取得元・理由: " + json.dumps(row.get("capture_provenance"), ensure_ascii=False))
+        if row.get("manual_order_issue"):
+            out.append("撮影順未確認（曲の同一性には使用しない）: " +
+                       " / ".join(row["manual_order_issue"]))
     out.append("候補:")
     for candidate in row.get("candidates") or ():
         key = candidate.get("key")
@@ -712,9 +717,13 @@ def run_ui(session):
             priority = {r["source"] for r in review + badges}
             priority_groups = {r.get("group_id") or r["source"] for r in rows if r["source"] in priority}
             manual = [r for r in rows if r.get("capture_only")]
-            unresolved = sum(session.decisions.get(r["source"], {}).get("status") not in
+            unresolved = sum(not r.get("invalid") and session.decisions.get(r["source"], {}).get("status") not in
                              {"approved", "rejected", "reshoot"} for r in manual)
-            self.summary.setText(f"全撮影 {len(rows)} / 撮影のみ {len(manual)}（残 {unresolved}） / 保留・無効 {len(review)} / 右欄要目視 {len(badges)} / "
+            invalid = sum(bool(r.get("invalid")) for r in manual)
+            rejected = sum(not r.get("invalid") and session.decisions.get(r["source"], {}).get("status") == "rejected" for r in manual)
+            reshoot = sum(not r.get("invalid") and session.decisions.get(r["source"], {}).get("status") == "reshoot" for r in manual)
+            duplicates = sum(bool(r.get("duplicate_of")) for r in manual)
+            self.summary.setText(f"全撮影 {len(rows)} / 撮影のみ {len(manual)}（残 {unresolved}・無効 {invalid}・却下 {rejected}・再撮影 {reshoot}・重複 {duplicates}） / 保留・無効 {len(review)} / 右欄要目視 {len(badges)} / "
                                  f"重複なし要確認 {len(priority)}件・元提案{len(priority_groups)}グループ / "
                                  f"現在表示 {sum(map(len, self.groups.values()))}件・{len(self.groups)}グループ / "
                                  f"マスタ {len(session.inputs.master['titles'])}曲・{len(session.inputs.charts)}譜面")

@@ -160,6 +160,8 @@ class CaptureOnlyReviewTests(unittest.TestCase):
             self.assertIsNone(s.rows[source]["proposal_key"])
             with self.assertRaises(ValueError):
                 self.approve(s,source,demo.chart_key("A","nov"))
+        self.assertFalse(s.groups(filter_name="manual_unlinked"))
+        self.assertEqual(sum(len(rows) for rows in s.groups(filter_name="capture_only").values()),4)
         s.save()
         self.assertEqual(s.export(self.base/"out"),{})
         self.assertFalse(any(r.get("hash") for r in register.scan(s.inputs.root,None)
@@ -174,6 +176,9 @@ class CaptureOnlyReviewTests(unittest.TestCase):
         normalized=json.loads(json.dumps(baseline["rows"]))
         self.assertEqual(ordinary,normalized)
         self.assertEqual([r["source"] for r in manual_capture_order(s.inputs.rows)],[src2,src])
+        for source in (src,src2):
+            self.assertIn("previous_capture_unknown",s.rows[source]["manual_order_issue"])
+            self.assertIn("manual_order_unverified",s.rows[source]["reasons"])
         self.assertIn(src,s.groups(filter_name="manual_unlinked")[s.rows[src]["group_id"]][0]["source"])
         key=demo.chart_key("A","nov")
         self.approve(s,src,key)

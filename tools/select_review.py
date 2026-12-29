@@ -201,7 +201,8 @@ class ReviewSession:
                 "right_unverified": (r.get("right_check") or {}).get("visual_review_required", True),
                 "review": r["status"] == "review", "invalid": r["status"] == "invalid",
                 "capture_only": bool(r.get("capture_only")),
-                "manual_unlinked": bool(r.get("capture_only")) and d.get("status") not in {"approved", "rejected", "reshoot"},
+                "manual_unlinked": (bool(r.get("capture_only")) and not r.get("invalid")
+                                    and d.get("status") not in {"approved", "rejected", "reshoot"}),
                 "conflict": any("conflict" in v or "ambiguous" in v for v in reasons) or self._lost(source) or self._shared_conflict(source,key),
                 "near": any("near" in v or "distance" in v for v in reasons) or self._shared_conflict(source,key),
                 "exception": bool(r.get("exception_matches")),
