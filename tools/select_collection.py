@@ -1704,6 +1704,8 @@ def main(argv=None):
     parser.add_argument("--flip-y", action="store_true")
     parser.add_argument("--region", type=int, nargs=4)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--capture-only", action="store_true",
+                        help="explicit Manual Once, F8 foreground capture only; no keyboard sender")
     parser.add_argument("--force-once", action="store_true")
     src = parser.add_mutually_exclusive_group()
     src.add_argument("--input", type=Path)
@@ -1718,6 +1720,11 @@ def main(argv=None):
         parser.error("count 1..1000, session 1..999")
     if args.mode != "manual" and (args.input or args.screen or args.once or args.force_once):
         parser.error("画像・画面・単発撮影はmanualのみ")
+    if args.capture_only and (args.mode != "manual" or not args.once or args.force_once
+                              or args.input or args.screen or args.simulate or args.reverse
+                              or args.variants or args.observe_down or args.diagnose_one
+                              or args.diagnose_start or args.compare_movement or args.capture_movement_frames):
+        parser.error("--capture-only requires live Spout Manual --once; no other capture modes")
     if args.variants and (args.mode != "all" or args.simulate):
         parser.error("--variants requires live All mode")
     if args.observe_down and args.mode != "down":
@@ -1779,6 +1786,18 @@ def main(argv=None):
         with Catalog(root, protected=protected, status=log) as catalog:
             if catalog.progress:
                 log("[RESUME HINT] " + json.dumps(catalog.progress, ensure_ascii=False))
+            if args.capture_only:
+                from tools.select_collection_manual import ManualCaptureStore, ManualForeground, run_capture_only
+                # Never instantiate the keyboard sender or allow cached
+                # Spout readback fallback for this evidence path.
+                gate = ManualForeground()
+                with gate.exclusive():
+                    store = ManualCaptureStore(catalog, log=log)
+                    source = SpoutSource(args.sender, catalog.root / "receiver-logs", allow_fallback=False)
+                    try:
+                        return run_capture_only(source, detector, store, gate, region=args.region, log=log)
+                    finally:
+                        source.close()
             method = "image" if args.input else "screen" if args.screen else "spout"
             recorder = Recorder(catalog, args.mode, method, args.force_once,
                                 capture_region=args.region)

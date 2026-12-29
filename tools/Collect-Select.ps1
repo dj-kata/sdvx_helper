@@ -12,6 +12,7 @@ param(
     [int[]]$Region,
     [switch]$Reverse,
     [switch]$Once,
+    [switch]$CaptureOnly,
     [switch]$ForceOnce,
     [switch]$Simulate,
     [switch]$DiagnoseStart,
@@ -54,6 +55,7 @@ try {
     if ($FlipY) { $cli += '--flip-y' }
     if ($Reverse) { $cli += '--reverse' }
     if ($Once) { $cli += '--once' }
+    if ($CaptureOnly) { $cli += '--capture-only' }
     if ($ForceOnce) { $cli += '--force-once' }
     if ($Simulate) { $cli += '--simulate' }
     if ($DiagnoseStart) { $cli += '--diagnose-start' }

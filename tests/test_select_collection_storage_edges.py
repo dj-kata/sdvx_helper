@@ -207,3 +207,241 @@ class StorageEdges(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cap.Catalog(self.root)
         self.assertEqual(inventory(self.root), prior)
+
+
+class CaptureOnlyStorage(unittest.TestCase):
+    """Generated live-entry fixtures; no game/Portal/Windows input involved."""
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        demo.calibration(self.base)
+        self.cal = self.base / "calibration.json"
+        self.root = self.base / "collection"
+        self.det = cap.Detector(cap.load_calibration(self.cal))
+        from tests.test_select_collection_r47 import chart
+        self.valid = chart(0, 0, 71)
+        self.blank = self.valid.copy()
+        self.blank.paste((10,10,10), (148,912,532,980))
+        self.other = chart(1, 1, 85)
+
+    def drive(self, image=None, *, change=None, failure=None, main=False, root=None):
+        from tools import select_collection_manual as manual
+        from tests.test_select_collection_integration import FakeClock
+        clock = FakeClock()
+        image = self.valid if image is None else image
+        root = self.root if root is None else root
+
+        class Source:
+            closed = False
+            interrupted = False
+            def poll(self):
+                if failure == "f9_poll" and clock.now >= .80:
+                    self.interrupted = True
+                if clock.now >= .55 and failure == "missing":
+                    return None
+                current = change if change is not None and clock.now >= .55 else image
+                generation = ("generated",2 if failure == "generation" and clock.now >= .55 else 1)
+                if failure == "cache" and clock.now >= .55:
+                    return app.Sample(current,generation,10,.5,sender_new=True)
+                return app.Sample(current,generation,round(clock.now*20),clock.now,
+                                  sender_new=not(failure=="unconfirmed" and clock.now>=.55))
+            def close(self):
+                self.closed = True
+
+        class Gate:
+            F8,F9 = 0x77,0x78
+            armed = False
+            arms = 0
+            def pressed(self,key):
+                if key == self.F9:
+                    return source.interrupted or clock.now >= (0.65 if failure=="f9" else 2.0)
+                if failure == "held":
+                    return True
+                return .35 <= clock.now < .45
+            def arm(self):
+                self.arms += 1
+                self.armed = True
+            def disarm(self):
+                self.armed = False
+            def check(self):
+                if not self.armed or (failure == "focus" and clock.now >= .55):
+                    from tools.select_collection_route import Halt
+                    raise Halt("focus lost")
+            def check_final(self):
+                self.check()
+            def exclusive(self):
+                return contextlib.nullcontext()
+
+        source,gate = Source(),Gate()
+        if main:
+            # Real argparse/Catalog/ManualCaptureStore/ManualCaptureWindow.
+            # Only Windows read-only foreground, acquisition and clock are mocks.
+            original = manual.run_capture_only
+            def run(*args, **kwargs):
+                return original(*args,**kwargs,clock=clock,sleep=clock.sleep)
+            # Inject operator stop after the real E evaluation, and after the
+            # first actual staged PNG respectively. Both are later than the
+            # outer loop's original F9 check.
+            from tools import select_collection_e as method_e
+            from tools.select_collection_e import ManualCaptureWindow
+            # Fault-injection cohorts below test time/receiver/stop logic, not
+            # repeat pixel classification for every unchanged artificial
+            # frame. Keep actual E classification once as the fixture, and
+            # copy a separate evidence object for each explicit sequence/time.
+            # Positive saves/duplicate/changed-chart tests use full E.
+            if failure is not None and change is None:
+                import copy
+                observed = method_e.inspect_frame(self.det,image)
+                inspection = patch.object(method_e,"inspect_frame",
+                    side_effect=lambda *args,**kw:copy.copy(observed))
+            else:
+                inspection = contextlib.nullcontext()
+            observe = ManualCaptureWindow.observe
+            def observe_with_stop(window,*args,**kwargs):
+                result = observe(window,*args,**kwargs)
+                if failure=="f9_recognition" and clock.now >= .78 and result is not None:
+                    source.interrupted = True
+                return result
+            write_pngs = cap._write_capture_pngs
+            def write_with_stop(*args,**kwargs):
+                if failure=="f9_write":
+                    original_check=kwargs["before_each"]
+                    count=[0]
+                    def checked():
+                        count[0]+=1
+                        if count[0]==2:
+                            source.interrupted=True
+                        original_check()
+                    kwargs["before_each"]=checked
+                return write_pngs(*args,**kwargs)
+            with (inspection,
+                  patch.object(app,"SpoutSource",return_value=source) as factory,
+                  patch.object(manual,"ManualForeground",return_value=gate),
+                  patch.object(manual,"run_capture_only",side_effect=run),
+                  patch.object(ManualCaptureWindow,"observe",observe_with_stop),
+                  patch.object(cap,"_write_capture_pngs",write_with_stop),
+                  patch("tools.select_collection_route.Win",side_effect=AssertionError("no key sender")) as sender,
+                  contextlib.redirect_stdout(io.StringIO())):
+                result = app.main(["--mode","manual","--once","--capture-only",
+                                   "--calibration",str(self.cal),"--out",str(root)])
+                self.assertEqual(factory.call_args.kwargs["allow_fallback"],False)
+                sender.assert_not_called()
+            self.assertTrue(source.closed)
+        else:
+            with cap.Catalog(root) as catalog:
+                store = manual.ManualCaptureStore(catalog,log=quiet)
+                result = manual.run_capture_only(source,self.det,store,gate,
+                             clock=clock,sleep=clock.sleep,log=quiet)
+                self.assertEqual(catalog.paths,[])
+                self.assertEqual(catalog.progress,{})
+        self.assertFalse(gate.armed)
+        self.assertEqual(gate.arms,0 if failure=="held" else 1)
+        return result
+
+    def test_capture_only_entry_exact_crops_known_and_unknown(self):
+        from tools import select_collection_manual as manual
+        for image,identity in ((self.valid,True),(self.blank,False)):
+            self.assertEqual(self.drive(image,main=True),0)
+            records = manual.discover_manual(self.root)
+            path = records[-1]
+            parts,meta,_,_ = manual.read_manual_record(path)
+            self.assertEqual(meta["identity_ready"],identity)
+            self.assertEqual(meta["observed_slot"],"nov")
+            self.assertEqual(meta["observed_levels"],[3,8,14,17])
+            self.assertGreaterEqual(meta["source"]["stable_frames"],3)
+            self.assertGreater(meta["source"]["first_at"],.45)
+            self.assertTrue(all(parts[k].tobytes()==v.tobytes() for k,v in cap.crops(image).items()))
+            self.assertEqual(set(p.name for p in path.iterdir()),set(manual.MANUAL_NAMES.values())|{manual.META_NAME})
+            # An old recursive chart_* reader cannot see these materials.
+            self.assertFalse(list(self.root.rglob("chart_*")))
+        first,last = manual.discover_manual(self.root)
+        meta=manual.read_manual_record(last)[1]
+        self.assertEqual((meta["capture_order"],meta["previous_capture"]),(2,first.name))
+        first_meta=manual.read_manual_record(first)[1]
+        self.assertEqual(manual.manual_order_issues([(first,first_meta),(last,meta)]),{})
+        broken={**meta,"capture_order":1}
+        warnings=manual.manual_order_issues([(first,first_meta),(last,broken)])
+        self.assertIn("duplicate_capture_order",warnings[first])
+        self.assertIn("previous_capture_order_inconsistent",warnings[last])
+        with cap.Catalog(self.root) as c:
+            self.assertEqual(c.paths,[])
+            self.assertEqual(c.progress,{})
+        self.assertFalse((self.root/cap.PROGRESS).exists())
+
+    def test_capture_only_exact_duplicate_resume_preserves_material(self):
+        from tools import select_collection_manual as manual
+        import json
+        self.assertEqual(self.drive(main=True),0)
+        first,=manual.discover_manual(self.root)
+        exact=inventory(first)
+        self.assertEqual(self.drive(main=True),0)
+        self.assertEqual(manual.discover_manual(self.root),[first])
+        self.assertEqual(inventory(first),exact)
+        state=json.loads((self.root/manual.PROGRESS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((state["saved_this_run"],state["duplicates_this_run"],
+                          state["last_observed_material"],state["automatic_keys"],
+                          state["confirmed_charts"]),(0,1,first.name,0,0))
+        # Ordinary route uses its own chart-only coverage and can coexist.
+        with cap.Catalog(self.root) as catalog:
+            rec=app.Recorder(catalog,"manual","mock",log=quiet)
+            rec.record(self.det.observe(frame()),stable_frames=3,stable_ms=600)
+            rec.finish("fixture")
+            self.assertEqual(len(catalog.paths),1)
+        self.assertEqual(inventory(first),exact)
+
+    def test_capture_only_invalid_metadata_and_image_no_duplicate(self):
+        from tools import select_collection_manual as manual
+        import json
+        self.assertEqual(self.drive(main=True),0)
+        path,=manual.discover_manual(self.root)
+        meta_path=path/manual.META_NAME
+        raw=meta_path.read_bytes()
+        for field,value in (("schema","unknown"),("transition",True),("stable",False),
+                            ("observed_slot","APPEND"),("capture_order",True)):
+            changed=json.loads(raw)
+            changed[field]=value
+            meta_path.write_text(json.dumps(changed),encoding="utf-8")
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                manual.read_manual_record(path)
+        meta_path.write_bytes(raw)
+        image=path/manual.MANUAL_NAMES["jacket.png"]
+        image.write_bytes(b"invalid")
+        with self.assertRaises(ValueError):
+            manual.read_manual_record(path)
+        self.assertEqual(self.drive(main=True),0)
+        self.assertEqual(len(manual.discover_manual(self.root)),2)
+        self.assertEqual(image.read_bytes(),b"invalid")
+
+    def test_capture_only_does_not_save_after_source_or_focus_loss(self):
+        from tools import select_collection_manual as manual
+        for failure in ("missing","generation","unconfirmed","cache","focus","f9","held",
+                        "f9_poll","f9_recognition","f9_write"):
+            with self.subTest(failure=failure):
+                root=self.base/failure
+                result=self.drive(failure=failure,main=True,root=root)
+                self.assertEqual(result,0 if failure in ("f9","held") else 1)
+                self.assertEqual(manual.discover_manual(root),[])
+                with cap.Catalog(root) as c:
+                    self.assertEqual(c.paths,[])
+                    self.assertEqual(c.progress,{})
+        # Changing to another genuine chart while the F8 pin is held is not a
+        # successful manual selection, even if the destination stabilizes.
+        root=self.base/"changed"
+        self.assertEqual(self.drive(change=self.other,main=True,root=root),1)
+        self.assertEqual(manual.discover_manual(root),[])
+
+    def test_capture_only_bad_arguments_and_save_failure(self):
+        from tools import select_collection_manual as manual
+        base=["--calibration",str(self.cal),"--out",str(self.root),"--capture-only"]
+        cases=[[],["--mode","all","--once"],["--once","--screen"],
+               ["--once","--input",str(self.cal)],["--once","--force-once"],
+               ["--once","--simulate"],["--once","--reverse"]]
+        for args in cases:
+            with self.subTest(args=args),contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    app.main(base+args)
+                self.assertEqual(caught.exception.code,2)
+        self.assertFalse(self.root.exists())
+        with patch.object(cap,"_write_capture_pngs",side_effect=OSError("simulated disk failure")):
+            self.assertEqual(self.drive(main=True),1)
+        self.assertEqual(manual.discover_manual(self.root),[])

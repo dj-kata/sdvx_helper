@@ -13,6 +13,7 @@ from hashlib import sha256
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -45,6 +46,8 @@ TURN = {0: None, 90: Image.Transpose.ROTATE_270,
 REVIEW_MARKER = "collection-review-round.json"
 REVIEW_PREPARING = ".collection-review-preparing"
 RECEIVER_LOGS = "receiver-logs"
+MANUAL_CAPTURE_DIR = "capture-only"
+MANUAL_CAPTURE_NAME = re.compile(r"capture_[0-9]{8}_[0-9]{6}_[0-9]{6}_[0-9a-f]{10}\Z")
 MARKERS = (REVIEW_MARKER, REVIEW_PREPARING, "review_state.json", "proposals.json", "decisions.json",
            "demo-decisions.json", "addon.json", "addon.transaction", "addon.next",
            "local_approvals.json", "export.json")
@@ -2023,6 +2026,24 @@ def validate_receiver_logs(path):
                 raise ValueError("unexpected or linked receiver log")
 
 
+def _write_capture_pngs(stage, parts, names=None, *, before_each=None):
+    """Shared durable write of one exact five-crop set; no interpretation."""
+    _parts_check(parts)
+    names = names if names is not None else {k:k+".png" for k in BOXES}
+    if (set(names) != set(BOXES) or len(set(names.values())) != len(BOXES)
+            or any(Path(name).name != name or not name.endswith(".png")
+                   for name in names.values())):
+        raise ValueError("invalid capture PNG names")
+    for key, part in parts.items():
+        if before_each is not None:
+            before_each()
+        path = stage/names[key]
+        with path.open("xb") as stream:
+            part.save(stream, format="PNG", compress_level=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
 def _ordinary_tree(root):
     def fail(error):
         raise error
@@ -2030,10 +2051,10 @@ def _ordinary_tree(root):
         parent = Path(directory)
         if parent == root:
             if any(not (name.startswith(("chart_", ".pending-")) or
-                        name == RECEIVER_LOGS) for name in dirs):
+                        name in (RECEIVER_LOGS, MANUAL_CAPTURE_DIR)) for name in dirs):
                 raise ValueError("choose an individual collection directory, not its parent")
-            if RECEIVER_LOGS in files:
-                raise ValueError("receiver-logs must be a directory")
+            if RECEIVER_LOGS in files or MANUAL_CAPTURE_DIR in files:
+                raise ValueError("reserved collection namespace must be a directory")
             if RECEIVER_LOGS in dirs:
                 validate_receiver_logs(root / RECEIVER_LOGS)
         if (any(name in files or name in dirs for name in MARKERS)
@@ -2058,9 +2079,11 @@ def _safe_collection(root, protected):
     # ReviewNew reserves its round-* namespace before any snapshot is
     # written. This also protects a freshly created round in the small
     # interval before its preparing marker is installed.
-    if any(p.name.casefold().startswith("round-") or p.name.casefold() == RECEIVER_LOGS
+    if any(p.name.casefold().startswith("round-")
+           or MANUAL_CAPTURE_NAME.fullmatch(p.name.casefold())
+           or p.name.casefold() in (RECEIVER_LOGS, MANUAL_CAPTURE_DIR)
            for p in (root, *root.parents)):
-        raise ValueError("collection overlaps reserved review or receiver log directory")
+        raise ValueError("collection overlaps reserved review, receiver log or capture-only directory")
     for parent in (root, *root.parents):
         if any((parent/name).exists() or (parent/name).is_symlink() for name in MARKERS):
             raise ValueError("collection overlaps an existing review or registration")
@@ -2380,12 +2403,7 @@ class Catalog:
         stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=self.root))
         try:
             mark("png_start")
-            for key, part in parts.items():
-                path = stage/(key+".png")
-                with path.open("xb") as stream:
-                    part.save(stream, format="PNG", compress_level=2)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+            _write_capture_pngs(stage, parts)
             mark("png_end")
             png_digest = capture_digest((p.name, proposal.read_bytes(p, proposal.MAX_PNG_BYTES))
                                         for p in sorted(stage.glob("*.png")))
