@@ -8,6 +8,7 @@ from PIL import Image
 
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
+from tests.select_collection_test_support import generated_calibration
 from tools.select_collection_simulate import frame
 
 
@@ -40,10 +41,7 @@ def near_reference_badge(pack=False):
 class BadgeEdges(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            demo.calibration(root)
-            cls.calibration = cap.load_calibration(root/"calibration.json")
+        cls.calibration = generated_calibration()
 
     def observe(self, rgb, pack=False, rotate=False):
         image = frame(2, folder=True, pack=pack, shaded=True)

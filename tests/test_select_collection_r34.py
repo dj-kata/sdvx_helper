@@ -7,62 +7,20 @@ import unittest
 from PIL import Image, ImageDraw
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
+from tests.select_collection_test_support import generated_calibration
 from tools.select_collection_route import Halt, Route, Walk
 from tools.select_collection_simulate import frame
 
 
-def strokes(seed, width, height, *, long=False):
-    """Generated text-like strokes, independent of any game glyphs/frames."""
-    rng = random.Random(seed)
-    strip = Image.new("RGB", (width if not long else width+80, height), (28, 28, 28))
-    d = ImageDraw.Draw(strip)
-    x = 0 if long else rng.randrange(8, 18)
-    stop = strip.width if long else min(width-18, rng.randrange(148, 235))
-    while x < stop:
-        top, bottom = rng.randrange(1, 9), rng.randrange(height-9, height-1)
-        d.rectangle((x, top, x+rng.randrange(2, 6), bottom), fill=(225, 225, 225))
-        if rng.random() < .5:
-            d.rectangle((x, top+3, x+7, top+5), fill=(245, 245, 245))
-        x += rng.randrange(6, 15)
-    return strip
-
-
-def title(scene, seed, *, long=False, shift=0):
-    # Left title and the complete right title are separate evidence.
-    left = strokes(seed, 380, 28, long=long)
-    scene.paste(left.crop((shift, 0, shift+380, 28)), (150, 915))
-    right = strokes(seed+101, 408, 30)
-    scene.paste((28, 28, 28), (648, 1002, 1056, 1044))
-    scene.paste(right, (648, 1007))
-    return scene
-
-
-def scene(song, seed, *, long=False, shift=0):
-    slot = 3 if song == 0 else 2
-    im = title(frame(song, slot), seed, long=long, shift=shift)
-    # An invented two-tone row body and text strip boundary, independent of
-    # the thumbnail itself. The narrow light band above the title is present
-    # only on a known, complete row.
-    im.paste((205, 215, 220), (748, 960, 1044, 1002))
-    return im
-
-
-def add_adjacent(before, after, *, complete_row=True):
-    result = before.copy()
-    result.paste(after.crop((578, 884, 724, 972)), (578, 1058))
-    result.paste(after.crop((648, 1002, 1056, 1044)), (648, 1176))
-    if complete_row:
-        result.paste((205, 215, 220), (748, 1134, 1044, 1176))
-    return result
+from tests.select_collection_test_support import (
+    add_adjacent, scene, strokes, title,
+)
 
 
 class R34(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            demo.calibration(base)
-            cls.cal = cap.load_calibration(base/"calibration.json")
+        cls.cal = generated_calibration()
 
     def observe(self, im):
         ob = cap.Detector(self.cal).observe(im)

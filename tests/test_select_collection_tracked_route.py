@@ -10,10 +10,11 @@ import unittest
 
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
+from tests.select_collection_test_support import IndependentDetector, generated_calibration
 from tools import select_collection_route as route
 from tools.select_collection_simulate import frame
-from tests.test_select_collection_r34 import strokes
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import strokes
+from tests.select_collection_test_support import neighbor
 
 
 @dataclass(frozen=True)
@@ -36,12 +37,11 @@ def moving_chart(song, slot, seed, phases=(0,0,0)):
 
 
 class TrackedSelection(unittest.TestCase):
+    detector = IndependentDetector()
+
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            demo.calibration(root)
-            cls.detector=cap.Detector(cap.load_calibration(root/"calibration.json"))
+        cls._generated_calibration = generated_calibration()
 
     def observe(self,image):
         o=self.detector.observe(image)

@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
+from tests.select_collection_test_support import generated_calibration
 from tools.select_collection_route import Halt, Route, Walk
 from tools.select_collection_simulate import frame
 
@@ -47,10 +48,7 @@ def title_panel(seed, *, boxed=True, color=(220, 220, 220), wide=False,
 class BadgeAndTransition(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            demo.calibration(root)
-            cls.calibration = cap.load_calibration(root/"calibration.json")
+        cls.calibration = generated_calibration()
 
     def observation(self, song=0, *, panel=None, scrolling=None):
         image = frame(song, 0)

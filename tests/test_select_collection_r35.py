@@ -11,7 +11,7 @@ from tools import select_collection as app
 from tools import select_collection_capture as cap
 from tools.select_collection_route import Halt, Point
 from tools.select_collection_simulate import frame
-from tests.test_select_collection_integration import FakeClock, Keys
+from tests.select_collection_test_support import FakeClock, Keys
 
 
 def left_pane(shift=0, seed=811):

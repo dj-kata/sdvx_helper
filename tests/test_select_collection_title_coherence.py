@@ -4,7 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from tests import test_select_collection_live_transition as live
-from tests.test_select_collection_r34 import strokes
+from tests.select_collection_test_support import strokes
 from tools import select_collection_capture as cap
 from tools.select_collection_route import Point, Route
 

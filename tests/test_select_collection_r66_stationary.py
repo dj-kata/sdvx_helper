@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_select_collection_continuous_driver as live
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import neighbor
 from tests.test_select_collection_tracked_route import Track
 from tools.select_collection_route import Halt, Point, Route
 from tools.select_collection_start import InitialSelection

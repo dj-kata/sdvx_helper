@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from tests import test_select_collection_live_transition as live
 from tests import test_select_collection_title_coherence as coherence
 from tests.test_select_collection_r32 import panel
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import neighbor
 from tools import select_collection_capture as cap
 from tools import demo_select_propose as demo
 

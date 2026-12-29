@@ -9,7 +9,7 @@ from PIL import ImageDraw
 
 from tests import test_select_collection_continuous_driver as live
 from tests import test_select_collection_r73_horizontal as intervals
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import neighbor
 from tools.select_collection_route import Halt
 
 

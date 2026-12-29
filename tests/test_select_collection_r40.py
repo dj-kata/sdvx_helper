@@ -7,25 +7,17 @@ from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
 from tools import select_collection_route as route
 from tools.select_collection_simulate import frame
-from tests.test_select_collection_r34 import scene, strokes, title
-
-
-def neighbor(target, source, offset):
-    """Place independent complete row art/title and non-selected structure."""
-    result = target.copy()
-    result.paste(source.crop((578,884,724,972)), (578,884+offset))
-    result.paste(source.crop((648,1002,1056,1044)), (648,1002+offset))
-    result.paste((205,215,220), (748,960+offset,1044,1002+offset))
-    return result
+from tests.select_collection_test_support import (
+    IndependentDetector, generated_calibration, neighbor, scene, strokes, title,
+)
 
 
 class RowTransitions(unittest.TestCase):
+    detector = IndependentDetector()
+
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            demo.calibration(root)
-            cls.detector = cap.Detector(cap.load_calibration(root/"calibration.json"))
+        cls._generated_calibration = generated_calibration()
 
     def observe(self, image):
         ob = self.detector.observe(image)

@@ -9,24 +9,7 @@ from tools.select_collection_marquee import (
 )
 
 
-def text(seed, width=479, gap=43):
-    """Artificial variable-width, connected strokes, not real title pixels."""
-    rng=np.random.default_rng(seed)
-    row=np.zeros((14,width+gap),dtype=np.int16)
-    x=3
-    while x<width-7:
-        w=int(rng.integers(3,7))
-        height=int(rng.integers(8,13))
-        top=int(rng.integers(0,3))
-        y=top+height
-        row[top:y,x:x+w]=rng.integers(95,140,(height,w))
-        row[top+1:y-1,x+1:x+w-1]=140
-        x+=w+int(rng.integers(2,7))
-    return row
-
-
-def window(period,width,phase,light=0):
-    return np.clip(np.take(period,np.arange(phase,phase+width),axis=1,mode="wrap")+light,0,140)
+from tests.select_collection_test_support import text, window
 
 
 class LoopTests(unittest.TestCase):

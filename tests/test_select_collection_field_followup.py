@@ -11,7 +11,7 @@ from PIL import Image
 from tests import test_select_collection_quality as quality
 from tests.test_select_collection_quality import low
 from tests.test_select_collection_frame_glow import glow
-from tests.test_select_collection_integration import FakeClock, Keys
+from tests.select_collection_test_support import FakeClock, Keys
 from tools import select_collection as app, select_collection_capture as cap
 from tools.select_collection_route import Halt
 from tools.select_propose_image import DIGIT_X, DIGIT_WIDTH, DIGIT_HEIGHT
@@ -103,7 +103,7 @@ class FieldFollowup(unittest.TestCase):
         if variant=="changed_level":
             refined=f.image(2)
         if variant=="lost_neighbor":
-            from tests.test_select_collection_r40 import neighbor
+            from tests.select_collection_test_support import neighbor
             refined=neighbor(refined,f.two,174)
         if variant=="no_detail":
             refined=faded
@@ -151,8 +151,8 @@ class FieldFollowup(unittest.TestCase):
         # Keep independently matched upper art but make the old row title
         # unverified at its new phase. Late arrival may use only the
         # existing adjacent fallback, not the timely one-row link.
-        from tests.test_select_collection_r40 import neighbor
-        from tests.test_select_collection_r34 import strokes
+        from tests.select_collection_test_support import neighbor
+        from tests.select_collection_test_support import strokes
         upper=a.copy()
         right=cap.BOXES["title_right"]
         upper.paste(strokes(91,408,30,long=True),(right[0],right[1]+5))

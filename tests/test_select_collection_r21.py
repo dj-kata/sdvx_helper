@@ -16,7 +16,7 @@ from tools import demo_select_propose as demo
 from tools import select_collection as app
 from tools import select_collection_capture as cap
 from tools.select_collection_route import Halt
-from tests.test_select_collection_integration import FakeClock, Source, Keys
+from tests.select_collection_test_support import FakeClock, Source, Keys
 
 
 class ReceiverEvidence(unittest.TestCase):

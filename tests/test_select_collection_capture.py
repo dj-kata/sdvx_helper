@@ -9,6 +9,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
+from tests.select_collection_test_support import generated_calibration
 
 
 def frame(seed=1, slot=0, levels=demo.LEVELS, *, title_seed=27, folder=False):
@@ -36,10 +37,7 @@ def frame(seed=1, slot=0, levels=demo.LEVELS, *, title_seed=27, folder=False):
 class DetectorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            demo.calibration(base)
-            cls.cal = cap.load_calibration(base/"calibration.json")
+        cls.cal = generated_calibration()
 
     def setUp(self):
         self.det = cap.Detector(self.cal)

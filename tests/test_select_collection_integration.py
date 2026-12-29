@@ -143,57 +143,7 @@ class GeneratedBoundary(unittest.TestCase):
                 review_round(self.root, destination, self.cal, status=quiet)
 
 
-class FakeClock:
-    now = 0.
-    def __call__(self):
-        return self.now
-    def sleep(self, dt):
-        self.now = round(self.now + dt, 6)
-
-
-class Source:
-    def __init__(self, clock, *, folder=False):
-        self.clock, self.folder = clock, folder
-        self.song = self.slot = 0
-        self.generation = 1
-        self.cache = {}
-    def poll(self):
-        index = self.song, self.slot
-        if index not in self.cache:
-            self.cache[index] = frame(min(self.song, 2), self.slot,
-                                      folder=self.folder or self.song >= 2)
-        return Sample(self.cache[index], self.generation, round(20*self.clock.now), self.clock.now,
-                      sender_new=True)
-
-
-class Keys:
-    F8, F9 = 0x77, 0x78
-    def __init__(self, source, clock, *, hold=False, focus_loss=None):
-        self.source, self.clock = source, clock
-        self.hold, self.focus_loss = hold, focus_loss
-        self.armed, self.taps = False, []
-    def pressed(self, key):
-        if key == self.F9:
-            return self.clock.now > (2.5 if self.hold or self.source.folder else 60)
-        return 0.9 <= self.clock.now < 1.15 or self.hold
-    def arm(self):
-        self.armed = True
-    def check(self):
-        if self.focus_loss and self.clock.now >= self.focus_loss:
-            raise Halt("focus lost")
-        if not self.armed:
-            raise Halt("not armed")
-    def tap(self, key):
-        self.check()
-        self.taps.append(key)
-        if key == "DOWN":
-            self.source.song += 1
-        elif key == "RIGHT":
-            self.source.slot += 1
-        else:
-            self.source.slot -= 1
-    def disarm(self):
-        self.armed = False
+from tests.select_collection_test_support import FakeClock, Keys, Source
 
 
 class DriverEntry(unittest.TestCase):

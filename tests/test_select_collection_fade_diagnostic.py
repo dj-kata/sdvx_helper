@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from tests.test_select_collection_departed_contour import contour_pair
-from tests.test_select_collection_integration import FakeClock, Keys
+from tests.select_collection_test_support import FakeClock, Keys
 from tests import test_select_collection_quality as quality
 from tests.test_select_collection_quality import low
 from tools import select_collection as app, select_collection_capture as cap

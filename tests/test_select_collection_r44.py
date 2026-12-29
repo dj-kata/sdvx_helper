@@ -5,8 +5,8 @@ import unittest
 from tools.select_collection_route import Route
 from tools import select_collection_capture as cap
 from tests import test_select_collection_r40 as cases
-from tests.test_select_collection_r40 import neighbor
-from tests.test_select_collection_r34 import scene, strokes
+from tests.select_collection_test_support import neighbor
+from tests.select_collection_test_support import scene, strokes
 
 
 class RouteAfterDown(unittest.TestCase):

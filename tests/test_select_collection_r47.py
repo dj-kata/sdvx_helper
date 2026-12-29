@@ -7,9 +7,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from tests.test_select_collection_integration import FakeClock, Keys
-from tests.test_select_collection_r34 import strokes, title
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import FakeClock, Keys
+from tests.select_collection_test_support import strokes, title
+from tests.select_collection_test_support import neighbor
 from tools import demo_select_propose as demo
 from tools import select_collection as app
 from tools import select_collection_capture as cap

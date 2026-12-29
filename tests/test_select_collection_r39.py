@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from tools import demo_select_propose as demo
 from tools import select_collection as app
 from tools import select_collection_capture as cap
+from tests.select_collection_test_support import IndependentDetector, generated_calibration
 from tools.select_collection_route import Halt
 from tools.select_collection_simulate import frame
 from tools.select_collection_start import _position_shift
@@ -44,12 +45,11 @@ def render(offset=0, light=0, *, isolated_noise=False):
 
 
 class FirstInputMotion(TestCase):
+    detector = IndependentDetector()
+
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            demo.calibration(root)
-            cls.detector = cap.Detector(cap.load_calibration(root/"calibration.json"))
+        cls._generated_calibration = generated_calibration()
 
     def execute(self, base, changed, *, mode="down", count=2, when="before"):
         clock = FakeClock()

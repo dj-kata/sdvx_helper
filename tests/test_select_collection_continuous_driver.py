@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -16,43 +17,48 @@ from tools import select_collection as app
 from tools import select_collection_capture as cap
 from tools.select_collection_route import Halt
 from tools.select_collection_simulate import frame
-from tests.test_select_collection_integration import FakeClock, Keys
-from tests.test_select_collection_r40 import neighbor
-from tests.test_select_collection_marquee import text
-
-SCHEDULES=((0,60),(20,80),(40,60))
-SPEEDS=(3,4,5)
+from tests import select_collection_test_support as shared
+from tests.select_collection_test_support import (
+    FakeClock, IndependentDetector, Keys, SCHEDULES, SPEEDS, generated_calibration, neighbor, text,
+)
 
 
+# Keep this module's knobs as the point patched by older tests and private
+# fixtures. The shared pure renderer receives the actual current callbacks.
 def phases(n):
-    return tuple(sum((k-offset)%period>=16 for k in range(1,n+1))*speed
-                 for (offset,period),speed in zip(SCHEDULES,SPEEDS))
+    return shared.phases(n, schedules=SCHEDULES, speeds=SPEEDS)
 
 
-def picture(song,slot,n,*,different_artist=False,different_title=False, include_rows=True):
-    image=frame(song,slot)
-    offsets=phases(n)
-    for i,(file,(x,y,r,b)) in enumerate(cap.TITLE_BOXES):
-        bx,by,*_=cap.BOXES[file[:-4]]
-        seed=(31,119,827)[i]+song*1013+(777 if different_artist and i==1
-                                      or different_title and i in (0,2) else 0)
-        period=text(seed,(479,433,524)[i],(43,36,53)[i])
-        strip=np.take(period,np.arange(offsets[i],offsets[i]+r-x),axis=1,mode="wrap")
-        raw=Image.fromarray(np.asarray(np.clip(strip+70,0,255),dtype=np.uint8)).convert("RGB")
-        image.paste(raw.resize((r-x,b-y),Image.Resampling.NEAREST),(bx+x,by+y))
-    # Normal selected row structure; upper/below are provided by the live
-    # source's actual current simulated list, not by expected labels.
-    if include_rows:
-        image.paste((205,215,220),(748,960,1044,1002))
-    return image
+def picture(song, slot, n, *, different_artist=False, different_title=False, include_rows=True):
+    return shared.picture(song, slot, n, different_artist=different_artist,
+                          different_title=different_title, include_rows=include_rows,
+                          phase_fn=phases, frame_fn=frame, text_fn=text)
 
 
 class ContinuousCollector(unittest.TestCase):
+    detector = IndependentDetector()
+
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as tmp:
-            p=Path(tmp);demo.calibration(p)
-            cls.detector=cap.Detector(cap.load_calibration(p/"calibration.json"))
+        cls._generated_calibration = generated_calibration()
+
+    def test_shared_fixtures_preserve_phase_overrides_and_detector_isolation(self):
+        # Old fixtures patch module-level phase functions / speeds. A mere
+        # re-export would leave them patching a now-unused variable.
+        original = picture(0, 0, 30).tobytes()
+        with patch(__name__ + ".SPEEDS", (11, 9, 13)):
+            self.assertNotEqual(picture(0, 0, 30).tobytes(), original)
+        with patch(__name__ + ".phases", return_value=(0, 0, 0)):
+            self.assertEqual(picture(0, 0, 30).tobytes(), picture(0, 0, 0).tobytes())
+        first, second = type(self)(), type(self)()
+        detector = first.detector
+        detector.last = 90
+        detector.calibration["digits"].clear()
+        self.assertIs(first.detector, detector)
+        self.assertIsNot(second.detector, detector)
+        self.assertIsNone(second.detector.last)
+        self.assertEqual(set(second.detector.calibration["digits"]), set(range(10)))
+        self.assertIsNot(type(self).detector, type(self).detector)
 
     def execute(self,mode,count,*,fail_phase=None,skip=False):
         clock=FakeClock()
@@ -112,7 +118,7 @@ class ContinuousCollector(unittest.TestCase):
                 return status,path
             recorder.record=record
             try:
-                app.run_auto(source,self.detector,recorder,keys,mode=mode,count=count,
+                app.run_auto(source,type(self).detector,recorder,keys,mode=mode,count=count,
                              clock=clock,sleep=clock.sleep,log=logs.append)
             except Halt:
                 pass

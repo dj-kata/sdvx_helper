@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from tests import test_select_collection_continuous_driver as live
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import neighbor
 
 from tests import test_select_collection_r66_stationary as stationary
 from tools.select_collection_route import Halt, Point, Route

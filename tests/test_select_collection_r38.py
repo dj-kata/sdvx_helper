@@ -3,8 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from tests.test_select_collection_integration import FakeClock, Keys
-from tests.test_select_collection_r34 import add_adjacent, scene
+from tests.select_collection_test_support import FakeClock, Keys
+from tests.select_collection_test_support import add_adjacent, scene
 from tools import demo_select_propose as demo
 from tools import select_collection as app
 from tools import select_collection_capture as cap

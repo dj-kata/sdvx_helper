@@ -58,7 +58,7 @@ class DepartedContour(unittest.TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from tests.test_select_collection_quality import DetailRefinementTests, low
-        from tests.test_select_collection_integration import FakeClock, Keys
+        from tests.select_collection_test_support import FakeClock, Keys
         from tools import select_collection as app, select_collection_capture as cap
         from tools.select_collection_route import Halt
         DetailRefinementTests.setUpClass()

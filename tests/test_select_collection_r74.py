@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tests.test_select_collection_integration import FakeClock
+from tests.select_collection_test_support import FakeClock
 from tools import select_collection as app
 
 

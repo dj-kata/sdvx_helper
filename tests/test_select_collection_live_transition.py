@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 
 from tests import test_select_collection_continuous_driver as live
 from tests import test_select_collection_r40_receipt as receipts
-from tests.test_select_collection_integration import FakeClock, Keys
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import FakeClock, Keys
+from tests.select_collection_test_support import neighbor
 from tests.test_select_collection_r47 import chart
 from tools import select_collection as app
 from tools import select_collection_capture as cap

@@ -5,7 +5,7 @@ import unittest
 from PIL import Image
 
 from tests import test_select_collection_live_transition as live
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import neighbor
 from tests.test_select_collection_r47 import chart
 from tests.test_select_collection_title_coherence import copy_pane
 from tools import demo_select_propose as demo, select_collection_capture as cap

@@ -7,8 +7,8 @@ import unittest
 from tests import test_select_collection_continuous_driver as live
 from tests import test_select_collection_r73_horizontal as intervals
 from tests import test_select_collection_r33 as variant
-from tests.test_select_collection_r34 import scene
-from tests.test_select_collection_r40 import neighbor
+from tests.select_collection_test_support import scene
+from tests.select_collection_test_support import neighbor
 from tests.test_select_collection_tracked_route import Track
 from tools.select_collection_route import Halt, Point, Route
 

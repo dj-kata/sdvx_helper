@@ -7,7 +7,7 @@ from PIL import Image
 
 from tests import test_select_collection_quality as quality
 from tests.test_select_collection_frame_glow import glow
-from tests.test_select_collection_marquee import text
+from tests.select_collection_test_support import text
 from tools.select_propose_image import DIGIT_X, DIGIT_WIDTH
 from tools.select_collection_route import Point, Route, Halt
 from tools.select_collection_capture import (
