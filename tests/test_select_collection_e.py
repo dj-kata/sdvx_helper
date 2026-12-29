@@ -4,6 +4,7 @@ All scenes are generated. The acquisition clock, sender generation and sequence
 are separate from pixels; repeating a cached identity never adds stability.
 """
 from pathlib import Path
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -163,6 +164,36 @@ class MethodETests(unittest.TestCase):
                      dict(generation=1,sequence=2,at=.60,now=.60)):
             e=self.method(self.nov,'RIGHT');e.observe(self.adv,generation=1,sequence=1,at=.16,now=.16)
             e.observe(self.adv,**args);self.assertIsNotNone(e.finish()['first_failure'])
+
+    def test_record_only_suffix_does_not_change_ad_report(self):
+        from types import SimpleNamespace
+        from tools.select_collection import Sample
+        from tools.select_collection_route import Point
+        from tools.select_collection_shadow_replay import ComparisonSession
+        def run(extended):
+            d=cap.Detector(self.cal);ob=d.observe(self.before)
+            witness=SimpleNamespace(key='DOWN',generation=1,sequence=0,at=0.,
+                                    source=replace(Point.from_observation(ob),row_stable=True),source_panes=None)
+            s=ComparisonSession(d,None);s.start_passive(witness,'RIGHT',ob);s.passive_start=0.
+            s.set_source_pixels(self.before,ob.geometry)
+            shifted=move_strip(self.after,3)
+            for i,im in enumerate((self.before,shifted),1):
+                sm=Sample(im,1,i,i*.16,sender_new=True);s.poll(sm,sm.at);s.observe(sm,d.observe(im),sm.at)
+            if extended:
+                for i in range(3,6):
+                    sm=Sample(self.after,1,i,i*.16,sender_new=True)
+                    s.observe_passive_record_only(sm,None,sm.at)
+                s.passive_recorded_until=.8;s.passive_record_stop_reason='recording_deadline'
+            return s.finish(lambda *_:None,'passive row contradiction',observed_until=.32)
+        prefix,extended=run(False),run(True)
+        for name in ('profiles','frames','local_counts','observation_count','observed_until','stopped_at','first_failure'):
+            self.assertEqual(prefix[name],extended[name],name)
+        self.assertFalse(prefix['method_e']['profiles']['E1500_300']['movement_confirmed'])
+        e=extended['method_e'];self.assertEqual(e['record_only_retained'],3)
+        self.assertTrue(e['profiles']['E1500_300']['movement_confirmed'],e)
+        self.assertIsNone(e['profiles']['E1500_300']['capture_possible_at'])
+        self.assertEqual(e['recorded_until'],.8)
+        self.assertIsNotNone(e['frames'][0]['right_vs_source'])
 
     def test_badge_reference_outside_and_readable_conflict_separate(self):
         from tools.select_propose_image import _right_feature
