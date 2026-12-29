@@ -574,7 +574,7 @@ def comparison_safe(comparison, method, *args):
     try:
         return getattr(comparison,method)(*args)
     except Exception:
-        comparison.gap = True
+        comparison.mark_gap("comparison_instrumentation_failed",None)
         comparison.archive_reason = "comparison_instrumentation_failed"
         return None
 

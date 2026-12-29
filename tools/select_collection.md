@@ -643,3 +643,11 @@ READY→F8を押して離す。受動は手動↓1回、目視結果（0/1/2行�
 単発はD=↓、A=NOV→ADVの→を最大1回。不一致や異常はF9、再送・逆補正なし。
 試行のSHA/tree、目視、実保存数と比較候補を別記し、
 `$run.log`、collection-progress、movement-frames.zip（存在時）を手元に保全する。
+
+公開の生成試験は `python -B -m unittest tests.test_select_collection_shadow`（モデルと局所
+画像判定）、`python -B -m tests.test_select_collection_shadow_timing --benchmark`（実
+`run_auto`＋偽時計/偽キー）、`--save-benchmark`（認識と保存負荷を注入）で比較できる。
+モデルの集計JSONは `python -B -c "from tests.test_select_collection_shadow import benchmark; import json; print(json.dumps(benchmark()))"`。
+モデルでは厳格判定の合成済み事実を入力するため全経路試験とは区別する。
+Bの従来fallbackは到着候補の期限を超えても別の既存根拠で撮影相当を認める場合がある。
+そのため期限内候補数と厳格仮撮影数の分母・意味は別に報告する。

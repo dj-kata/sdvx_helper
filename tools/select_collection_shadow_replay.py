@@ -23,8 +23,11 @@ def successful_release(receipt, pre=None):
         return None
     press = receipt.get("press") or {}
     releases = receipt.get("release_attempts") or ()
-    if (receipt.get("status") != "completed" or press.get("status") != "accepted" or len(releases) != 1
-            or releases[0].get("status") != "accepted"):
+    if (receipt.get("status") != "completed" or receipt.get("error") is not None
+            or press.get("status") != "accepted" or press.get("attempted") is not True
+            or press.get("error") is not None or len(releases) != 1
+            or releases[0].get("status") != "accepted" or releases[0].get("attempted") is not True
+            or releases[0].get("error") is not None):
         return None
     times = (receipt.get("started_at"), press.get("at"), press.get("completed_at"),
              releases[0].get("at"), releases[0].get("completed_at"))
@@ -284,6 +287,7 @@ class ComparisonSession:
         self.last_token = None
         self.active = False
         self.gap = False
+        self.first_gap = None
         self.actual = {}
         self.run_id = None
 
@@ -319,13 +323,18 @@ class ComparisonSession:
         self.actual = {"saved_before": 0, "duplicates_before": 0,
                        "request_count": 0, "adapter_called": False, "api_receipt": None}
 
+    def mark_gap(self, reason, at):
+        self.gap = True
+        if self.first_gap is None:
+            self.first_gap = dict(reason=reason,at=at if type(at) in (int,float) and isfinite(at) else None)
+
     def poll(self, sample, now):
         if not self.active:
             return
         self.polls += 1
         if sample is None or not sample.sender_new:
             self.missing += 1
-            self.gap = True
+            self.mark_gap("publication_missing_or_unconfirmed",now)
             return
         token = sample.generation,sample.sequence,sample.at
         if token == self.last_token:
@@ -334,14 +343,14 @@ class ComparisonSession:
         self.last_token = token
         if len(self.frames) >= MAX_FRAMES:
             self.dropped += 1
-            self.gap = True
+            self.mark_gap("record_count_limit",now)
             return
         image = sample.image
         # Raw RGB/L/RGBA pixels retained only in bounded process memory.
         n = image.width*image.height*max(4,len(image.getbands()))
         if self.pixels_bytes+n > MAX_PIXELS_BYTES:
             self.dropped += 1
-            self.gap = True
+            self.mark_gap("record_memory_limit",now)
             return
         t=perf_counter()
         try:
@@ -349,7 +358,7 @@ class ComparisonSession:
             self.frames.append(Acquisition(replace(sample,image=pixels),now,pixels,gap_verified=not self.gap))
             self.pixels_bytes += n
         except Exception:
-            self.gap = True
+            self.mark_gap("comparison_copy_failed",now)
             self.archive_reason = "comparison_copy_failed"
         self.copy_seconds += perf_counter()-t
 
@@ -453,7 +462,7 @@ class ComparisonSession:
                        for name,proof in proofs.items()}))
             except Exception:
                 self.archive_reason="comparison_analysis_failed"
-                self.gap=True
+                self.mark_gap("comparison_analysis_failed",entry.now)
                 break
         actual=dict(self.actual)
         actual["stop_reason"] = actual.get("stop_reason",reason)
@@ -469,7 +478,11 @@ class ComparisonSession:
                 would_return_no_save=replay.returned,
                 strict_row_outcome=replay.walk.route.adjacency_outcome)
         interrupted=any(x in str(reason).lower() for x in (
-            "f9 stop","focus","ctrl+c","disconnect","generation changed","regressed","sender","save failed"))
+            "f9 stop","focus","ctrl+c","disconnect","generation changed","regressed","sender",
+            "save failed","save did not confirm","cached source","cached acquisition",
+            "acquisition identity","input geometry changed","capture sequence",
+            "arrow or modifier","release failed","press rejected","checkpoint backlog",
+            "write failed"))
         if self.gap or self.archive_reason or interrupted:
             for name,profile in summary["profiles"].items():
                 if name!="A":
@@ -481,7 +494,8 @@ class ComparisonSession:
                            dropped=self.dropped,retained=len(self.frames),bytes=self.pixels_bytes,
                            snapshot_ms=self.snapshot_seconds*1000,copy_ms=self.copy_seconds*1000,
                            analysis_ms=(perf_counter()-t)*1000,
-                           observation_incomplete=bool(self.gap or self.archive_reason)),
+                           observation_incomplete=bool(self.gap or self.archive_reason),
+                           first_gap=self.first_gap),
                        actual_policy="unchanged", comparison_only=True,frames=records)
         log("[MOVE_COMPARE] " + __import__("json").dumps(summary,ensure_ascii=False,allow_nan=False))
         self.frames.clear()

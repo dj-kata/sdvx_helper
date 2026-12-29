@@ -64,11 +64,11 @@ class DelayedKeys(f.Keys):
         up=self.clock()
         self.source.release=up
         self.last_tap_receipt=dict(status="completed",key=key,started_at=start,
-            press=dict(status="accepted",at=press,completed_at=press),
-            release_attempts=[dict(status="accepted",at=up,completed_at=up)])
+            press=dict(status="accepted",attempted=True,at=press,completed_at=press),
+            release_attempts=[dict(status="accepted",attempted=True,at=up,completed_at=up)])
 
 
-def run_case(root, calibration, *, pre_cost, delay, kind, compare=True, recognize_cost=0):
+def run_case(root, calibration, *, pre_cost, delay, kind, compare=True, recognize_cost=0, save_cost=0):
     clock=f.FakeClock()
     source=DelayedSource(clock,kind,delay)
     win=DelayedKeys(source,clock,pre_cost)
@@ -82,7 +82,12 @@ def run_case(root, calibration, *, pre_cost, delay, kind, compare=True, recogniz
     # pre-existing ordinary recognition path; no private timing claims.
     det=Detector(calibration) if recognize_cost else cap.Detector(calibration)
     with cap.Catalog(root) as catalog:
-        rec=Recorder(catalog,"down","mock",log=lambda *_:None)
+        class LoadedRecorder(Recorder):
+            def record(self,*args,**kwargs):
+                result=super().record(*args,**kwargs)
+                clock.sleep(save_cost)
+                return result
+        rec=LoadedRecorder(catalog,"down","mock",log=lambda *_:None)
         try:
             run_auto(source,det,rec,win,mode="down",count=2,diagnose_one=True,
                      clock=clock,sleep=clock.sleep,log=logs.append,compare_movement=compare)
@@ -102,7 +107,7 @@ def run_case(root, calibration, *, pre_cost, delay, kind, compare=True, recogniz
     return after,reports[0] if reports else None,metric
 
 
-def benchmark():
+def benchmark(*, save_cost=0., loads=(0.,.05), select=None):
     rows=[]
     with TemporaryDirectory() as td:
         root=Path(td)
@@ -116,13 +121,15 @@ def benchmark():
                ("early_rows",.05,.125,"early_rows",True),
                ("candidate_1000",.05,.65,"normal",True),
                ("candidate_1500",.05,1.2,"normal",True))
-        for load in (0.,.05):
+        for load in loads:
             for label,pre,delay,kind,truth in cases:
+                if select is not None and label not in select:
+                    continue
                 stem=f"{label}-{load}"
                 off,_,off_poll=run_case(root/(stem+"-off"),calibration,pre_cost=pre,delay=delay,
-                                  kind=kind,compare=False,recognize_cost=load)
+                                  kind=kind,compare=False,recognize_cost=load,save_cost=save_cost)
                 on,report,on_poll=run_case(root/(stem+"-on"),calibration,pre_cost=pre,delay=delay,
-                                  kind=kind,compare=True,recognize_cost=load)
+                                  kind=kind,compare=True,recognize_cost=load,save_cost=save_cost)
                 assert off==on,(label,load,off,on)
                 assert len(on[0])<=1
                 assert report is not None,(label,load)
@@ -143,7 +150,7 @@ def benchmark():
                           "candidate_at":value.get("candidate_at"),
                           "detail_ready_at":value.get("detail_ready_at"),
                           "capture_at":value.get("capture_possible_at")}
-                rows.append(dict(label=label,recognize_cost_ms=load*1000,truth=truth,
+                rows.append(dict(label=label,recognize_cost_ms=load*1000,save_cost_ms=save_cost*1000,truth=truth,
                     actual=on,actual_equivalent=True,profiles=profiles,off_poll=off_poll,on_poll=on_poll,
                     t_pre=report.get("t_pre"),t_up=report.get("t_up"),
                     local_first=report.get("first_local_change_at"),
@@ -194,6 +201,13 @@ class ComparisonTiming(unittest.TestCase):
             self.assertEqual(r["profiles"]["A"]["request_count"],0)
             self.assertTrue(all(v.get("capture_possible_at") is None for k,v in r["profiles"].items() if k!="A"))
 
+    def test_save_load_preserves_actual_outcome(self):
+        rows=benchmark(save_cost=.12,loads=(.05,),select={"early_rows"})
+        self.assertEqual(len(rows),1)
+        self.assertTrue(rows[0]["actual_equivalent"])
+        self.assertEqual(rows[0]["save_cost_ms"],120)
+        self.assertEqual(len(rows[0]["actual"][0]),1)
+
     def test_no_candidate_on_unknown(self):
         with TemporaryDirectory() as td:
             root=Path(td)
@@ -206,7 +220,9 @@ class ComparisonTiming(unittest.TestCase):
 
 if __name__=="__main__":
     import sys
-    if "--benchmark" in sys.argv:
+    if "--save-benchmark" in sys.argv:
+        print(json.dumps(benchmark(save_cost=.12,loads=(.05,),select={"clean","d1_time","early_rows"}),ensure_ascii=False,indent=2))
+    elif "--benchmark" in sys.argv:
         print(json.dumps(benchmark(),ensure_ascii=False,indent=2))
     else:
         unittest.main()

@@ -22,8 +22,8 @@ class ReceiptKeys(fixtures.Keys):
         super().tap(key)
         self.clock.sleep(.012)
         self.last_tap_receipt={"status":"completed","key":key,"started_at":start,
-            "press":{"status":"accepted","at":start,"completed_at":start},
-            "release_attempts":[{"status":"accepted","at":self.clock(),"completed_at":self.clock()}]}
+            "press":{"status":"accepted","attempted":True,"at":start,"completed_at":start},
+            "release_attempts":[{"status":"accepted","attempted":True,"at":self.clock(),"completed_at":self.clock()}]}
 
 
 class ComparisonDriver(unittest.TestCase):
@@ -83,6 +83,13 @@ class ComparisonDriver(unittest.TestCase):
         self.assertEqual(reports[0]["profiles"]["A"]["saved"],2)
 
     def test_bad_receipt_no_success(self):
+        normal={"status":"completed","started_at":1.0,
+                "press":{"attempted":True,"status":"accepted","at":1.0,"completed_at":1.001},
+                "release_attempts":[{"attempted":True,"status":"accepted","at":1.012,"completed_at":1.013}]}
+        self.assertEqual(successful_release(normal,1.0),1.013)
+        self.assertIsNone(successful_release(normal,1.1))
+        self.assertIsNone(successful_release({**normal,"press":{**normal["press"],"attempted":False}}))
+        self.assertIsNone(successful_release({**normal,"release_attempts":[{**normal["release_attempts"][0],"at":.99}]}))
         self.assertIsNone(successful_release({"status":"stopped","press":{"status":"accepted",
             "completed_at":1.0},"release_attempts":[{"status":"accepted","completed_at":1.01}]}))
         self.assertIsNone(successful_release({"status":"completed","press":{"status":"accepted",
@@ -129,6 +136,7 @@ class ComparisonDriver(unittest.TestCase):
             after,reports,_=self.run_once(True)
         self.assertEqual(before,after)
         self.assertGreater(reports[0]["buffer"]["dropped"],0)
+        self.assertEqual(reports[0]["buffer"]["first_gap"]["reason"],"record_count_limit")
         self.assertTrue(all(v.get("capture_possible_at") is None for k,v in reports[0]["profiles"].items() if k!="A"))
 
     def test_reject_comparison_in_normal_walk(self):
