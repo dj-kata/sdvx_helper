@@ -21,6 +21,7 @@ FILTERS = (
     ("保留", "review"), ("無効", "invalid"), ("矛盾", "conflict"),
     ("近似・競合", "near"), ("既知例外", "exception"), ("未登録", "unregistered"),
     ("直接", "direct"), ("推定", "inferred"), ("訂正済み", "corrected"),
+    ("撮影のみ（全件）", "capture_only"), ("撮影のみ・未紐付け", "manual_unlinked"),
 )
 
 
@@ -37,6 +38,26 @@ def capture_order(rows, session=None):
         slot = effective_slot(session, row) if session is not None else row.get("slot")
         return (SLOTS.index(slot) if slot in SLOTS else len(SLOTS), row["source"])
     return sorted(rows, key=order)
+
+
+def manual_capture_order(rows):
+    return sorted((r for r in rows if r.get("capture_only")),
+                  key=lambda r: (r.get("capture_provenance", {}).get("capture_order", 0),
+                                 r.get("capture_provenance", {}).get("captured_at", ""),
+                                 r["source"]))
+
+
+def chart_assignment_context(session, key):
+    """Current confirmed captures vs actual existing slots, not inferred art."""
+    chart = session.inputs.charts.get(key)
+    if chart is None:
+        return "譜面未確定"
+    slots = {c["slot"]: k for k, c in session.inputs.charts.items() if c["song"] == chart["song"]}
+    approved = {d["key"] for d in session.decisions.values() if d["status"] == "approved"
+                and d.get("stable_normal") is True and not d.get("recheck")}
+    return " / ".join(slot_label(slot) + ": " + (
+        "譜面なし" if slot not in slots else "個別・通常承認済み"
+        if slots[slot] in approved else "未確定") for slot in SLOTS)
 
 
 def effective_slot(session, row):
@@ -163,7 +184,9 @@ def group_label(rows, session):
         labels.add(label)
     warning_rows = sum(bool(session.warnings(row["source"])) for row in rows)
     badges = sum(row.get("right_check", {}).get("visual_review_required") is True for row in rows)
+    manual = sum(bool(row.get("capture_only")) for row in rows)
     return ((" / ".join(sorted(labels)) or "曲未確定") + f" — 撮影{len(rows)}件、警告{warning_rows}件"
+            + (f"、撮影のみ{manual}件" if manual else "")
             + (f"、右欄要目視{badges}件" if badges else ""))
 
 
@@ -192,6 +215,9 @@ def review_detail_text(row, decision, warnings, charts, master=None):
                          else portal_display(title) if isinstance(title, str) else "未割当")]
     if proposal in charts:
         out.append("譜面キー: " + proposal)
+    if row.get("capture_only"):
+        out.append("撮影のみ・個別紐付け専用。候補は検索補助であり、未確認の曲・枠は未確定。")
+        out.append("撮影順・取得元・理由: " + json.dumps(row.get("capture_provenance"), ensure_ascii=False))
     out.append("候補:")
     for candidate in row.get("candidates") or ():
         key = candidate.get("key")
@@ -250,6 +276,8 @@ def image_bytes(inputs, row, name):
         raise ValueError("画像なし")
     # Source names are validated by the session. Recheck the path at display
     # time as well: never follow a symlink/junction to another location.
+    if row.get("capture_only"):
+        return approval_images(inputs, row)[name]
     path = _capture_folder(inputs, row) / name
     payload = read_bytes(path, MAX_PNG_BYTES)
     decode_png(payload, SIZES[name])
@@ -263,6 +291,14 @@ def approval_images(inputs, row):
     The core still revalidates ALL inputs immediately before export.
     """
     folder = _capture_folder(inputs, row)
+    if row.get("capture_only"):
+        from tools.select_propose import manual_record, manual_digest
+        _, _, images, meta_bytes = manual_record(folder)
+        if (manual_digest(images, meta_bytes) != row.get("digest")
+                or sha256(meta_bytes).hexdigest() != row.get("meta_sha256")
+                or set(images) != set(SIZES)):
+            raise ValueError("撮影のみ原本・証拠の変更。仮提案を再生成してください")
+        return images
     images = {}
     def named_bytes():
         for path in sorted(folder.glob("*.png")):
@@ -454,7 +490,8 @@ def run_ui(session):
             self.key = self.keys[row] if 0 <= row < len(self.keys) else None
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.key is not None)
             if self.key:
-                self.info.setText(describe(self.key, identity=True))
+                self.info.setText(describe(self.key, identity=True) + "\n" +
+                                  chart_assignment_context(session, self.key))
                 self.info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         def accept_selected(self):
@@ -531,6 +568,10 @@ def run_ui(session):
             next_button = QPushButton("次の未処理 (Ctrl+N)")
             next_button.clicked.connect(self.next_unprocessed)
             controls.addWidget(next_button)
+            for caption, delta in (("前の撮影のみ", -1), ("次の撮影のみ", 1)):
+                button = QPushButton(caption)
+                button.clicked.connect(lambda _=False, d=delta: self.move_manual(d))
+                controls.addWidget(button)
             root_layout.addLayout(controls)
 
             splitter = QSplitter()
@@ -670,7 +711,10 @@ def run_ui(session):
             badges = [r for r in rows if r.get("right_check", {}).get("visual_review_required") is True]
             priority = {r["source"] for r in review + badges}
             priority_groups = {r.get("group_id") or r["source"] for r in rows if r["source"] in priority}
-            self.summary.setText(f"全撮影 {len(rows)} / 保留・無効 {len(review)} / 右欄要目視 {len(badges)} / "
+            manual = [r for r in rows if r.get("capture_only")]
+            unresolved = sum(session.decisions.get(r["source"], {}).get("status") not in
+                             {"approved", "rejected", "reshoot"} for r in manual)
+            self.summary.setText(f"全撮影 {len(rows)} / 撮影のみ {len(manual)}（残 {unresolved}） / 保留・無効 {len(review)} / 右欄要目視 {len(badges)} / "
                                  f"重複なし要確認 {len(priority)}件・元提案{len(priority_groups)}グループ / "
                                  f"現在表示 {sum(map(len, self.groups.values()))}件・{len(self.groups)}グループ / "
                                  f"マスタ {len(session.inputs.master['titles'])}曲・{len(session.inputs.charts)}譜面")
@@ -691,8 +735,12 @@ def run_ui(session):
                 for i, row in enumerate(self.group_rows):
                     source = row["source"]
                     check = QTableWidgetItem()
-                    check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-                    check.setCheckState(Qt.CheckState.Unchecked)
+                    if row.get("capture_only"):
+                        check.setFlags(Qt.ItemFlag.NoItemFlags)
+                        check.setText("個別")
+                    else:
+                        check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                        check.setCheckState(Qt.CheckState.Unchecked)
                     self.captures.setItem(i, 0, check)
                     decision = session.decisions.get(source, {})
                     fields = [f"{slot_label(effective_slot(session, row))} / {source}",
@@ -744,7 +792,10 @@ def run_ui(session):
         def check_item(self, item):
             if self.refreshing or self.query_timer.isActive() or item.column() != 0 or item.row() >= len(self.group_rows):
                 return
-            source = self.group_rows[item.row()]["source"]
+            row = self.group_rows[item.row()]
+            if row.get("capture_only"):
+                return
+            source = row["source"]
             if item.checkState() == Qt.CheckState.Checked:
                 self.checked.add(source)
             else:
@@ -842,6 +893,23 @@ def run_ui(session):
             if 0 <= next_row < len(self.group_rows):
                 self.captures.setCurrentCell(next_row, 1)
 
+        def move_manual(self, delta):
+            visible = [r for group in self.groups.values() for r in group]
+            ordered = manual_capture_order(visible)
+            if not ordered:
+                self.status.setText("表示範囲に撮影のみの素材がありません。")
+                return
+            current = self.row["source"] if self.row else None
+            index = next((i for i, r in enumerate(ordered) if r["source"] == current),
+                         -1 if delta > 0 else len(ordered)) + delta
+            if not 0 <= index < len(ordered):
+                self.status.setText("撮影順の端です。")
+                return
+            source = ordered[index]["source"]
+            group = next(g for g in self.group_ids if any(r["source"] == source for r in self.groups[g]))
+            self.group_list.setCurrentRow(self.group_ids.index(group))
+            self.select_group(self.group_ids.index(group), source)
+
         def next_unprocessed(self):
             current = self.row["source"] if self.row else None
             ordered = [(g, i, r["source"]) for g in self.group_ids
@@ -893,18 +961,28 @@ def run_ui(session):
                 return
             body = ("撮影: " + source + "\n元提案: " + describe(self.row.get("proposal_key"), identity=True) +
                     "\n承認先: " + describe(key, identity=True) +
+                    "\n既対応・不足枠: " + chart_assignment_context(session, key) +
                     "\n警告: " + " / ".join(session.warnings(source)) +
                     "\nこの撮影だけ通常承認します。競合や既知例外など解決できない警告が残る場合は中止します。")
+            manual_only = bool(self.row.get("capture_only"))
             try:
-                accepted = confirmation(self, "個別の通常承認", body,
-                    checkbox="画像・左右曲名・アーティスト・曲・実在枠・レベルを目視確認し、安定した通常画像だと判断した",
+                accepted = confirmation(self, "撮影のみの個別紐付け" if manual_only else "個別の通常承認", body,
+                    checkbox=("確認可能な文字断片・原寸画像・実在枠・全レベル列・警告と自分の紐付け根拠を確認し、この撮影だけを確定する"
+                              if manual_only else "画像・左右曲名・アーティスト・曲・実在枠・レベルを目視確認し、安定した通常画像だと判断した"),
                     comparison_rows=[(self.row, key)])
             except (OSError, ValueError) as exc:
                 error(self, exc)
                 return
             if accepted:
+                reason = "個別に画像・曲・譜面・警告を目視確認"
+                if manual_only:
+                    from PySide6.QtWidgets import QInputDialog
+                    reason, ok = QInputDialog.getText(self, "個別紐付けの根拠", "この曲・譜面に紐付けた根拠を入力してください")
+                    if not ok or not reason.strip():
+                        self.status.setText("根拠が未入力のため承認していません。")
+                        return
                 self.apply_decision(source, key, "approved", stable_normal=True, manual=True,
-                                    reason="個別に画像・曲・譜面・警告を目視確認")
+                                    reason=reason)
 
         def mark(self, status):
             if self.query_timer.isActive():

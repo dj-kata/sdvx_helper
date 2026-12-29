@@ -34,10 +34,19 @@ def _manifest(root):
             continue
         proposal.require(folder.is_dir(), "non-ordinary capture")
         files = []
-        for path in sorted((*folder.glob("*.png"), folder / "meta.json")):
+        if proposal.is_manual_path(folder, root):
+            # Keep the complete manual record, including invalid extra
+            # ordinary files, so freezing cannot turn invalid into valid.
+            paths = sorted(folder.iterdir())
+            proposal.require(all(path.is_file() for path in paths),
+                             "invalid manual capture structure")
+        else:
+            paths = sorted((*folder.glob("*.png"), folder / "meta.json",
+                            folder / proposal.MANUAL_META))
+        for path in paths:
             if not path.exists():
                 continue
-            limit = proposal.MAX_JSON_BYTES if path.name == "meta.json" else proposal.MAX_PNG_BYTES
+            limit = proposal.MAX_JSON_BYTES if path.suffix == ".json" else proposal.MAX_PNG_BYTES
             data = proposal.read_bytes(path, limit)
             files.append({"name": path.name, "sha256": _fingerprint(data)})
         rows.append({"source": source, "type": "directory", "files": files})
@@ -59,7 +68,7 @@ def _copy(root, snapshot, manifest):
             dest.mkdir(parents=True, exist_ok=True)
             proposal.safe_path(dest)
             for f in row["files"]:
-                limit = proposal.MAX_JSON_BYTES if f["name"] == "meta.json" else proposal.MAX_PNG_BYTES
+                limit = proposal.MAX_JSON_BYTES if f["name"].endswith(".json") else proposal.MAX_PNG_BYTES
                 data = proposal.read_bytes(src / f["name"], limit)
                 proposal.require(_fingerprint(data) == f["sha256"], "capture changed during snapshot")
                 with (dest / f["name"]).open("xb") as out:

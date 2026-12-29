@@ -487,9 +487,14 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
                    evidence=[], evidence_count=0, exception_matches=[], conflict_sources=[],
                    addon_checked=addon is not None)
         digest = row.get("digest")
-        row["duplicate_of"] = duplicate.get(digest) if digest is not None else None
+        # Pending manual images never provide ordinary proposal evidence.
+        # Deduplicate only exact PNG sets (not their metadata); keep this
+        # separate from the normal capture namespace and preserve row identity.
+        identity = (("manual", row.get("capture_provenance", {}).get("png_digest"))
+                    if row.get("capture_only") and digest is not None else digest)
+        row["duplicate_of"] = duplicate.get(identity) if digest is not None else None
         if digest is not None:
-            duplicate.setdefault(digest, row["source"])
+            duplicate.setdefault(identity, row["source"])
         slot, observed = row.get("slot"), _hash_number(row.get("hash8"), 16)
         cache_key = slot, observed
         if cache_key not in rank_cache:
@@ -511,6 +516,9 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
             _add(rows, [i], "selected_level_blank")
         if _feature_data(row.get("features")) is None:
             _add(rows, [i], "title_unavailable")
+        if row.get("capture_only"):
+            _add(rows, [i], "manual_link_required")
+            continue
         if row.get("invalid") or row["reasons"]:
             continue
         eligible.add(i)

@@ -47,7 +47,13 @@ def _decision_files(inputs, exported):
     for source, d in exported.items():
         require(source in rows and isinstance(d, dict), "unknown export source")
         r = rows[source]
-        require(set(d) <= {"digest", "key", "status", "stable_normal"}
+        allowed = {"digest", "key", "status", "stable_normal"}
+        if r.get("capture_only"):
+            allowed |= {"capture_only", "manual", "reason"}
+            require(d.get("status") == "approved" and d.get("capture_only") is True
+                    and d.get("manual") is True and isinstance(d.get("reason"), str)
+                    and d["reason"].strip(), "manual link is not individually approved")
+        require(set(d) <= allowed
                 and d["key"] in inputs.charts
                 and d["digest"] is not None and d["digest"] == r["digest"],
                 "exported decision/source mismatch")
@@ -124,7 +130,7 @@ def _verify_registration(inputs, decisions, exported, registration):
             hashes = set()
             for source, digest in sources.items():
                 r = rows[source]
-                require(digest is not None and r["digest"] == digest
+                require(not r.get("capture_only") and digest is not None and r["digest"] == digest
                         and r["status"] != "invalid" and not r.get("invalid")
                         and valid_hash(r.get("hash16")), "invalid exception evidence")
                 hashes.add(r["hash16"])
@@ -151,7 +157,7 @@ def _verify_registration(inputs, decisions, exported, registration):
             # so use its actual read-only scan for these rows (including errors
             # that precede transition). Never infer PR1's verdict from hash16.
             folder = safe_path(inputs.root / source)
-            require(folder.is_dir() and r["digest"] is not None,
+            require(r.get("capture_only") or (folder.is_dir() and r["digest"] is not None),
                     "unreadable registration capture")
             expected = scan_capture(folder, inputs.root)
             require(expected["digest"] == r["digest"]
@@ -293,13 +299,17 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
             source for source, d in decisions.items()
             if d.get("key") is not None and d["status"] != "reshoot"
             and source in source_rows and source_rows[source].get("digest") is not None
+            and (not source_rows[source].get("capture_only") or d["status"] == "approved")
         }
         require(set(exported) == expected_sources, "export is missing or has extra decision rows")
         for source, d in exported.items():
             current = decisions.get(source, {})
             require(current.get("key") == d["key"] and current.get("status") == d["status"]
                     and (d["status"] != "approved" or (current.get("stable_normal") is True
-                         and not current.get("recheck"))), "export no longer matches current decisions")
+                         and not current.get("recheck")))
+                    and (not source_rows[source].get("capture_only") or (
+                        current.get("manual") is True and current.get("reason") == d.get("reason"))),
+                    "export no longer matches current decisions")
     if registration is not None:
         try:
             # Explicit verification only; UI filters/search must reuse a
@@ -354,6 +364,7 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
         for key, c in inputs.charts.items()
     }
     unassigned = []
+    manual_counts = Counter()
     seen = set()
     observed_by_song = defaultdict(lambda: defaultdict(set))
     for r in inputs.rows:
@@ -361,6 +372,18 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
         require(source not in seen, "duplicate capture source")
         seen.add(source)
         d = decisions.get(source, {})
+        if r.get("capture_only"):
+            status = d.get("status", "pending")
+            if r.get("invalid") or r["status"] == "invalid":
+                status = "invalid"
+            elif status == "approved" and (d.get("manual") is not True or
+                    not d.get("stable_normal") or d.get("recheck")):
+                status = "pending"
+            manual_counts[status] += 1
+            if status != "approved":
+                unassigned.append({"source": source, "status": status,
+                                   "capture_only": True, "proposed_manual_key": d.get("key")})
+                continue
         proposal = r.get("proposal_key")
         if proposal is not None:
             charts[proposal]["proposal_count"] += 1
@@ -442,7 +465,7 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
     for c in charts.values():
         slots[c["slot"]].append(c)
         levels[f"{c['slot']}/{c['level']}"].append(c)
-    return {"schema": "select-jacket-ledger-v1", "registration_state": measured,
+    result = {"schema": "select-jacket-ledger-v1", "registration_state": measured,
             "registration_error": verification_error,
             "synthetic": bool(inputs.synthetic), "charts": charts,
             "unassigned": unassigned, "capture_count": len(seen),
@@ -451,6 +474,9 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
                 "slots": {slot: _counts(rows) for slot, rows in slots.items()},
                 "levels": {level: _counts(rows) for level, rows in levels.items()}},
             "registration_missing_keys": sorted(missing) if missing is not None else None}
+    if manual_counts:
+        result["capture_only_counts"] = dict(manual_counts)
+    return result
 
 
 def filter_missing(ledger, *, slot=None, level=None, reason=None, query="", master=None):
