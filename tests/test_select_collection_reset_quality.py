@@ -127,6 +127,36 @@ class ResetQuality(unittest.TestCase):
                     self.feed(self.final,8,1.53)
                 self.assertEqual(self.route.last.slot,0)
 
+    def test_common_prefix_and_same_art_do_not_cover_changed_suffix(self):
+        for index in (0,2):
+            with self.subTest(index=index):
+                self.setUp()
+                pane_width=TITLE_BOXES[index][1][2]-TITLE_BOXES[index][1][0]
+                first=self.changed_pane(self.coarse,index,pane_width-10,pane_width-8)
+                # The coarse legacy comparison allows this shared-prefix
+                # case, but the strict reset crop coverage must reject it.
+                self.assertTrue(self.saved.sig.same_song(first.sig))
+                self.arrived(first=first)
+                self.assertFalse(self.w.reset_quality_support)
+                with self.assertRaises(Halt):
+                    self.feed(self.final,8,1.53)
+
+    def test_readable_echo_art_change_cannot_be_redeemed(self):
+        ob=self.echo
+        parts=dict(ob.parts)
+        art=parts["jacket"].copy()
+        from tools.select_collection_capture import _RECAPTURE_CENTER
+        x,y,*_=_RECAPTURE_CENTER
+        value=art.getpixel((x+20,y+20))
+        art.putpixel((x+20,y+20),tuple(255-v for v in value))
+        parts["jacket"]=art
+        changed=replace(ob,parts=parts,sig=replace(Signature.make(parts),row=ob.sig.row))
+        self.feed(changed,6,1.12)
+        self.feed(self.coarse,7,1.28,origin=True)
+        self.assertFalse(self.w.reset_quality_support)
+        with self.assertRaises(Halt):
+            self.feed(self.final,8,1.53)
+
     def test_newly_exposed_echo_glyphs_cannot_be_redeemed(self):
         for index in (0,2):
             with self.subTest(index=index):
