@@ -391,6 +391,7 @@ class ComparisonSession:
         self.receipt = None
         self.first_source = None
         self.source_pixels = None
+        self.source_bytes = 0
         self.capture_region = None
         self.copy_seconds = 0.
         self.snapshot_seconds = 0.
@@ -458,6 +459,11 @@ class ComparisonSession:
         image = sample.image
         # Raw RGB/L/RGBA pixels retained only in bounded process memory.
         n = image.width*image.height*max(4,len(image.getbands()))
+        # Do not reduce the existing A-D recording budget for the optional
+        # E source ROIs. If their small memory reserve competes with a raw
+        # frame, drop only those E source pixels and retain the A-D frame.
+        if self.pixels_bytes+n+self.source_bytes > MAX_PIXELS_BYTES:
+            self.source_pixels=None;self.source_bytes=0
         if self.pixels_bytes+n > MAX_PIXELS_BYTES:
             self.dropped += 1
             self.mark_gap("record_memory_limit",now)
@@ -478,9 +484,14 @@ class ComparisonSession:
         geom=geometry or getattr(self.source,'geometry',None)
         if geom is not None:
             try:
-                self.source_pixels=source_rois(self.detector,apply_region(image,self.region),geom)
+                pixels=source_rois(self.detector,apply_region(image,self.region),geom)
+                n=sum(x.nbytes for x in pixels if x is not None)
+                if self.pixels_bytes+self.post_bytes+n <= MAX_PIXELS_BYTES:
+                    self.source_pixels=pixels;self.source_bytes=n
+                else:
+                    self.source_pixels=None;self.source_bytes=0
             except Exception:
-                self.source_pixels=None
+                self.source_pixels=None;self.source_bytes=0
 
     def observe_passive_record_only(self,sample,ob,now):
         """Explicit after-A-stop acquisition; never extends the A-D replay."""
@@ -501,7 +512,7 @@ class ComparisonSession:
             return
         image = sample.image
         n = image.width*image.height*max(4,len(image.getbands()))
-        if self.pixels_bytes+self.post_bytes+n > MAX_PIXELS_BYTES:
+        if self.pixels_bytes+self.post_bytes+self.source_bytes+n > MAX_PIXELS_BYTES:
             self.post_dropped += 1
             self.post_gap = True
             return
@@ -686,6 +697,7 @@ class ComparisonSession:
                             record_only_retained=len(self.post_frames),record_only_bytes=self.post_bytes,
                             record_only_missing=self.post_missing,record_only_dropped=self.post_dropped,
                             record_only_cached=self.post_cached,record_only_stop_reason=post_reason,
+                            source_roi_bytes=self.source_bytes,
                             recorded_until=getattr(self,'passive_recorded_until',None))
             summary['method_e']=e_result
         except Exception:
@@ -700,5 +712,5 @@ class ComparisonSession:
                            first_gap=self.first_gap),
                        actual_policy="unchanged", comparison_only=True,frames=records)
         log("[MOVE_COMPARE] " + __import__("json").dumps(summary,ensure_ascii=False,allow_nan=False))
-        self.frames.clear(); self.post_frames.clear(); self.source_pixels=None
+        self.frames.clear(); self.post_frames.clear(); self.source_pixels=None; self.source_bytes=0
         return summary
