@@ -160,6 +160,100 @@ class MethodETests(unittest.TestCase):
         self.assertEqual(result['first_failure']['reason'],'refinement_unverified')
         self.assertFalse(any(p['continue_candidate'] for p in result['profiles'].values()))
 
+    def test_quantized_bilinear_fit_requires_consistent_rgb_values(self):
+        from PIL import ImageFilter
+        from tools.select_collection_e import _sharpness
+        native=artwork(123).filter(ImageFilter.GaussianBlur(.9))
+        self.assertTrue(_sharpness(native)[0])
+        for size in (240,256,272):
+            with self.subTest(size=size):
+                accepted,detail=_sharpness(low(native,size))
+                self.assertFalse(accepted)
+                self.assertEqual(detail['bilinear_source_height'],size)
+
+    def test_readable_source_structure_cannot_be_redeemed(self):
+        before=neighbor(self.nov,self.b,174)
+        target=neighbor(self.adv,self.b,174)
+        levels=before.copy()
+        levels.paste(demo.levels_image((3,8,15,17),'nov'),cap.BOXES['levels'])
+        changed=neighbor(before,chart(1,0,829),174)
+        for image,reason in ((levels,'source_levels_changed'),(changed,'retained_neighbor_conflict')):
+            with self.subTest(reason=reason):
+                e=self.method(before,key='RIGHT')
+                for i,im in enumerate([before,image]+[target]*4,1):
+                    e.observe(im,generation=1,sequence=i,at=i*.15,now=i*.15,variant_approved=True)
+                result=e.finish()
+                self.assertEqual(result['first_failure']['sequence'],2)
+                self.assertEqual(result['first_failure']['reason'],reason)
+                for profile in result['profiles'].values():
+                    self.assertIsNone(profile['capture_possible_at'])
+                    self.assertFalse(profile['continue_candidate'])
+
+    def test_passive_normalization_matches_raw_readout(self):
+        from PIL import ImageOps
+        from tools.select_collection_e import PassivePixels
+        from tools.select_collection_shadow import local_evidence
+        from tools.select_collection_route import Point
+        for angle,flip,size in ((0,False,cap.SIZE),(90,True,(810,1440)),(180,False,(900,1600))):
+            with self.subTest(angle=angle,flip=flip):
+                def encode(im):
+                    out=im.resize(size)
+                    if angle:
+                        out=out.transpose(cap.TURN[360-angle])
+                    return ImageOps.flip(out) if flip else out
+                d=cap.Detector(self.cal,rotate=str(angle),flip_y=flip)
+                # Isolate normalization from digit OCR after rescaling.
+                source=cap.Detector(self.cal).observe(self.before)
+                geometry=d.observe(encode(self.before)).geometry
+                self.assertIsNotNone(geometry)
+                point=replace(Point.from_observation(source),geometry=geometry,row_stable=True)
+                raw=encode(move_strip(self.after,3))
+                frame=Image.new('RGB',(raw.width+20,raw.height+20))
+                frame.paste(raw,(10,10))
+                selected=cap.apply_region(frame,(10,10,*raw.size))
+                packed=PassivePixels.capture(d,selected,point.geometry)
+                self.assertEqual(local_evidence(d,raw,point,'DOWN').as_dict(),
+                                 local_evidence(d,packed,point,'DOWN').as_dict())
+                a,b=(inspect_frame(d,image,point.geometry) for image in (raw,packed))
+                self.assertEqual((a.kind,a.offset,a.boundaries),(b.kind,b.offset,b.boundaries))
+                for name in cap.BOXES:
+                    self.assertEqual(a.parts[name].tobytes(),b.parts[name].tobytes())
+
+    def test_passive_active_and_record_only_share_budget(self):
+        from types import SimpleNamespace
+        from tools.select_collection import Sample
+        from tools.select_collection_route import Point
+        from tools.select_collection_shadow_replay import ComparisonSession, MAX_PIXELS_BYTES
+        d=cap.Detector(self.cal)
+        ob=d.observe(self.before)
+        witness=SimpleNamespace(key='DOWN',generation=1,sequence=0,at=0.,
+                                source=replace(Point.from_observation(ob),row_stable=True),source_panes=None)
+        s=ComparisonSession(d,None)
+        s.start_passive(witness,'RIGHT',ob)
+        s.passive_start=0.
+        frame=self.after.copy()
+        for seq in range(1,102):
+            frame.putpixel((544,710),(seq,40,50))
+            sm=Sample(frame,1,seq,seq*.049,sender_new=True)
+            if seq<=85:
+                s.poll(sm,sm.at)
+                if seq==1:
+                    s.observe(sm,ob,sm.at)
+                    self.assertIsNone(s.frames[0].sample.image)
+                    self.assertIsNone(s.frames[0].observation.parts)
+                    self.assertIsNotNone(ob.parts)
+                if seq==85:
+                    s.observe_passive_record_only(sm,None,sm.at)
+            else:
+                s.observe_passive_record_only(sm,None,sm.at)
+        self.assertEqual((len(s.frames),len(s.post_frames),s.post_cached),(85,16,1))
+        self.assertLess(s.pixels_bytes+s.post_bytes,MAX_PIXELS_BYTES)
+        self.assertEqual(s.frames[0].image.restore().getpixel((544,710)),(1,40,50))
+        s.observe_passive_record_only(replace(sm,sequence=102,at=5.),None,5.)
+        self.assertTrue(s.post_gap)
+        self.assertEqual(s.post_dropped,1)
+        self.assertFalse(s.gap)
+
     def test_horizontal_tab_starts_quality_wait_and_refinement_new_window(self):
         normal=self.run_frames(self.nov,[self.adv]*5,key='RIGHT')
         p=normal['profiles']['E400_300'];self.assertTrue(p['movement_confirmed'],normal)

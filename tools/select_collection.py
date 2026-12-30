@@ -477,7 +477,9 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
             win._check_target()  # Allow a manual arrow without sampling it.
             sample = source.poll()
             now = clock()
-            if comparison is not None:
+            # Keep safety checks below even if this poll crossed the
+            # deadline. A publication outside the window is not evidence.
+            if comparison is not None and (sample is None or sample.at <= deadline):
                 comparison_safe(comparison, "poll", sample, now)
             win._check_target()
             guard(_sender_fresh(sample, now), "passive capture disconnected or stale")

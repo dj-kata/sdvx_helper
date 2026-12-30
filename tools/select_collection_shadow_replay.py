@@ -440,6 +440,33 @@ class ComparisonSession:
         if self.first_gap is None:
             self.first_gap = dict(reason=reason,at=at if type(at) in (int,float) and isfinite(at) else None)
 
+    def _retain_passive(self, sample, now, *, post=False, observation=None):
+        """One passive budget, separate A-active and E-only timelines."""
+        from tools.select_collection_e import MAX_TAIL, PassivePixels
+        if len(self.frames) + len(self.post_frames) >= MAX_TAIL:
+            return "record_count_limit"
+        try:
+            image = apply_region(sample.image, self.region)
+            pixels = PassivePixels.capture(self.detector, image, self.source.geometry)
+            n = sum(map(len, pixels.regions))
+            timeline = self.post_frames if post else self.frames
+            if timeline and pixels == timeline[-1].image:
+                pixels = timeline[-1].image
+                n = 0
+            if self.pixels_bytes + self.post_bytes + self.source_bytes + n > MAX_PIXELS_BYTES:
+                return "record_memory_limit"
+            timeline.append(Acquisition(replace(sample,image=None), now, pixels,
+                            observation=observation, processed_at=now if post else None,
+                            gap_verified=not (self.post_gap if post else self.gap)))
+            if post:
+                self.post_bytes += n
+                self.post_images += int(n > 0)
+            else:
+                self.pixels_bytes += n
+        except Exception:
+            return "comparison_copy_failed"
+        return None
+
     def poll(self, sample, now):
         if not self.active:
             return
@@ -453,6 +480,14 @@ class ComparisonSession:
             self.cached += 1
             return
         self.last_token = token
+        if self.passive:
+            t = perf_counter()
+            failure = self._retain_passive(sample, now)
+            self.copy_seconds += perf_counter()-t
+            if failure:
+                self.dropped += 1
+                self.mark_gap(failure,now)
+            return
         if len(self.frames) >= MAX_FRAMES:
             self.dropped += 1
             self.mark_gap("record_count_limit",now)
@@ -507,35 +542,16 @@ class ComparisonSession:
             self.post_cached += 1
             return
         self.post_token = token
-        from tools.select_collection_e import MAX_TAIL, PassivePixels
-        if len(self.post_frames) >= MAX_TAIL:
+        if self._retain_passive(sample, now, post=True, observation=ob):
             self.post_dropped += 1
             self.post_gap = True
-            return
-        try:
-            pixels = PassivePixels.capture(self.detector, apply_region(sample.image,self.region),
-                                           getattr(self.source,'geometry',None))
-            n = sum(map(len, pixels.regions))
-            if self.post_frames and pixels == self.post_frames[-1].image:
-                pixels = self.post_frames[-1].image
-                n = 0
-            if self.pixels_bytes+self.post_bytes+self.source_bytes+n > MAX_PIXELS_BYTES:
-                self.post_dropped += 1
-                self.post_gap = True
-                return
-            self.post_frames.append(Acquisition(replace(sample,image=None),now,pixels,
-                                     observation=ob,processed_at=now,gap_verified=not self.post_gap))
-            self.post_bytes+=n
-            if n:
-                self.post_images += 1
-        except Exception:
-            self.post_dropped += 1
-            self.post_gap=True
 
     def observe(self,sample,ob,now):
         if self.frames and (self.frames[-1].sample.generation,self.frames[-1].sample.sequence,
                             self.frames[-1].sample.at) == (sample.generation,sample.sequence,sample.at):
-            self.frames[-1].observation=ob
+            # Passive DOWN uses only signature/row metadata. Keep the live
+            # observation intact and retain no secondary copies of crops.
+            self.frames[-1].observation=replace(ob,parts=None) if self.passive and ob is not None else ob
             self.frames[-1].processed_at=now
 
     def ready(self,sample,now,decision=False):
@@ -606,7 +622,8 @@ class ComparisonSession:
         for entry in self.frames:
             sample,ob=entry.sample,entry.observation
             try:
-                local=local_evidence(self.detector,apply_region(entry.image,self.region),self.source,
+                image = entry.image if self.passive else apply_region(entry.image,self.region)
+                local=local_evidence(self.detector,image,self.source,
                             w.key,self.up,self.back,full_observation=ob)
                 checked=tracker.observe(ob,sequence=sample.sequence,at=sample.at,local=local)
                 if checked and checked.mixed and local.state=="candidate":
@@ -683,8 +700,8 @@ class ComparisonSession:
                              sequence=w.sequence,at=w.at,t_up=t_up,passive=self.passive,
                              passive_start=self.passive_start,up=self.up,source_observation=self.first_source,
                              source_pixels=self.source_pixels)
-            post_evaluated = 0
-            for entry in (*self.frames,*self.post_frames):
+            active_evaluated = post_evaluated = 0
+            for index,entry in enumerate((*self.frames,*self.post_frames)):
                 sm=entry.sample
                 approved=False
                 if self.snapshot is not None and self.source.variant_anchor and entry.observation is not None:
@@ -699,21 +716,32 @@ class ComparisonSession:
                     sender_new=sm.sender_new,gap_verified=entry.gap_verified,
                     full_observation=entry.observation,
                     variant_approved=approved)
-                if record is not None and isinstance(entry.image, PassivePixels):
-                    post_evaluated += 1
+                if record is not None:
+                    if index < len(self.frames):
+                        active_evaluated += 1
+                    else:
+                        post_evaluated += 1
             post_reason=getattr(self,'passive_record_stop_reason','')
             post_interrupted=any(x in str(post_reason).lower() for x in (
                 'f9','focus','ctrl+c','disconnect','generation','regressed','sender','gap','failed'))
             # A late copy or stalled poll at the end cannot be diagnosed by
             # the next acquisition's interval check. Check the suffix too.
-            if post_reason == 'passive_recording_deadline':
-                from tools.select_collection_e import OBSERVATION_GAP
-                end = getattr(self, 'passive_recorded_until', None)
+            if self.passive and self.passive_start is not None and (
+                    post_reason == 'passive_recording_deadline' or reason == 'passive_observation_complete'):
+                from tools.select_collection_e import OBSERVATION_GAP, OPERATION_LIMIT
+                end = self.passive_start + OPERATION_LIMIT
+                if post_reason == 'passive_recording_deadline':
+                    recorded = getattr(self, 'passive_recorded_until', None)
+                    if recorded is None:
+                        self.post_gap = True
+                    else:
+                        end = min(end,recorded)
                 last = self.post_token or self.last_token
-                if last is None or end is None or end > last[2] + OBSERVATION_GAP:
+                if last is None or end > last[2] + OBSERVATION_GAP:
                     self.post_gap = True
             e_result=method_e.finish(incomplete=bool(self.gap or interrupted or self.post_gap or post_interrupted))
             e_result.update(operation_id=self.operation,run_id=self.run_id,
+                            active_evaluated=active_evaluated,
                             record_only_retained=len(self.post_frames),record_only_bytes=self.post_bytes,
                             record_only_images=self.post_images,record_only_evaluated=post_evaluated,
                             record_only_missing=self.post_missing,record_only_dropped=self.post_dropped,

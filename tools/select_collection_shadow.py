@@ -73,6 +73,9 @@ class LocalEvidence:
 
 def _local_image(detector, image, geometry):
     """Reuse the pinned detector normalization, on a fresh private instance."""
+    from tools.select_collection_e import PassivePixels
+    if isinstance(image, PassivePixels):
+        return image.restore() if geometry == image.geometry else None
     if not isinstance(image, Image.Image) or not geometry:
         return None
     size, box, flip, angle = geometry

@@ -50,7 +50,7 @@ class PassiveArchiveTests(unittest.TestCase):
                 if camera.start is not None:
                     # Independent 150ms publications in the passive phase;
                     # full five-second evidence fits the existing 320MiB cap.
-                    clock.sleep(.10)
+                    clock.sleep(.11 if interrupt == "late_poll" else .10)
                     elapsed = clock()-camera.start
                     if elapsed >= .32:
                         image = frames[min(int((elapsed-.32)/.12),len(frames)-1)]
@@ -137,6 +137,15 @@ class PassiveArchiveTests(unittest.TestCase):
         self.assertEqual(a["frames"],b["frames"])
         self.assertGreater(b["method_e"]["record_only_retained"],0)
         self.assertGreater(manifest["record_ended_at"],new["ended_at"])
+
+    def test_last_poll_beyond_deadline_is_not_movement_evidence(self):
+        result,_,logs=self.drive("late",[self.destination],interrupt="late_poll",compare=True)
+        report=next(json.loads(line.split(" ",1)[1]) for line in logs if line.startswith("[MOVE_COMPARE] "))
+        e=report["method_e"]
+        self.assertGreater(result["ended_at"],result["started_at"]+5)
+        self.assertEqual(report["buffer"]["retained"],result["new_publications"])
+        self.assertEqual(e["active_evaluated"],result["new_publications"])
+        self.assertTrue(e["profiles"]["E1500_300"]["movement_confirmed"])
 
     def test_normal_and_cli_scope(self):
         result,manifest,_=self.drive("normal",[self.destination])
