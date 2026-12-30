@@ -758,8 +758,9 @@ class MethodE:
                 self.fail('expected_slot_unavailable',at,sequence);return rec
             arrived=f.tab_slot==target
             outcome='expected_slot' if arrived else 'zero_slot' if f.tab_slot==old_slot else 'unknown'
-            source_readable = f.tab_slot==old_slot and (f.kind=='chart' or f.registered_shift)
-            if (source_readable or (arrived and f.kind=='chart')) and f.levels!=tuple(self.source.levels):
+            levels_readable = f.kind=='chart' or f.registered_shift
+            source_readable = f.tab_slot==old_slot and levels_readable
+            if (arrived or f.tab_slot==old_slot) and levels_readable and f.levels!=tuple(self.source.levels):
                 self.fail('destination_levels_changed' if arrived else 'source_levels_changed',at,sequence);return rec
             if ((arrived or f.tab_slot==old_slot) and self.source_masks and f.masks
                     and _fixed_conflict(self.source_masks,f.masks) and not (arrived and variant_approved)):

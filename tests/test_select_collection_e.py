@@ -193,9 +193,12 @@ class MethodETests(unittest.TestCase):
         target=neighbor(self.adv,self.b,174)
         levels=before.copy()
         levels.paste(demo.levels_image((3,8,15,17),'nov'),cap.BOXES['levels'])
+        destination=target.copy()
+        destination.paste(demo.levels_image((3,8,14,18),'adv'),cap.BOXES['levels'])
         changed=neighbor(before,chart(1,0,829),174)
         for dy in (0,-3,3):
             for image,reason in ((before,None),(levels,'source_levels_changed'),
+                                 (destination,'destination_levels_changed'),
                                  (changed,'retained_neighbor_conflict')):
                 with self.subTest(dy=dy,reason=reason):
                     e=self.method(before,key='RIGHT')
@@ -205,7 +208,9 @@ class MethodETests(unittest.TestCase):
                         e.observe(im,generation=1,sequence=i,at=i*.125,now=i*.125,variant_approved=True)
                     result=e.finish()
                     if reason:
+                        self.assertIsNotNone(result['first_failure'])
                         self.assertEqual(result['first_failure']['sequence'],2)
+                        self.assertEqual(result['first_failure']['at'],.25)
                         self.assertEqual(result['first_failure']['reason'],reason)
                     else:
                         self.assertIsNone(result['first_failure'])

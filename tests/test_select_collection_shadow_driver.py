@@ -74,6 +74,41 @@ class ComparisonDriver(unittest.TestCase):
         self.assertEqual(r["profiles"]["A"]["api_receipt"]["status"],"completed")
         self.assertEqual(r["profiles"]["B"]["status"],"capture_possible",r["profiles"]["B"])
 
+    def test_shifted_destination_conflict_only_vetoes_comparison(self):
+        from tests.test_select_collection_e import move_strip
+        from tests.test_select_collection_r40 import neighbor
+        from tests.test_select_collection_r47 import chart
+
+        below=chart(1,0,791)
+        source,target=(neighbor(chart(0,slot,51),below,174) for slot in (0,1))
+        first=move_strip(target,3)
+        first.paste(demo.levels_image((3,8,14,18),'adv'),cap.BOXES['levels'])
+        first.paste('black',cap.BOXES['title'])
+
+        class Transition(fixtures.Source):
+            def __init__(self,clock):
+                super().__init__(clock)
+                self.cache={(0,0):source,(0,1):first}
+
+            def poll(self):
+                sample=super().poll()
+                if self.slot==1:
+                    self.cache[0,1]=target
+                return sample
+
+        with patch.object(fixtures,'Source',Transition):
+            actual,_,_=self.run_once(False)
+            comparison,reports,_=self.run_once(True)
+        self.assertEqual(actual,(("RIGHT",),2,0,"single_operation_complete"))
+        self.assertEqual(comparison,actual)
+        method=reports[0]['method_e']
+        self.assertIsNotNone(method['first_failure'])
+        self.assertEqual(method['first_failure']['reason'],'destination_levels_changed')
+        self.assertEqual(len(method['profiles']),6)
+        for profile in method['profiles'].values():
+            self.assertIsNone(profile['capture_possible_at'])
+            self.assertFalse(profile['continue_candidate'])
+
     def test_actual_down_unchanged(self):
         before,_,_=self.run_once(False,mode="down")
         after,reports,_=self.run_once(True,mode="down")
