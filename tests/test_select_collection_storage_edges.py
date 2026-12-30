@@ -231,6 +231,7 @@ class CaptureOnlyStorage(unittest.TestCase):
         image = self.valid if image is None else image
         root = self.root if root is None else root
 
+        change_at_release = self.other
         class Source:
             closed = False
             interrupted = False
@@ -240,6 +241,8 @@ class CaptureOnlyStorage(unittest.TestCase):
                 if clock.now >= .55 and failure == "missing":
                     return None
                 current = change if change is not None and clock.now >= .55 else image
+                if failure == "release_swap" and clock.now == .45:
+                    current = change_at_release
                 generation = ("generated",2 if failure == "generation" and clock.now >= .55 else 1)
                 if failure == "cache" and clock.now >= .55:
                     return app.Sample(current,generation,10,.5,sender_new=True)
@@ -289,7 +292,7 @@ class CaptureOnlyStorage(unittest.TestCase):
             # frame. Keep actual E classification once as the fixture, and
             # copy a separate evidence object for each explicit sequence/time.
             # Positive saves/duplicate/changed-chart tests use full E.
-            if failure is not None and change is None:
+            if failure is not None and failure != "release_swap" and change is None:
                 import copy
                 observed = method_e.inspect_frame(self.det,image)
                 inspection = patch.object(method_e,"inspect_frame",
@@ -466,7 +469,7 @@ class CaptureOnlyStorage(unittest.TestCase):
 
     def test_capture_only_does_not_save_after_source_or_focus_loss(self):
         from tools import select_collection_manual as manual
-        for failure in ("missing","generation","unconfirmed","cache","focus","f9","held",
+        for failure in ("missing","generation","unconfirmed","cache","focus","f9","held","release_swap",
                         "f9_poll","f9_recognition","f9_write"):
             with self.subTest(failure=failure):
                 root=self.base/failure

@@ -509,13 +509,18 @@ def run_capture_only(source, detector, store, gate, *, region=None,
             accepted = None
             if new:
                 last_seen = token
-                if release_at is None or sample.at > release_at:
+                if release_at is not None and sample.at <= release_at:
+                    # Veto only. Never seed the independent post-release window.
+                    boundary = inspect_frame(detector, cap.apply_region(sample.image,region), pinned.geometry)
+                    guard(same_static_selection(pinned,boundary),
+                          "capture-only selected chart or stable evidence changed")
+                else:
                     accepted = window.observe(cap.apply_region(sample.image,region),
                         generation=sample.generation, sequence=sample.sequence,
                         at=sample.at, now=now, sender_new=sample.sender_new)
                     guard(not gate.pressed(gate.F9), "F9 stop")
                     if window.reason != last_reason:
-                        log("[CAPTURE_ONLY OBS] "+window.reason)
+                        log("[CAPTURE_ONLY OBS] "+window.reason+" "+json.dumps(window.latest.quality if window.latest else {}))
                         last_reason = window.reason
                     if armed_at is not None:
                         guard(not window.failed and window.latest is not None

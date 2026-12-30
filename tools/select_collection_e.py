@@ -142,9 +142,61 @@ def _sharpness(art):
     ratio = float(strong.sum()/max(1,edge.sum()))
     tiles = sum(float(tile.mean()) >= .008
                 for r in np.array_split(strong,4,axis=0) for tile in np.array_split(r,4,axis=1))
-    sharp = bool(float(a.std()) >= 12 and float(strong.mean()) >= .0125
-                 and ratio >= SHARP_RATIO and tiles >= 4)
-    return sharp, dict(edge_ratio=ratio, strong_fraction=float(strong.mean()), supported_tiles=tiles)
+    # Upsampling can preserve strong edges but impose a repeating grid
+    # across unrelated rows/columns. Ignore broad composition (< 1/8 cycle per pixel).
+    peaks, curvature, residuals = [], [], []
+    for axis in (0, 1):
+        delta = np.diff(a, axis=axis)
+        magnitude = np.abs(delta)
+        bend = np.abs(np.diff(delta,axis=axis))
+        mean = max(.01, float(magnitude.mean()))
+        curvature.append(float(bend.mean()/mean))
+        # A 2x bilinear expansion has alternating slopes predictable
+        # from their immediate neighbors, even without a spectral peak.
+        d = np.moveaxis(delta,axis,0)
+        residuals.append(float(np.abs(d[2:-1:2]-(d[1:-2:2]+d[3::2])*.5).mean()/mean))
+        for band in (magnitude, bend):
+            profile = band.max(axis=2).mean(axis=1-axis)
+            spectrum = np.abs(np.fft.rfft(profile))
+            peaks.append(float(spectrum[len(profile)//8:].max()/max(1., spectrum[0])))
+    contrast, fraction = float(a.std()), float(strong.mean())
+    checks = dict(contrast=contrast>=12, edges=fraction>=.0125, spread=tiles>=4,
+                  no_grid=max(peaks)<.20, strong_edges=ratio>=SHARP_RATIO,
+                  discrete_edges=ratio>=.95 and min(curvature)>=1.8,
+                  no_linear_expansion=min(residuals)>.15,
+                  native_detail=min(curvature)>=.80)
+    sharp = (checks['contrast'] and checks['edges'] and checks['spread']
+             and checks['no_linear_expansion'] and (checks['no_grid'] or checks['discrete_edges'])
+             and (checks['strong_edges'] or checks['native_detail']))
+    return sharp, dict(edge_ratio=ratio, strong_fraction=fraction, supported_tiles=tiles,
+                       contrast=contrast, grid_peaks=peaks, curvature=curvature, residuals=residuals, checks=checks)
+
+
+# Preserve every pixel read by inspect_frame, including the UI borders,
+# four rows with registration margins, the badge and all five output crops.
+_TAIL_BOXES = (cap.BOXES['jacket'], cap.BOXES['title'], cap.BOXES['levels'],
+               (536, 688, 1056, 1413))
+MAX_TAIL = 101  # five seconds at 50 ms, including both endpoints
+
+
+@dataclass(frozen=True)
+class PassivePixels:
+    geometry: tuple
+    regions: tuple
+
+    @classmethod
+    def capture(cls, detector, image, geometry):
+        norm, geometry = _normalize(detector, image, geometry)
+        if norm is None:
+            raise ValueError('unverified passive geometry')
+        return cls(geometry, tuple(norm.crop(box).tobytes() for box in _TAIL_BOXES))
+
+    def restore(self):
+        norm = Image.new('RGB', cap.SIZE)
+        for box, data in zip(_TAIL_BOXES, self.regions):
+            x,y,r,b = box
+            norm.paste(Image.frombytes('RGB', (r-x,b-y), data), box)
+        return norm
 
 
 @dataclass(eq=False)
@@ -177,7 +229,10 @@ class FrameEvidence:
 
 
 def inspect_frame(detector, image, geometry=None, *, full_observation=None):
-    norm, geometry = _normalize(detector, image, geometry)
+    if isinstance(image, PassivePixels):
+        norm, geometry = image.restore(), image.geometry
+    else:
+        norm, geometry = _normalize(detector, image, geometry)
     if norm is None:
         return FrameEvidence('unknown','selection_ui_or_geometry_unverified')
     if full_observation is not None and full_observation.kind == 'folder':
@@ -253,10 +308,22 @@ def _fixed_conflict(a,b):
     return any(cap._different_text(x,y) or _internal_glyph_change(x,y) for x,y in zip(a,b))
 
 
+def _same_center(a,b):
+    # The thumbnail footprint covers only the upper jacket. A localized
+    # overlay in the lower half must also veto a pinned capture.
+    if a is b:
+        return True
+    left,right = a.center,b.center
+    if left.tobytes()==right.tobytes():
+        return True
+    delta = np.abs(np.asarray(left,dtype=np.int16)-np.asarray(right,dtype=np.int16))
+    return bool(delta.mean()<=STABLE_ART_MAE and np.count_nonzero(delta.max(axis=2)>35)<64)
+
+
 def _same_state(a,b):
     return (a.geometry==b.geometry and a.slot==b.slot and a.levels==b.levels
             and a.offset==b.offset==0 and _mae(a.left,b.left)<=STABLE_ART_MAE
-            and _mae(a.right,b.right)<=STABLE_ART_MAE
+            and _mae(a.right,b.right)<=STABLE_ART_MAE and _same_center(a,b)
             and _mae(np.asarray(a.parts['levels']),np.asarray(b.parts['levels']))<=1.
             and _mae(np.asarray(a.parts['difficulty']),np.asarray(b.parts['difficulty']))<=1.)
 
@@ -276,6 +343,23 @@ def same_static_selection(a,b):
                 and not _neighbor_conflict(a.rows,b.rows,ROWS))
 
 
+def _detail_change(previous, current):
+    """Directional evidence only for observations of the same slot."""
+    if previous is None or previous.slot != current.slot or current.parts is None:
+        return 'no_reference'
+    if previous is current:
+        return 'unchanged'
+    before, after = previous.center, current.center
+    if before.tobytes() == after.tobytes():
+        return 'unchanged'
+    # The gradient gain criterion makes these directions mutually exclusive.
+    if detail_refinement(before, after):
+        return 'refinement'
+    if detail_refinement(after, before):
+        return 'regression'
+    return 'unverified_change'
+
+
 class ManualCaptureWindow:
     """Explicit zero-key single capture; no fabricated Observation/song.
 
@@ -288,7 +372,7 @@ class ManualCaptureWindow:
         self.geometry=self.generation=self.sequence=self.last_at=None
         self.first=self.previous=None
         self.count=0;self.start=self.last=None
-        self.reason='awaiting_frame';self.failed=False;self.latest=None;self.accepted=None;self.last_chart=None
+        self.reason='awaiting_frame';self.failed=False;self.latest=None;self.accepted=None;self.last_chart=None;self.reference_sequence=None
 
     def _reset(self):
         self.first=self.previous=None
@@ -317,9 +401,14 @@ class ManualCaptureWindow:
             self._stop('selection_geometry_or_ui_lost');return None
         if f.geometry is not None:self.geometry=f.geometry
         self.reason=f.reason
-        if self.last_chart is not None and f.center is not None and f.slot==self.last_chart.slot:
-            if detail_refinement(f.center,self.last_chart.center):
-                self._stop('quality_regression');return None
+        change = _detail_change(self.last_chart, f)
+        f.quality.update(reference_sequence=self.reference_sequence, direction=change)
+        if change=='regression':
+            self._stop('quality_regression');return None
+        if f.kind=='chart':
+            if change=='unverified_change' and not _same_center(self.last_chart,f):
+                self._stop('refinement_unverified');return None
+            self.last_chart,self.reference_sequence=f,sequence
         if not f.eligible:
             if f.reason=='badge_conflict' or f.kind=='folder':self._stop(f.reason)
             else:self._reset()
@@ -328,11 +417,10 @@ class ManualCaptureWindow:
             if (_fixed_conflict(self.first.masks,f.masks) or _fixed_conflict(self.previous.masks,f.masks)
                     or _neighbor_conflict(self.first.rows,f.rows,ROWS)):
                 self._stop('readable_row_or_title_conflict');return None
-            if detail_refinement(f.center,self.previous.center):
-                self._stop('quality_regression');return None
-        if self.first is None or not _same_state(self.first,f) or not _same_state(self.previous,f):
+        if (change=='refinement' or self.first is None or not _same_state(self.first,f)
+                or not _same_state(self.previous,f)):
             self._reset();self.first=f;self.start=at
-        self.previous=f;self.last_chart=f;self.last=at;self.count+=1
+        self.previous=f;self.last=at;self.count+=1
         if self.count>=3 and at>=self.start+self.settle:
             self.reason='stable_capture_only';self.accepted=f
             return f
@@ -417,6 +505,11 @@ def _down_assess(before,boundaries,dy,after):
         detail.update(outcome='skip',reason='two_row_match');return detail
     if rev['positive'] and zero['rejected'] and one['rejected']:
         detail.update(outcome='reverse',reason='reverse_row_match');return detail
+    # A rejected mapping cannot veto an independently retained layout.
+    if zero['positive']:
+        if dy == 0 and one['rejected'] and two['rejected'] and not rev['positive']:
+            detail.update(outcome='zero_row',reason='aligned_retained_source_layout')
+        return detail
     # A true mismatch on a fully supported one-row artwork mapping is a
     # durable contradiction even if the list is registered off its origin.
     if one['art_matches']==3 and any(result['pairs'][k]['text']=='contradiction' for k in one['pairs']):
@@ -426,9 +519,7 @@ def _down_assess(before,boundaries,dy,after):
     # raw unregistered title differences into this decision.
     if dy==0 and (one['art_matches']>=2 or result['distinct'] and zero['rejected']) and any(
             result['pairs'][k]['text']=='contradiction' for k in one['pairs']):
-        # An established zero layout must not be mistaken for moved data.
-        if not zero['positive']:
-            detail.update(outcome='contradiction',reason='aligned_mapped_row_conflict');return detail
+        detail.update(outcome='contradiction',reason='aligned_mapped_row_conflict');return detail
     if dy!=0:
         detail.update(outcome='transition',reason='common_list_registration_pending');return detail
     if one['positive'] and zero['rejected'] and two['rejected']:
@@ -437,8 +528,6 @@ def _down_assess(before,boundaries,dy,after):
         # and 3 distinct mapped rows make one-row displacement unique.
         if not rev['positive'] and (result['distinct'] or one['text_matches']>=2):
             detail.update(outcome='one_row',reason='aligned_three_row_relation');return detail
-    if zero['positive'] and one['rejected'] and two['rejected']:
-        detail.update(outcome='zero_row',reason='aligned_retained_source_layout');return detail
     return detail
 
 
@@ -454,7 +543,7 @@ class MethodE:
         self.first_change=self.candidate=self.aligned=self.stable_start=self.quality_at=None
         self.first_failure=None;self.last_reason='awaiting_observation';self.last_outcome='unknown';self.seen_after=False
         self.current_linkage=None
-        self.first=self.previous=None;self.previous_chart=None;self.count=0;self.records=[]
+        self.first=self.previous=None;self.previous_chart=None;self.detail_reference=None;self.count=0;self.records=[]
         self.results={name:{'candidate_at':None,'provisional_capture_at':None,
                            'movement_confirmed_at':None,'linkage':None} for name in PROFILES}
         self.cached=0;self.last_frame=None;self._raw_identity=None;self._last_move=None
@@ -489,7 +578,7 @@ class MethodE:
             if len(self.records)<64:self.records.append(dict(sequence=sequence if type(sequence) is int else None,
                                                             at=at if _finite_time(at) else None,ignored='after_sticky_stop'))
             return None
-        if len(self.records)>=64:
+        if len(self.records)>=64 + (MAX_TAIL if self.passive else 0):
             self.fail('observation_limit',at,sequence);return None
         if (generation!=self.generation or not sender_new or type(sequence) is not int
                 or not all(_finite_time(x) for x in (at,now))
@@ -512,6 +601,8 @@ class MethodE:
         # An independent new sender publication has already been checked.
         old=self.last_frame
         raw_identity=(image.mode,image.size,sha256(image.tobytes()).digest()) if isinstance(image,Image.Image) else None
+        if isinstance(image, PassivePixels):
+            raw_identity = image
         same_pixels=(raw_identity is not None and raw_identity==self._raw_identity
                      and not (full_observation is not None and full_observation.kind=='folder'))
         f=old if same_pixels else inspect_frame(self.detector,image,getattr(self.source,'geometry',None),full_observation=full_observation)
@@ -576,7 +667,8 @@ class MethodE:
             outcome='expected_slot' if arrived else 'zero_slot' if f.tab_slot==old_slot else 'unknown'
             if arrived and f.levels is not None and f.kind=='chart' and f.levels!=tuple(self.source.levels):
                 self.fail('destination_levels_changed',at,sequence);return rec
-            if arrived and self.source_masks and f.masks and _fixed_conflict(self.source_masks,f.masks) and not variant_approved:
+            if ((arrived or f.tab_slot==old_slot) and self.source_masks and f.masks
+                    and _fixed_conflict(self.source_masks,f.masks) and not (arrived and variant_approved)):
                 self.fail('unapproved_readable_title_conflict',at,sequence);return rec
             if arrived and _neighbor_conflict(observation_rows(self.source),f.rows,('above','below','two_below')):
                 self.fail('retained_neighbor_conflict',at,sequence);return rec
@@ -606,26 +698,40 @@ class MethodE:
                 r['candidate_at']=self.first_change
         if arrived and self.candidate is None:
             self.candidate=at;self.aligned=at
-        if self.previous_chart is not None and f.center is not None and arrived and detail_refinement(f.center,self.previous_chart.center):
-            self.fail('quality_regression',at,sequence);return rec
-        if self.candidate is None or not arrived or not f.eligible:
+        change = 'no_reference'
+        if arrived:
+            ref, ref_seq = self.detail_reference or (None, None)
+            change = _detail_change(ref, f)
+            rec['quality'] = dict(f.quality, reference_sequence=ref_seq, direction=change)
+            if change=='regression':
+                self.fail('quality_regression',at,sequence);return rec
+            if f.kind=='chart':
+                if change=='unverified_change' and not _same_center(ref,f):
+                    self.fail('refinement_unverified',at,sequence);return rec
+                self.detail_reference = f, sequence
+        # Passive DOWN has no capture/continuation authority. Its stable
+        # row evidence remains meaningful without capture-grade artwork.
+        position_only = self.passive and self.key=='DOWN' and f.kind=='chart' and f.offset==0
+        if self.candidate is None or not arrived or not (f.eligible or position_only):
             if any(r['movement_confirmed_at'] is not None for r in self.results.values()):
                 self.fail('post_stability_continuity_unverified',at,sequence);return rec
             if f.reason=='badge_conflict' and old is not None and old.reason=='badge_conflict':
                 self.fail('persistent_badge_conflict',at,sequence);return rec
             self._reset();self.last_reason=f.reason if arrived else 'movement_or_alignment_unverified';return rec
         if self.previous_chart is not None:
-            if detail_refinement(f.center,self.previous_chart.center):
-                self.fail('quality_regression',at,sequence);return rec
             if _fixed_conflict(self.previous_chart.masks,f.masks) or _neighbor_conflict(self.previous_chart.rows,f.rows,ROWS):
                 self.fail('stable_readable_content_conflict',at,sequence);return rec
-            if any(r['movement_confirmed_at'] is not None for r in self.results.values()) and not _same_state(self.previous_chart,f):
+            refining = (position_only and change=='refinement'
+                        and self.previous_chart.levels==f.levels and self.previous_chart.slot==f.slot)
+            if (any(r['movement_confirmed_at'] is not None for r in self.results.values())
+                    and not refining and not _same_state(self.previous_chart,f)):
                 self.fail('post_stability_content_change',at,sequence);return rec
         self.previous_chart=f
-        if self.first is None or not _same_state(self.first,f) or not _same_state(self.previous,f):
+        if (change=='refinement' or self.first is None or not _same_state(self.first,f)
+                or not _same_state(self.previous,f)):
             self._reset();self.first=f;self.stable_start=at
         self.previous=f;self.count+=1
-        if self.quality_at is None:self.quality_at=at
+        if f.eligible and self.quality_at is None:self.quality_at=at
         for name,(arrival,settle) in PROFILES.items():
             r=self.results[name]
             # Candidate clock uses independently observed first change, not
@@ -640,7 +746,9 @@ class MethodE:
                     r['stable_start_at']=self.stable_start;r['stable_complete_at']=at;r['stable_frames']=self.count
                     r['linkage']=self.current_linkage or 'manual_link_required'
                     if not self.passive:r['provisional_capture_at']=at
-        self.last_reason='eligible_stability_observed' if any(r['movement_confirmed_at'] is not None for r in self.results.values()) else 'awaiting_stability'
+        self.last_reason='awaiting_stability'
+        if any(r['movement_confirmed_at'] is not None for r in self.results.values()):
+            self.last_reason='eligible_stability_observed' if f.eligible else 'movement_only_quality_unverified'
         return rec
 
     def finish(self,*,incomplete=False):

@@ -101,11 +101,64 @@ class MethodETests(unittest.TestCase):
         # titles reject competing mappings. A common blank title cannot.
         a,b,c=(chart(0,0,s) for s in (91,791,531))
         src=neighbor(neighbor(a,b,174),c,348);dst=neighbor(neighbor(b,a,-174),c,174)
+        shared=neighbor(src,chart(0,0,901),-174)
+        self.assertEqual(down_row_assessment(shared,shared)['outcome'],'zero_row')
+        self.assertEqual(down_row_assessment(shared,dst)['outcome'],'one_row')
         pos=down_row_assessment(src,dst)
         self.assertEqual(pos['outcome'],'one_row',pos)
         blank=dst.copy()
         for dy in (-174,0,174):blank.paste('black',(648,1002+dy,1056,1044+dy))
         self.assertNotEqual(down_row_assessment(src,blank)['outcome'],'one_row')
+
+    def test_source_slot_readable_conflict_stops_all_profiles(self):
+        other=with_center(chart(0,0,204),self.art)
+        for echo,accepted in ((other,False),(self.nov,True)):
+            result=self.run_frames(self.nov,[echo]+[self.adv]*4,key='RIGHT')
+            for profile in result['profiles'].values():
+                self.assertEqual(profile['continue_candidate'],accepted)
+                self.assertEqual(profile['capture_possible_at'] is not None,accepted)
+                self.assertEqual(profile['next_key_permission'],'not_authorized')
+
+    def test_passive_position_without_capture_quality(self):
+        dst=with_center(self.b,low(self.art))
+        src=neighbor(neighbor(self.a,dst,174),self.c,348)
+        after=neighbor(neighbor(dst,self.a,-174),self.c,174)
+        for frames,confirmed in (([after],False),([after]*4,True),([after]*4+[src],False)):
+            result=self.run_frames(src,frames,passive=True)
+            self.assertIsNone(result['quality_at'])
+            for profile in result['profiles'].values():
+                self.assertEqual(profile['movement_confirmed'],confirmed)
+                self.assertIsNone(profile['capture_possible_at'])
+                self.assertFalse(profile['continue_candidate'])
+
+    def test_native_texture_and_generated_interpolation(self):
+        import numpy as np
+        from tools.select_collection_e import _sharpness
+        y,x=np.indices((344,344))
+        texture=7*(np.sin(1.5*x+.1*y)+np.cos(.7*y-.1*x))
+        art=Image.fromarray(np.clip(np.asarray(self.art)+texture[:,:,None],0,255).astype('uint8'))
+        self.assertTrue(_sharpness(art)[0])
+        for size in (86,114,172,240):
+            with self.subTest(size=size):
+                self.assertFalse(_sharpness(low(art,size))[0])
+        d=cap.Detector(self.cal)
+        window=ManualCaptureWindow(d)
+        for i,center in enumerate([low(art)]*3+[art]*3,1):
+            accepted=window.observe(with_center(self.adv,center),generation=1,sequence=i,at=i*.16,now=i*.16)
+            self.assertEqual(accepted is not None,i==6)
+            if i==4:
+                self.assertEqual(window.latest.quality['direction'],'refinement')
+                self.assertEqual(window.count,1)
+
+    def test_lower_jacket_overlay_is_not_refinement_or_a_pinned_match(self):
+        art=self.art.copy()
+        art.paste('black',(100,270,130,300))
+        edited=with_center(self.adv,art)
+        d=cap.Detector(self.cal)
+        self.assertFalse(same_static_selection(inspect_frame(d,self.adv),inspect_frame(d,edited)))
+        result=self.run_frames(self.nov,[self.adv,edited]+[self.adv]*4,key='RIGHT')
+        self.assertEqual(result['first_failure']['reason'],'refinement_unverified')
+        self.assertFalse(any(p['continue_candidate'] for p in result['profiles'].values()))
 
     def test_horizontal_tab_starts_quality_wait_and_refinement_new_window(self):
         normal=self.run_frames(self.nov,[self.adv]*5,key='RIGHT')
@@ -170,7 +223,7 @@ class MethodETests(unittest.TestCase):
         from tools.select_collection import Sample
         from tools.select_collection_route import Point
         from tools.select_collection_shadow_replay import ComparisonSession
-        def run(extended):
+        def run(extended, *, conflict=None, stall=0.):
             d=cap.Detector(self.cal);ob=d.observe(self.before)
             witness=SimpleNamespace(key='DOWN',generation=1,sequence=0,at=0.,
                                     source=replace(Point.from_observation(ob),row_stable=True),source_panes=None)
@@ -180,19 +233,32 @@ class MethodETests(unittest.TestCase):
             for i,im in enumerate((self.before,shifted),1):
                 sm=Sample(im,1,i,i*.16,sender_new=True);s.poll(sm,sm.at);s.observe(sm,d.observe(im),sm.at)
             if extended:
-                for i in range(3,6):
-                    sm=Sample(self.after,1,i,i*.16,sender_new=True)
+                for i in range(3,3+extended):
+                    frame=self.bad if i==conflict else self.after
+                    sm=Sample(frame,1,i,.32+(i-2)*.05,sender_new=True)
                     s.observe_passive_record_only(sm,None,sm.at)
-                s.passive_recorded_until=.8;s.passive_record_stop_reason='recording_deadline'
+                s.passive_recorded_until=sm.at+stall
+                s.passive_record_stop_reason='passive_recording_deadline'
             return s.finish(lambda *_:None,'passive row contradiction',observed_until=.32)
-        prefix,extended=run(False),run(True)
+        prefix,extended=run(0),run(84)
         for name in ('profiles','frames','local_counts','observation_count','observed_until','stopped_at','first_failure'):
             self.assertEqual(prefix[name],extended[name],name)
         self.assertFalse(prefix['method_e']['profiles']['E1500_300']['movement_confirmed'])
-        e=extended['method_e'];self.assertEqual(e['record_only_retained'],3)
+        e=extended['method_e'];self.assertEqual(e['record_only_retained'],84)
+        self.assertEqual(e['record_only_dropped'],0)
+        self.assertEqual(e['record_only_images'],1)
+        self.assertEqual(e['record_only_evaluated'],84)
+        self.assertLess(e['record_only_bytes'],2*1024**2)
+        stalled=run(10,stall=.5)['method_e']['profiles']['E1500_300']
+        self.assertEqual(stalled['status'],'observation_incomplete')
+        self.assertFalse(stalled['movement_confirmed'])
+        for index in (40,86):
+            failed=run(84,conflict=index)['method_e']
+            self.assertEqual(failed['first_failure']['sequence'],index)
+            self.assertFalse(failed['profiles']['E1500_300']['movement_confirmed'])
         self.assertTrue(e['profiles']['E1500_300']['movement_confirmed'],e)
         self.assertIsNone(e['profiles']['E1500_300']['capture_possible_at'])
-        self.assertEqual(e['recorded_until'],.8)
+        self.assertAlmostEqual(e['recorded_until'],4.52)
         self.assertIsNotNone(e['frames'][0]['right_vs_source'])
 
     def test_badge_reference_outside_and_readable_conflict_separate(self):
