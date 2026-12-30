@@ -171,23 +171,48 @@ class MethodETests(unittest.TestCase):
                 self.assertFalse(accepted)
                 self.assertEqual(detail['bilinear_source_height'],size)
 
+    def test_full_jacket_resampling_uses_crop_origin(self):
+        from PIL import ImageFilter
+        from tools.select_collection_e import _sharpness
+        jacket=Image.new('RGB',(384,384),'white')
+        jacket.paste(artwork(123).filter(ImageFilter.GaussianBlur(.9)),(20,20))
+        self.assertTrue(_sharpness(jacket.crop(cap._RECAPTURE_CENTER))[0])
+        for size,method in ((268,Image.Resampling.BILINEAR),(280,Image.Resampling.BILINEAR),
+                            (248,Image.Resampling.BICUBIC),(256,Image.Resampling.BICUBIC)):
+            with self.subTest(size=size,method=method):
+                reduced=jacket.resize((size,size),Image.Resampling.BOX)
+                center=reduced.resize(jacket.size,method).crop(cap._RECAPTURE_CENTER)
+                accepted,quality=_sharpness(center)
+                self.assertFalse(accepted)
+                self.assertEqual(quality['resampling_fit'],
+                                 dict(source_height=size,output_height=384,crop_top=20,
+                                      kernel=method.name.lower()))
+
     def test_readable_source_structure_cannot_be_redeemed(self):
         before=neighbor(self.nov,self.b,174)
         target=neighbor(self.adv,self.b,174)
         levels=before.copy()
         levels.paste(demo.levels_image((3,8,15,17),'nov'),cap.BOXES['levels'])
         changed=neighbor(before,chart(1,0,829),174)
-        for image,reason in ((levels,'source_levels_changed'),(changed,'retained_neighbor_conflict')):
-            with self.subTest(reason=reason):
-                e=self.method(before,key='RIGHT')
-                for i,im in enumerate([before,image]+[target]*4,1):
-                    e.observe(im,generation=1,sequence=i,at=i*.15,now=i*.15,variant_approved=True)
-                result=e.finish()
-                self.assertEqual(result['first_failure']['sequence'],2)
-                self.assertEqual(result['first_failure']['reason'],reason)
-                for profile in result['profiles'].values():
-                    self.assertIsNone(profile['capture_possible_at'])
-                    self.assertFalse(profile['continue_candidate'])
+        for dy in (0,-3,3):
+            for image,reason in ((before,None),(levels,'source_levels_changed'),
+                                 (changed,'retained_neighbor_conflict')):
+                with self.subTest(dy=dy,reason=reason):
+                    e=self.method(before,key='RIGHT')
+                    echo=move_strip(image,dy) if dy else image
+                    # Arrive at 375 ms, inside even the shortest profile.
+                    for i,im in enumerate([before,echo]+[target]*4,1):
+                        e.observe(im,generation=1,sequence=i,at=i*.125,now=i*.125,variant_approved=True)
+                    result=e.finish()
+                    if reason:
+                        self.assertEqual(result['first_failure']['sequence'],2)
+                        self.assertEqual(result['first_failure']['reason'],reason)
+                    else:
+                        self.assertIsNone(result['first_failure'])
+                    for profile in result['profiles'].values():
+                        self.assertEqual(profile['capture_possible_at'] is not None,reason is None)
+                        self.assertEqual(profile['continue_candidate'],reason is None)
+                        self.assertEqual(profile['next_key_permission'],'not_authorized')
 
     def test_passive_normalization_matches_raw_readout(self):
         from PIL import ImageOps

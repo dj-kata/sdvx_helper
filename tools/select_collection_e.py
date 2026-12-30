@@ -5,6 +5,7 @@ never invokes a key, a catalog, or the legacy Route/Walk. Pixel registration
 is comparison-only; all five output crops are from the same normalization.
 """
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import isfinite
 from hashlib import sha256
 
@@ -135,36 +136,78 @@ def _rows(norm):
     return boundaries, dy, rows
 
 
-def _bilinear_source_height(a, profile):
-    """Test a periodicity hypothesis against the actual RGB samples.
-
-    In a separable bilinear enlargement the last (vertical) pass interpolates
-    integer rows. In each block the output must lie in the interpolation
-    matrix's column space up to half a quantization step per sample.
-    A spectral peak alone is never a veto.
-    """
-    height = len(a)
-    spectrum = np.abs(np.fft.rfft(profile, n=height))
-    block = 16
-    if height < block:
-        return None
-    # Folding maps the source row frequency above Nyquist to H - source.
-    start = height // 8
-    source = height - (start + int(spectrum[start:].argmax()))
+@lru_cache(maxsize=48)
+def _resampling_constraints(height, output, origin, source, cubic):
+    """Project out the unknown source rows. Cache only geometry, never pixels."""
+    block = 32
     rows = np.arange(height // block * block).reshape(-1, block)
     if height % block:
         rows = np.vstack((rows, np.arange(height-block,height)))
-    pos = np.clip((rows + .5) * source / height - .5, 0, source-1)
-    offsets = pos - np.floor(pos[:, :1])
-    weights = np.maximum(0., 1. - np.abs(offsets[:,:,None] - np.arange(block+1)))
-    residual = np.eye(block) - weights @ np.linalg.pinv(weights)
+    # Keep the crop in its original output coordinates. No border RGB is read.
+    pos = (origin + rows + .5) * source / output - .5
+    columns = np.floor(pos[:,:1]) + np.arange(-1,block+2)
+    distance = np.abs(pos[:,:,None] - columns[:,None,:])
+    if cubic:
+        # Catmull-Rom (Pillow BICUBIC). Truncate and renormalize at edges.
+        x = distance
+        weights = np.where(x < 1, 1 + x*x*(1.5*x-2.5),
+                           np.where(x < 2, -.5*(x-1)*(x-2)**2, 0.))
+    else:
+        weights = np.maximum(0., 1.-distance)
+    weights *= ((columns >= 0) & (columns < source))[:,None,:]
+    weights /= weights.sum(axis=2, keepdims=True)
+    residual = np.eye(block) - weights @ np.linalg.pinv(weights, rcond=1e-8)
     bound = np.abs(residual).sum(axis=2)
-    if not np.any(bound > .5) or not np.any(profile):
+    # A cubic kernel's negative lobes can push a channel outside [0,255].
+    # Bound the lost overshoot using the actual kernel at each output row.
+    overshoot = -255 * np.minimum(weights, 0.).sum(axis=2)
+    return rows, residual, bound, overshoot
+
+
+def _fits_resampling(a, output, origin, source, cubic):
+    rows, residual, bound, overshoot = _resampling_constraints(
+        len(a), output, origin, source, cubic)
+    if not np.any(bound > .5):
+        return False
+    # Reject a wrong hypothesis cheaply before checking every channel.
+    for pixels in (a[:,::32], a):
+        values = pixels[rows].reshape(*rows.shape,-1)
+        error = residual @ values
+        limit = .501 * bound[:,:,None] + 1e-8
+        if cubic:
+            # Saturated pixels allow one-sided clipping in addition to rounding.
+            low = (values == 0) * overshoot[:,:,None]
+            high = (values == 255) * overshoot[:,:,None]
+            positive = np.maximum(residual,0.)
+            negative = np.maximum(-residual,0.)
+            if (np.any(error > limit + positive @ low + negative @ high)
+                    or np.any(-error > limit + negative @ low + positive @ high)):
+                return False
+        elif np.any(np.abs(error) > limit):
+            return False
+    return True
+
+
+def _resampling_fit(a, profile):
+    """A spectral peak proposes a scale. Only a pixel fit can veto capture."""
+    height = len(a)
+    if height < 32 or not np.any(profile):
         return None
-    # Allow the fixed-point coefficient rounding in the resampler.
-    values = a[rows].reshape(len(rows),block,-1)
-    if np.all(np.abs(residual @ values) <= .501 * bound[:,:,None] + 1e-8):
-        return source
+    _,top,_,bottom = cap._RECAPTURE_CENTER
+    _,y,_,end = cap.BOXES['jacket']
+    geometries = [(height,0)]
+    if height == bottom-top:
+        geometries.append((end-y,top))
+    for output,origin in geometries:
+        spectrum = np.abs(np.fft.rfft(profile, n=output))
+        start = output // 8
+        peak = start + int(spectrum[start:].argmax())
+        # Above Nyquist the row frequency folds to output - source.
+        for source in dict.fromkeys((output-peak, peak)):
+            for cubic in (False,True):
+                if _fits_resampling(a,output,origin,source,cubic):
+                    return dict(source_height=source, output_height=output,
+                                crop_top=origin, kernel='bicubic' if cubic else 'bilinear')
     return None
 
 
@@ -206,9 +249,13 @@ def _sharpness(art):
     # Respect the existing discrete-edge exception. Repeated hard-edged
     # patterns can fit an aliased grid even without any interpolation.
     test_fit = sharp and not checks['discrete_edges']
-    source_height = _bilinear_source_height(a, vertical_profile) if test_fit else None
-    checks['no_bilinear_fit'] = (source_height is None) if test_fit else None
-    return sharp and source_height is None, dict(bilinear_source_height=source_height, edge_ratio=ratio, strong_fraction=fraction, supported_tiles=tiles,
+    fit = _resampling_fit(a, vertical_profile) if test_fit else None
+    linear = fit is not None and fit['kernel']=='bilinear'
+    checks['no_bilinear_fit'] = not linear if test_fit else None
+    checks['no_resampling_fit'] = (fit is None) if test_fit else None
+    return sharp and fit is None, dict(resampling_fit=fit,
+                       bilinear_source_height=fit['source_height'] if linear else None,
+                       edge_ratio=ratio, strong_fraction=fraction, supported_tiles=tiles,
                        contrast=contrast, grid_peaks=peaks, curvature=curvature, residuals=residuals, checks=checks)
 
 
@@ -258,6 +305,7 @@ class FrameEvidence:
     masks: tuple = ()
     left: np.ndarray | None = None
     right: np.ndarray | None = None
+    registered_shift: bool = False
 
     @property
     def eligible(self):
@@ -315,6 +363,9 @@ def inspect_frame(detector, image, geometry=None, *, full_observation=None):
     # badge or no positive number ink cannot masquerade as an available chart.
     if (np.asarray(norm.crop((581,977,635,1021)).convert('L'))>180).sum()<60:
         state.reason='badge_number_ink_unverified';return state
+    # A unique common registration permits negative evidence even when
+    # offset rows cannot establish a positive capture or stable arrival.
+    state.registered_shift = dy not in (None, 0) and rows.get('selected') is not None
     if dy != 0 or rows.get('selected') is None:
         state.reason='list_position_unverified';return state
     if not cap._thumbnail_match(norm):
@@ -322,8 +373,8 @@ def inspect_frame(detector, image, geometry=None, *, full_observation=None):
     state.kind='chart'
     state.reason=('quality_unverified' if not sharp else 'chart_verified' if identity_ready
                   else 'title_identity_unverified')
-    if quality.get('bilinear_source_height') is not None:
-        state.reason='bilinear_enlargement_detected'
+    if quality['resampling_fit'] is not None:
+        state.reason=quality['resampling_fit']['kernel']+'_enlargement_detected'
     return state
 
 
@@ -707,12 +758,13 @@ class MethodE:
                 self.fail('expected_slot_unavailable',at,sequence);return rec
             arrived=f.tab_slot==target
             outcome='expected_slot' if arrived else 'zero_slot' if f.tab_slot==old_slot else 'unknown'
-            if f.tab_slot in (old_slot,target) and f.kind=='chart' and f.levels!=tuple(self.source.levels):
+            source_readable = f.tab_slot==old_slot and (f.kind=='chart' or f.registered_shift)
+            if (source_readable or (arrived and f.kind=='chart')) and f.levels!=tuple(self.source.levels):
                 self.fail('destination_levels_changed' if arrived else 'source_levels_changed',at,sequence);return rec
             if ((arrived or f.tab_slot==old_slot) and self.source_masks and f.masks
                     and _fixed_conflict(self.source_masks,f.masks) and not (arrived and variant_approved)):
                 self.fail('unapproved_readable_title_conflict',at,sequence);return rec
-            if (arrived or (f.tab_slot==old_slot and f.kind=='chart')) and _neighbor_conflict(
+            if (arrived or source_readable) and _neighbor_conflict(
                     observation_rows(self.source),f.rows,('above','below','two_below')):
                 self.fail('retained_neighbor_conflict',at,sequence);return rec
         # A future continue candidate needs identity/position evidence
