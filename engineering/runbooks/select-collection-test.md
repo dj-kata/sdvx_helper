@@ -68,6 +68,12 @@ Invoke-SelectionTrial All 100   # 12　短時間試験に問題がない場合�
 
 第4枠→3枠曲のEXH→第4枠の引き継ぎは該当箇所から Down 3 でも確認する。
 
+Count は開始曲を含む1～10,000曲（既定2）。全曲フォルダの先頭から末尾まで試す場合は、短時間試験後に次を実行する。1,895曲の場合もフォルダで停止し、周回しない。
+
+```powershell
+Invoke-SelectionTrial All 10000
+```
+
 ## 各試行の確認
 
 ```powershell
@@ -88,3 +94,9 @@ Invoke-Item -LiteralPath $trial
 - CHANGE は入力から変化フレームまで、CAPTURE の frame_ms は取得まで、save_ms は照合・保存・進捗更新の合計。実機では elapsed_ms と mean_ms も記録する。Simulate の仮想時間とは区別する。
 - possible_double_moves の song、previous、capture と目視の移動量を比較。不足分は手動で再選択。unknown は判定不能。フォルダ自体の保存や追加キーがないことを確認する。
 - 時間切れや失焦は stop_reason と最後の確定先を控える。既存原本や校正を変更せず、画像・ログは非公開で保管する。
+
+### M7 保存後の確認（N2）
+
+保存後の次のキー入力前に `selection changed before input` で停止しないか記録する。停止したらジャケットの高精細化、数字やメダルの表示変化の有無を確認する。↓の保存候補を判断するR1とは別の確認で、判定条件は変更していない。
+
+待機時間の影響を調べる場合は隔離した作業ツリーの tools/select_collection.py で QUALITY_MS だけを200または300に変更し、同じ位置から別の試行として実行する。既定250の結果と画質・停止理由・frame_msを比較し、記録に設定値を添える。試験後は250に戻す。

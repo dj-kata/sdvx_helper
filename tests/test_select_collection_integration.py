@@ -1,5 +1,5 @@
 """PR6 end-to-end generated fixtures, using real detector/catalog/route/PR4/5."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -11,7 +11,7 @@ from tools import demo_select_propose as demo
 from tools import select_propose as proposal
 from tools import select_register as register
 from tools import select_collection_capture as cap
-from tools.select_collection import Recorder, Sample, run_auto, run_manual, main
+from tools.select_collection import MAX_COUNT, Recorder, Sample, run_auto, run_manual, main
 from tools.select_collection_review import review_round
 from tools.select_collection_route import Halt
 from tools.select_collection_simulate import Simulation, frame, traversal
@@ -28,6 +28,31 @@ class GeneratedBoundary(unittest.TestCase):
         self.cal = self.base / "calibration.json"
         self.detector = cap.Detector(cap.load_calibration(self.cal))
         self.root = self.base / "collection"
+
+    def test_count_bounds_cli_and_powershell(self):
+        script = Path(__file__).resolve().parents[1] / "tools" / "Collect-Select.ps1"
+        self.assertIn(f"[ValidateRange(1,{MAX_COUNT})][int]$Count = 2", script.read_text("utf8"))
+        args = ["--mode", "Down", "--simulate"]
+        with patch("tools.select_collection_simulate.simulate", return_value=0) as simulate:
+            main(args)
+            simulate.assert_called_once_with("down", 2, False)
+            for count in (1, 1000, 1895, 10000):
+                self.assertEqual(main([*args, "--count", str(count)]), 0)
+                simulate.assert_called_with("down", count, False)
+            for count in (0, 10001):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                    main([*args, "--count", str(count)])
+                self.assertEqual(stopped.exception.code, 2)
+
+    def test_count_bounds_live_loop(self):
+        with cap.Catalog(self.root) as catalog:
+            for count in (0, 10001):
+                with self.assertRaisesRegex(Halt, "invalid route"):
+                    traversal(self.detector, catalog, "down", count, log=quiet)
+            for count in (1000, 1895, 10000):
+                stats, keys = traversal(self.detector, catalog, "down", count, log=quiet)
+                self.assertEqual((stats.songs, stats.reason), (2, "folder_boundary"))
+                self.assertEqual(keys, ["DOWN", "DOWN"])
 
     def test_all_count_two_and_resume_full_boundary(self):
         for pack in (False, True):

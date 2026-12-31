@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Manual','Down','All','ReviewNew')][string]$Mode = 'Manual',
-    [ValidateRange(1,1000)][int]$Count = 2,
+    [ValidateRange(1,10000)][int]$Count = 2,
     [ValidateRange(1,999)][int]$Session = 1,
     [string]$Calibration,
     [string]$Out,

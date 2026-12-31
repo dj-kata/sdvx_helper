@@ -248,12 +248,13 @@ def run_manual(source, detector, recorder, *, once=False, region=None, stop=lamb
 
 
 QUALITY_MS = 250
+MAX_COUNT = 10_000
 
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              clock=time.monotonic, sleep=time.sleep, log=log):
     """One input in flight. Times are receiver acquisition times, never poll counts."""
-    guard(mode in ("down", "all") and 1 <= count <= 1000, "invalid route")
+    guard(mode in ("down", "all") and 1 <= count <= MAX_COUNT, "invalid route")
     guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= TIMEOUT_MS, "invalid quality wait")
     guard(set(detector.calibration["digits"]) == set(range(10)), "incomplete digit calibration")
     stats = dict(songs=0, crossings=0, keys=0, timeouts=0, possible_double=0)
@@ -489,8 +490,8 @@ def main(argv=None):
     parser.add_argument("--condition")
     parser.add_argument("--prepare-only", action="store_true", help="PR4/5固定集合のみ準備")
     args = parser.parse_args(argv)
-    if not (1 <= args.count <= 1000 and 1 <= args.session <= 999):
-        parser.error("count 1..1000, session 1..999")
+    if not (1 <= args.count <= MAX_COUNT and 1 <= args.session <= 999):
+        parser.error(f"count 1..{MAX_COUNT}, session 1..999")
     if args.mode != "manual" and (args.input or args.screen or args.once or args.force_once):
         parser.error("画像・画面・単発撮影はmanualのみ")
     if args.capture_only and (args.mode != "manual" or not args.once or args.force_once

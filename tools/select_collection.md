@@ -13,7 +13,7 @@
 
 - 自動は Spout の新規通知が必要。送信元は既定で Spout_OBS_Filter。-Sender、-Rotate、-FlipY、-Region X,Y,W,H で調整する。左右が逆の環境のみ All に -Reverse を指定する。
 - Manual は -Screen や -InputFile も利用可能。手動紐付け用の -Once -CaptureOnly は Spout 専用。READY 後にゲーム前面で F8 を押して離す。独立した画質・静止確認を行い capture-only 以下に保存する。
-- Down / All は READY 後、前面の sv6c.exe で F8 を押して離す。開始曲を含む -Count は1～1000、既定2。開始だけはF8解放を画質待ちの起点にする。フォルダまたは指定曲数で終了し、元の枠には戻さない。
+- Down / All は READY 後、前面の sv6c.exe で F8 を押して離す。開始曲を含む -Count は1～10,000曲、既定2。開始だけはF8解放を画質待ちの起点にする。フォルダまたは指定曲数で終了し、元の枠には戻さない。
 - F9、失焦、供給断、世代変更、保存失敗、タイムアウトで停止する。自動再入力、巻き戻し、自動再開は行わない。
 
 ## 遷移と保存
