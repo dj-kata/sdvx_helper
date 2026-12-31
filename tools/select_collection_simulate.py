@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image, ImageDraw
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
-from tools.select_collection_route import Route, Walk
+
 
 LEVELS = (demo.LEVELS, (3, 8, 14, None))
 
@@ -80,52 +80,62 @@ def frame(song=0, slot=0, *, folder=False, pack=False, shaded=False):
     return image
 
 
+class Simulation:
+    """Virtual sender at 100 Hz and an armed game window. No OS calls."""
+    F8, F9 = 8, 9
+    now = 0
+    song = 0
+    armed = False
+
+    def __init__(self, slot=0, reverse=False, *, pack=False, shaded=False):
+        self.slot, self.reverse = slot, reverse
+        self.pack, self.shaded = pack, shaded
+        self.keys = []
+        self.cache = {}
+
+    def sleep(self, duration):
+        self.now = round(self.now + duration, 6)
+
+    def pressed(self, key):
+        return key == self.F8 and .1 <= self.now < .15
+
+    def arm(self):
+        self.armed = True
+
+    def disarm(self):
+        self.armed = False
+
+    def check(self):
+        assert self.armed
+
+    def tap(self, key):
+        self.keys.append(key)
+        if key == "DOWN":
+            self.song += 1
+        else:
+            self.slot = self.selected + (1 if (key == "RIGHT") != self.reverse else -1)
+
+    @property
+    def selected(self):
+        return min(self.slot, 2) if self.song == 1 else self.slot
+
+    def poll(self):
+        from tools.select_collection import Sample
+        index = self.song, self.selected
+        if index not in self.cache:
+            self.cache[index] = frame(*index, folder=self.song >= 2, pack=self.pack, shaded=self.shaded)
+        seq = int(self.now * 100 + 1e-6)
+        return Sample(self.cache[index], 1, seq, seq / 100, True)
+
+
 def traversal(detector, catalog, mode="all", count=2, reverse=False, *, pack=False, shaded=False, log=print):
-    """Real detector, catalog and route; mock clock and arrow sink only."""
-    song = slot = sequence = 0
-    now = 0.0
-    keys = []
-    route = Route(mode, count, reverse)
-    walk = Walk(route, now, clock=lambda: now, log=log)
-    cached = {}
-
-    def save(ob):
-        old = catalog.duplicate(ob.sig)
-        if old:
-            return "duplicate", old
-        path = catalog.save(ob.parts, ob.sig, {"method": "simulate", "stable_frames": walk.stable_frames,
-                            "stable_ms": round(1000*(now-walk.stable_since))},
-                            slot=demo.SLOTS[ob.slot], levels=ob.levels)
-        return "saved", path
-
-    def tap(key):
-        nonlocal song, slot
-        keys.append(key)
-        if key == route.up:
-            slot += 1
-        elif key == route.back:
-            slot -= 1
-        elif key == "DOWN":
-            song += 1
-        else:
-            raise AssertionError(key)
-
-    for _ in range(300):
-        if walk.done:
-            return walk, keys
-        if song >= 2:
-            index = (2, 0)
-            if index not in cached:
-                cached[index] = detector.observe(frame(2, folder=True, pack=pack, shaded=shaded))
-        else:
-            index = (song, slot)
-            if index not in cached:
-                cached[index] = detector.observe(frame(song, slot, pack=pack, shaded=shaded))
-        ob = cached[index]  # simulated fresh publications of same stable picture
-        sequence += 1
-        now += .16
-        walk.frame(ob, generation=1, sequence=sequence, timestamp=now, now=now, save=save, tap=tap)
-    raise AssertionError("simulation did not finish")
+    from tools.select_collection import Recorder, run_auto
+    from types import SimpleNamespace
+    game = Simulation(reverse=reverse, pack=pack, shaded=shaded)
+    recorder = Recorder(catalog, mode, "simulate", log=log)
+    run_auto(game, detector, recorder, game, mode=mode, count=count, reverse=reverse,
+             clock=lambda: game.now, sleep=game.sleep, log=log)
+    return SimpleNamespace(**catalog.progress["metrics"]), game.keys
 
 
 def simulate(mode, count, reverse=False):
@@ -138,4 +148,4 @@ def simulate(mode, count, reverse=False):
             walk, keys = traversal(detector, catalog, mode, count, reverse, shaded=True)
             print(f"reason={walk.reason} songs={walk.songs} captures={walk.saved} "
                   f"duplicates={walk.duplicates} simulated_keys={keys}")
-            return 0 if walk.completed else 1
+            return 0

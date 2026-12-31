@@ -218,7 +218,7 @@ class CaptureOnlyStorage(unittest.TestCase):
         self.cal = self.base / "calibration.json"
         self.root = self.base / "collection"
         self.det = cap.Detector(cap.load_calibration(self.cal))
-        from tests.test_select_collection_r47 import chart
+        from tests.select_collection_test_support import chart
         self.valid = chart(0, 0, 71)
         self.blank = self.valid.copy()
         self.blank.paste((10,10,10), (148,912,532,980))

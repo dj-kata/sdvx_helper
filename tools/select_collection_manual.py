@@ -6,7 +6,6 @@ The caller holds the same Catalog lock used by ordinary collection.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO

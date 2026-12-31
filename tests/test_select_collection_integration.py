@@ -11,7 +11,7 @@ from tools import demo_select_propose as demo
 from tools import select_propose as proposal
 from tools import select_register as register
 from tools import select_collection_capture as cap
-from tools.select_collection import Recorder, Sample, run_auto, run_manual, run_images, main
+from tools.select_collection import Recorder, Sample, run_auto, run_manual, main
 from tools.select_collection_review import review_round
 from tools.select_collection_route import Halt
 from tools.select_collection_simulate import frame, traversal
@@ -35,21 +35,19 @@ class GeneratedBoundary(unittest.TestCase):
                 root = self.base / ("pack" if pack else "all")
                 with cap.Catalog(root) as c:
                     w, keys = traversal(self.detector, c, "all", 2, pack=pack, log=quiet)
-                    self.assertEqual(keys, ["RIGHT"]*3 + ["LEFT"]*3 + ["DOWN"] + ["RIGHT"]*2)
+                    self.assertEqual(keys, ["RIGHT"]*3 + ["DOWN"] + ["LEFT"]*2)
                     self.assertEqual((w.reason, w.songs, w.saved, len(c.paths)),
                                      ("count_limit", 2, 7, 7))
                 with cap.Catalog(root) as c:
                     w, keys = traversal(self.detector, c, "all", 3, pack=pack, log=quiet)
-                    self.assertEqual(keys, ["RIGHT"]*3 + ["LEFT"]*3 + ["DOWN"] +
-                                     ["RIGHT"]*2 + ["LEFT"]*2 + ["DOWN"])
+                    self.assertEqual(keys, ["RIGHT"]*3 + ["DOWN"] + ["LEFT"]*2 + ["DOWN"])
                     self.assertEqual((w.reason, w.songs, w.saved, w.duplicates, len(c.paths)),
                                      ("folder_boundary", 2, 0, 7, 7))
 
     def test_all_first_run_boundary_reverse(self):
         with cap.Catalog(self.root) as c:
             w, keys = traversal(self.detector, c, "all", 3, True, log=quiet)
-            self.assertEqual(keys, ["LEFT"]*3 + ["RIGHT"]*3 + ["DOWN"] +
-                             ["LEFT"]*2 + ["RIGHT"]*2 + ["DOWN"])
+            self.assertEqual(keys, ["LEFT"]*3 + ["DOWN"] + ["RIGHT"]*2 + ["DOWN"])
             self.assertEqual((w.reason, w.saved, len(c.paths)), ("folder_boundary", 7, 7))
 
     def test_down_bounds_and_fresh_folder(self):
@@ -161,7 +159,7 @@ class DriverEntry(unittest.TestCase):
             result = run_auto(source, self.detector, rec, win, mode="all", count=2,
                               clock=clock, sleep=clock.sleep, log=quiet)
             self.assertEqual(result, 0)
-            self.assertEqual(win.taps, ["RIGHT"]*3 + ["LEFT"]*3 + ["DOWN"] + ["RIGHT"]*2)
+            self.assertEqual(win.taps, ["RIGHT"]*3 + ["DOWN"] + ["LEFT"]*2)
             self.assertEqual(len(c.paths), 7)
             self.assertEqual(c.progress["stop_reason"], "count_limit")
 
@@ -181,7 +179,7 @@ class DriverEntry(unittest.TestCase):
     def test_focus_loss_after_arm_never_sends(self):
         clock = FakeClock()
         source = Source(clock)
-        win = Keys(source, clock, focus_loss=1.5)
+        win = Keys(source, clock, focus_loss=1.3)
         with cap.Catalog(self.base/"captures") as c:
             rec = Recorder(c, "down", "mock", log=quiet)
             with self.assertRaises(Halt):
@@ -221,7 +219,7 @@ class DriverEntry(unittest.TestCase):
                 sample = original()
                 # Latest-sample race after the ordinary loop observation
                 # and before the first arrow. No focus manipulation or input.
-                if rec.saved and last[1] >= 2:
+                if rec.saved:
                     return Sample(changed, sample.generation, sample.sequence+1, sample.at, sender_new=True)
                 return sample
             source.poll = poll

@@ -1,5 +1,4 @@
 import unittest
-from PIL import Image
 from tools.select_collection_transition import View, COMMON, SONG
 from tools.select_collection_simulate import frame
 
