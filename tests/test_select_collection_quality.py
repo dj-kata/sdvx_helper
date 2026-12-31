@@ -84,7 +84,7 @@ class DetailRefinementTests(unittest.TestCase):
             with self.subTest(b=b.size):
                 self.assertFalse(detail_refinement(a,b))
 
-    def drive(self,kind,*,delay=.35):
+    def drive(self,kind,*,delay=.35,diagnose_one=True):
         clock=FakeClock()
         source=self.image(0)
         refined=self.image(1)
@@ -160,7 +160,7 @@ class DetailRefinementTests(unittest.TestCase):
             try:
                 app.run_auto(cam,self.detector,rec,keys,mode="all",count=2,
                             clock=clock,sleep=cam.sleep,log=logs.append,
-                            diagnose_one=kind!="post_saved_change")
+                            diagnose_one=diagnose_one)
             except Halt:
                 pass
             frames=[json.loads(l[7:]) for l in logs if l.startswith("[MOVE] ")]
@@ -203,8 +203,21 @@ class DetailRefinementTests(unittest.TestCase):
                 r=self.drive(kind)
                 self.assertEqual(r[:2],(1,["RIGHT"]),r[:3])
 
+    def test_late_unrelated_art_never_saves_or_advances(self):
+        # Both panes show the same coarse placeholder past the normal settle
+        # window. Also exercise All without the single-operation key limit.
+        source = cap.crop_digest(cap.crops(self.image(0)))
+        for single in (True, False):
+            with self.subTest(diagnose_one=single):
+                saved, taps, reason, captures, end, _ = self.drive(
+                    "unrelated_art", delay=1.10, diagnose_one=single)
+                self.assertEqual((saved, taps, captures), (1, ["RIGHT"], [source]))
+                self.assertIn("refinement not proven", reason)
+                self.assertEqual(end["quality"]["state"], "rejected")
+                self.assertEqual(end["quality"]["reason"], "refinement_not_proven")
+
     def test_refinement_after_durable_save_cannot_rebase_or_send(self):
-        r=self.drive("post_saved_change")
+        r=self.drive("post_saved_change",diagnose_one=False)
         self.assertEqual(r[:2],(2,["RIGHT"]),r[:3])
         self.assertIn("stationary arrival proof lost",r[2])
         self.assertEqual(r[3][-1],r[5])
