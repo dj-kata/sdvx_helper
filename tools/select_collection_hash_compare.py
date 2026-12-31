@@ -16,13 +16,18 @@ def jacket_hashes(jacket):
     return int(legacy_hash(jacket), 16), select_hash(jacket)
 
 
-def _thumb(image, row):
-    y = 884 + 174 * row
+def _thumb(image, row, dy=0):
+    y = 884 + 174 * row + dy
     return image.crop((578, y, 724, y + 88))
 
 
 def _hash16(thumb):
     return pack(thumb.convert('L').resize((16, 16), Image.Resampling.LANCZOS).tobytes())
+
+
+def _distances(a, b):
+    return dict(hamming=(_hash16(a) ^ _hash16(b)).bit_count(),
+                rgb_mae=cap.mae(cap.small(a, (24, 16)), cap.small(b, (24, 16))))
 
 
 def compare_rows(before, after):
@@ -34,21 +39,50 @@ def compare_rows(before, after):
     for name, i, j in (('selected', 0, 0), ('above', 0, -1),
                        ('expected', 1, 0), ('below', 2, 1)):
         a, b = _thumb(before, i), _thumb(after, j)
-        pairs[name] = dict(hamming=(_hash16(a) ^ _hash16(b)).bit_count(),
-                           rgb_mae=cap.mae(cap.small(a, (24, 16)), cap.small(b, (24, 16))),
-                           art=move['pairs'][name]['art_state'])
+        dy = move['offset']
+        art = move['pairs'][name]['art_state']
+        registered = None
+        if dy is not None and art != 'missing':
+            registered = _distances(a, _thumb(after, j, dy))
+            registered['art'] = art
+        pairs[name] = dict(source_row=i, current_row=j, fixed=_distances(a, b),
+                           registered=registered)
     return dict(outcome=move['outcome'], offset=move['offset'], pairs=pairs)
+
+
+def badge_evidence(frame):
+    """Keep observed disagreement separate from unavailable calibration."""
+    badge = frame.badge
+    status = badge.get('status', 'unverified')
+    coverage = {k: v['coverage_status'] for k, v in badge.get('coverage', {}).items()}
+    reason = badge.get('reason') if badge else frame.reason
+    if status == 'unverified':
+        for missing in ('outside_calibration', 'calibration_incomplete'):
+            if missing in coverage.values():
+                reason = missing
+                break
+    return dict(status=status, reason=reason, coverage=coverage)
+
+
+def _badge_stop(side, badge):
+    if badge['status'] != 'match':
+        return side + '_badge_' + (badge['reason'] or badge['status'])
+    return None
 
 
 def horizontal_evidence(source, current, step):
     """Static screen consistency only. An unapproved variant always needs review."""
     if step not in (-1, 1):
         raise ValueError('one adjacent slot required')
+    for side, frame in (('source', source), ('destination', current)):
+        stop = _badge_stop(side, badge_evidence(frame))
+        if stop:
+            return stop
     if source.kind != 'chart' or current.kind != 'chart' or source.geometry != current.geometry:
         return 'unverified'
     if source.levels != current.levels:
         return 'level_conflict'
-    if current.slot != source.slot + step or current.badge['status'] != 'match':
+    if current.slot != source.slot + step:
         return 'destination_unverified'
     if not source.identity_ready or not current.identity_ready:
         return 'identity_unverified'
@@ -100,15 +134,17 @@ def compare_stream(detector, source, events, *, key, generation, sequence, at,
         raise ValueError('unsupported operation')
     ob = detector.observe(source)
     first = e.inspect_frame(detector, source, full_observation=ob)
-    if (ob.kind != 'song' or first.kind != 'chart' or not first.identity_ready
-            or first.badge['status'] != 'match'):
-        raise ValueError('source unverified')
+    source_badge = badge_evidence(first)
+    stop = _badge_stop('source', source_badge)
+    if stop or ob.kind != 'song' or first.kind != 'chart' or not first.identity_ready:
+        return dict(source_badge=source_badge, profiles={}, frames=[], failure=None,
+                    veto=stop or 'source_unverified')
     baseline = e.MethodE(detector, ob, key, generation=generation, sequence=sequence, at=at,
                          t_up=t_up, passive=passive, passive_start=passive_start,
                          up=up, source_observation=ob)
     trace = []
     anchor = previous = prior_hashes = start = None
-    screened = True
+    strict = screened = art_clear = True
     count = 0
     veto = None
     fields = {'generation', 'sequence', 'at', 'now', 'sender_new', 'gap_verified'}
@@ -118,13 +154,20 @@ def compare_stream(detector, source, events, *, key, generation, sequence, at,
             raise ValueError('expected complete acquisition facts only')
         rec = baseline.observe(image, **metadata)
         if baseline.first_failure:
+            # Some terminal decisions have an observed badge, others stop
+            # before reading pixels. Never attach the previous frame to them.
+            if rec is not None:
+                trace.append(dict(sequence=rec['sequence'], at=rec['at'],
+                                  badge_evidence=badge_evidence(baseline.last_frame),
+                                  reason=baseline.first_failure['reason']))
             break
         if rec is None:  # cached publication or before release
             continue
         f = baseline.last_frame
         hashes = jacket_hashes(f.parts['jacket']) if f.parts else None
         row = dict(sequence=rec['sequence'], at=rec['at'], quality=f.quality_ready,
-                   levels=f.levels, slot=f.slot, badge=f.badge.get('status'), reason=f.reason,
+                   levels=f.levels, slot=f.slot, badge=f.badge.get('status'),
+                   badge_evidence=badge_evidence(f), reason=f.reason,
                    hashes=hashes, movement=rec['movement'])
         trace.append(row)
         if key == 'DOWN':
@@ -146,8 +189,11 @@ def compare_stream(detector, source, events, *, key, generation, sequence, at,
             veto = 'unstable_destination'
         if not count:
             anchor, start = f, rec['at']
-            screened = True
-        row['signal'] = bool(review_signal(f) and not (key == 'DOWN' and e._same_center(first, f)))
+            strict = screened = art_clear = True
+        row['source_art_retained'] = key == 'DOWN' and e._same_center(first, f)
+        art_clear = art_clear and not row['source_art_retained']
+        row['signal'] = bool(review_signal(f))
+        strict = strict and bool(f.quality_ready)
         screened = screened and row['signal']
         count += 1
         previous, prior_hashes = f, hashes
@@ -158,8 +204,12 @@ def compare_stream(detector, source, events, *, key, generation, sequence, at,
         stable = bool(not (veto or incomplete or report['first_failure']) and count >= 3
                       and changed is not None and (passive or changed <= current['arrival_deadline'])
                       and baseline.at >= start + current['settle_seconds'])
-        profiles[name] = dict(e_movement=current['movement_confirmed'],
+        # Same acquisition window and same non-quality gates on both sides.
+        paired = dict(current=strict, relaxed=screened) if stable and art_clear and not passive else None
+        profiles[name] = dict(quality_comparison=paired,
+                              e_movement=current['movement_confirmed'],
                               e_candidate=current['capture_possible_at'] is not None,
-                              hash_movement=stable, hash_review=stable and screened and not passive,
+                              hash_movement=stable, hash_review=paired is not None and screened,
                               linkage='manual_only', next_key_permission='not_authorized')
-    return dict(profiles=profiles, frames=trace, failure=report['first_failure'], veto=veto)
+    return dict(source_badge=source_badge, profiles=profiles, frames=trace,
+                failure=report['first_failure'], veto=veto)
