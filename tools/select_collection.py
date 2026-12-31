@@ -306,6 +306,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     continue
                 detected = True
                 log(f"[CHANGE] key={key} field={field} ms={(last.at-origin)*1000:.1f}")
+            elif down and last.at >= earliest and not before.change(view, True):
+                # An earlier change may have disappeared. Keep the original deadline.
+                continue
             if view.slot is None or target is not None and view.slot != target:
                 continue
             if crossing:

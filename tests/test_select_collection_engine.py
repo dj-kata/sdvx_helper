@@ -52,6 +52,18 @@ class Game(Simulation):
         return Sample(image, 1, sample.sequence, round(at, 6), True)
 
 
+class ScoreFlash(Game):
+    """One changed publication at +10 ms, independent of actual movement."""
+
+    def poll(self):
+        sample = super().poll()
+        if self.keys and round(sample.at - self.times[-1], 5) == 0.01:
+            image = sample.image.copy()
+            image.paste("white", COMMON["best_score"])
+            return Sample(image, sample.generation, sample.sequence, sample.at, True)
+        return sample
+
+
 class Engine(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -109,6 +121,35 @@ class Engine(unittest.TestCase):
             parts = cap.read_parts(folder)
             for name, box in cap.BOXES.items():
                 self.assertEqual(parts[name], game.images[0, slot].crop(box))
+
+    def test_down_transient_score_does_not_count_as_movement(self):
+        game = ScoreFlash()
+        game.delay = 2
+        with self.assertRaisesRegex(Halt, "timeout"):
+            self.drive(game)
+        metrics = self.cat.progress["metrics"]
+        self.assertEqual((metrics["songs"], metrics["saved"], metrics["duplicates"]), (1, 1, 0))
+        self.assertEqual(metrics["timeouts"], 1)
+        self.assertEqual(game.keys, ["DOWN"])
+        self.assertAlmostEqual(game.now - game.times[0], 1.0)
+
+    def test_down_transient_score_then_late_arrival(self):
+        game = ScoreFlash()
+        game.delay = 0.38
+        self.assertEqual(self.drive(game)["saved"], 2)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 380)
+        self.assertEqual(cap.read_parts(self.cat.paths[1]), cap.crops(frame(1)))
+
+    def test_down_score_then_jacket_only_at_first_eligible_frame(self):
+        game = ScoreFlash()
+        destination = frame()
+        destination.paste(frame(1).crop(cap.BOXES["jacket"]), cap.BOXES["jacket"])
+        game.images[1, 0] = destination
+        game.delay = 0.20
+        self.assertEqual(self.drive(game)["saved"], 2)
+        self.assertTrue(any("field=best_score" in line for line in self.log))
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 250)
+        self.assertEqual(cap.read_parts(self.cat.paths[1]), cap.crops(destination))
 
     def test_T17_no_retry(self):
         game = Game()
