@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image, ImageDraw
 from tools import demo_select_propose as demo
 from tools import select_collection_capture as cap
+from tools.select_propose_image import TAB_X
 
 
 LEVELS = (demo.LEVELS, (3, 8, 14, None))
@@ -31,7 +32,7 @@ def shaded_cell(image, x, *, pack=False):
 
 def shaded_folder(image, *, pack=False):
     """Separate all-song/pack synthetic backgrounds, not real game samples."""
-    for tab in cap.TAB_X:
+    for tab in TAB_X:
         if pack:
             for dx in range(62):
                 v = 24+dx//3

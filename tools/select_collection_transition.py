@@ -1,4 +1,5 @@
 """Key-specific changes on normalized 1080x1920 selection frames."""
+
 from functools import cached_property
 
 import imagehash
@@ -18,15 +19,16 @@ COMMON = {
     "ex_score": (132, 877, 192, 895),
     "lamp": (346, 842, 398, 889),
 }
-SONG = {"bpm": (44, 959, 102, 985),
-        **{f"level{i}": (24+x, 1060, 24+x+2*DIGIT_WIDTH, 1110)
-           for i, x in enumerate(DIGIT_X)}}
+SONG = {
+    "bpm": (44, 959, 102, 985),
+    **{f"level{i}": (24 + x, 1060, 24 + x + 2 * DIGIT_WIDTH, 1110) for i, x in enumerate(DIGIT_X)},
+}
 
 
 def thumbnail(image, rows_up=0):
     y = 884 - 174 * rows_up
     # Stay above the translucent level, BEST and cursor overlays.
-    return imagehash.average_hash(image.crop((578, y, 724, y+80)))
+    return imagehash.average_hash(image.crop((578, y, 724, y + 80)))
 
 
 def movement(before, after):

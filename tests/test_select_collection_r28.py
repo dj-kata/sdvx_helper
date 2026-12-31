@@ -48,6 +48,20 @@ class Recapture(unittest.TestCase):
                              info=self.info if info is None else info,
                              slot=slot, levels=self.levels if levels is None else levels)
 
+    def test_legacy_and_input_wait_recapture_both_directions(self):
+        legacy = dict(self.info, method="spout")
+        timed = dict(legacy, collection_mode="down", quality_origin="DOWN", quality_ms=250, elapsed_ms=260)
+        del timed["stable_frames"], timed["stable_ms"]
+        for number, (saved, current) in enumerate(((legacy, timed), (timed, legacy), (timed, timed))):
+            root = self.root / str(number)
+            with Catalog(root) as cat:
+                original = cat.save(self.parts, Signature.make(self.parts), saved,
+                                    slot=SLOTS[0], levels=self.levels)
+            with Catalog(root) as cat:
+                self.assertEqual(self.check_duplicate(cat, info=current), original)
+                self.assertIsNone(self.check_duplicate(cat, info=dict(timed, elapsed_ms=249)))
+                self.assertIsNone(self.check_duplicate(cat, info=timed, slot=SLOTS[1]))
+
     def test_rebuild_and_distinct_logs(self):
         with Catalog(self.root, status=self.logs.append) as cat:
             self.assertEqual(self.check_duplicate(cat), self.original)

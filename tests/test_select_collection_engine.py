@@ -1,0 +1,236 @@
+"""Exercise the live loop with generated pixels, virtual time and no OS input."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from tests.select_collection_test_support import generated_calibration
+from tools import select_collection_capture as cap
+from tools.select_collection import Recorder, Sample, run_auto
+from tools.select_collection_route import Halt, scan
+from tools.select_collection_simulate import Simulation, frame
+from tools.select_collection_transition import COMMON
+
+
+class Game(Simulation):
+    delay = 0.01
+    stop = None
+    stale = False
+    score_first = False
+
+    def __init__(self, slot=0):
+        super().__init__(slot)
+        self.times = []
+        self.images = {}
+
+    def tap(self, key):
+        self.previous = self.song, self.selected
+        self.times.append(self.now)
+        super().tap(key)
+
+    def check(self):
+        super().check()
+        if self.keys and self.stop and self.now - self.times[-1] >= 0.10:
+            raise Halt(self.stop)
+
+    def poll(self):
+        sample = super().poll()
+        index = self.song, self.selected
+        if self.keys and round(sample.at - self.times[-1], 5) < self.delay:
+            index = self.previous
+        if index not in self.images:
+            self.images[index] = sample.image
+        image = self.images[index]
+        if self.keys and self.score_first and index == self.previous:
+            image = image.copy()
+            image.paste("white", COMMON["best_score"])
+        at = sample.at
+        if self.stale:
+            at -= 0.05
+        return Sample(image, 1, sample.sequence, round(at, 6), True)
+
+
+class Engine(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.cat = self.enterContext(cap.Catalog(root))
+        self.detector = cap.Detector(generated_calibration())
+        self.log = []
+
+    def drive(self, game, mode="down", count=2):
+        recorder = Recorder(self.cat, mode, "spout", log=self.log.append)
+        run_auto(
+            game,
+            self.detector,
+            recorder,
+            game,
+            mode=mode,
+            count=count,
+            clock=lambda: game.now,
+            sleep=game.sleep,
+            log=self.log.append,
+        )
+        return self.cat.progress["metrics"]
+
+    def meta(self):
+        return [json.loads((path / "meta.json").read_text()) for path in self.cat.paths]
+
+    def test_shortest_paths(self):
+        for size, routes in [(3, ["012", "1012", "210"]), (4, ["0123", "10123", "23210", "3210"])]:
+            for slot, route in enumerate(routes):
+                self.assertEqual([slot, *scan(slot, size)], list(map(int, route)))
+
+    def test_T10_T11_T12_T14_T15_T16(self):
+        game = Game()
+        stats = self.drive(game, "all", 3)
+        self.assertEqual(game.keys, ["RIGHT"] * 3 + ["DOWN", "LEFT", "LEFT", "DOWN"])
+        self.assertEqual(stats["reason"], "folder_boundary")
+        self.assertEqual(stats["saved"], 7)
+        self.assertEqual(
+            [m["observed_slot"] for m in self.meta()], [*cap.SLOTS, *reversed(cap.SLOTS[:3])]
+        )
+        self.assertEqual(len({(p / "jacket.png").read_bytes() for p in self.cat.paths}), 7)
+
+    def test_T13_T20_T23(self):
+        game = Game(1)
+        jacket = frame().crop(cap.BOXES["jacket"])
+        for slot in range(4):
+            image = frame(slot=slot)
+            image.paste(jacket, cap.BOXES["jacket"])
+            image.paste((slot * 40, 33, 22), cap.BOXES["title"])
+            game.images[0, slot] = image
+        stats = self.drive(game, "all", 1)
+        self.assertEqual((stats["crossings"], stats["saved"]), (1, 4))
+        self.assertEqual(game.keys, ["LEFT", "RIGHT", "RIGHT", "RIGHT"])
+        self.assertLess(game.times[2] - game.times[1], 0.05)
+        for folder, slot in zip(self.cat.paths, (1, 0, 2, 3), strict=True):
+            parts = cap.read_parts(folder)
+            for name, box in cap.BOXES.items():
+                self.assertEqual(parts[name], game.images[0, slot].crop(box))
+
+    def test_T17_no_retry(self):
+        game = Game()
+        game.delay = 2
+        with self.assertRaisesRegex(Halt, "timeout"):
+            self.drive(game)
+        self.assertEqual(game.keys, ["DOWN"])
+        self.assertEqual(self.cat.progress["metrics"]["timeouts"], 1)
+        self.assertEqual(len(self.cat.paths), 1)
+
+    def test_T18_acquisition_not_poll_time(self):
+        game = Game()
+        game.stale = True
+        self.drive(game)
+        self.assertGreaterEqual(game.now - game.times[0], 0.299)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 250)
+        self.assertNotIn("stable_ms", self.meta()[1]["source"])
+        self.assertEqual(self.meta()[1]["stability"], "input_wait")
+
+    def test_T19_no_second_wait(self):
+        game = Game()
+        game.delay = 0.38
+        self.drive(game)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 380)
+
+    def test_score_before_tab(self):
+        game = Game()
+        game.song = 1
+        game.delay = 0.32
+        game.score_first = True
+        self.drive(game, "all", 1)
+        self.assertIn("field=best_score", next(s for s in self.log if "[CHANGE]" in s))
+        self.assertEqual([m["observed_slot"] for m in self.meta()], list(cap.SLOTS[:3]))
+
+    def test_T21_suspicion_is_advisory(self):
+        game = Game()
+        first, second = frame(), frame(1)
+        second.paste(first.crop((578, 884, 724, 964)), (578, 536))
+        game.images[1, 0] = second
+        stats = self.drive(game, count=3)
+        self.assertEqual((stats["possible_double"], stats["saved"]), (1, 2))
+        self.assertEqual(game.keys, ["DOWN", "DOWN"])
+        self.assertEqual(
+            self.cat.progress["possible_double_moves"],
+            [dict(song=2, previous=self.cat.paths[0].name, capture=self.cat.paths[1].name)],
+        )
+
+    def test_T22_both_match(self):
+        game = Game()
+        second = frame(1)
+        for y in (710, 536):
+            second.paste(frame().crop((578, 884, 724, 964)), (578, y))
+        game.images[1, 0] = second
+        self.assertEqual(self.drive(game)["saved"], 2)
+        self.assertIn("[MOVE] song=2 unknown", self.log)
+
+    def test_inherited_fourth(self):
+        game = Game(3)
+        game.images[2, 3] = frame(0, 3)
+        self.drive(game, count=3)
+        self.assertEqual(game.keys, ["DOWN"] * 2)
+        self.assertEqual([m["observed_slot"] for m in self.meta()], ["APPEND", "exh"])
+        self.assertEqual(self.cat.progress["last_confirmed"]["slot"], "APPEND")
+        self.assertEqual(self.cat.progress["metrics"]["duplicates"], 1)
+
+    def test_stop_during_quality_wait(self):
+        for stop in ("F9 stop", "game lost focus"):
+            game = Game()
+            game.stop = stop
+            with self.assertRaisesRegex(Halt, stop):
+                self.drive(game)
+            self.assertFalse(game.armed)
+            self.assertEqual(game.keys, ["DOWN"])
+            self.assertEqual(len(self.cat.paths), 1)
+
+    def test_failed_save_no_more_keys(self):
+        game = Game()
+        write = cap._write_capture_pngs
+
+        def fail(stage, parts):
+            if game.keys:
+                raise OSError("disk full")
+            write(stage, parts)
+
+        with patch.object(cap, "_write_capture_pngs", fail), self.assertRaises(OSError):
+            self.drive(game, "all", 2)
+        self.assertEqual(game.keys, ["RIGHT"])
+        self.assertEqual(len(self.cat.paths), 1)
+        self.assertEqual(cap.read_parts(self.cat.paths[0]), cap.crops(frame()))
+        self.assertEqual(self.cat.progress["stop_reason"], "disk full")
+
+    def test_unknown_after_down_is_not_a_folder(self):
+        game = Game()
+        image = frame(folder=True)
+        image.paste("white", (73, 1070, 88, 1080))
+        game.images[1, 0] = image
+        with self.assertRaisesRegex(Halt, "timeout"):
+            self.drive(game)
+        self.assertEqual(game.keys, ["DOWN"])
+
+    def test_generation_loss_and_cached_publications(self):
+        for failure in ("generation", "cached", "unconfirmed"):
+            game = Game()
+            poll = game.poll
+
+            def read():
+                sample = poll()
+                if not game.keys:
+                    game.last_sample = sample
+                    return sample
+                if failure == "cached":
+                    return game.last_sample
+                return Sample(
+                    sample.image,
+                    2 if failure == "generation" else 1,
+                    sample.sequence,
+                    sample.at,
+                    failure != "unconfirmed",
+                )
+
+            game.poll = read
+            with self.assertRaises(Halt):
+                self.drive(game)
+            self.assertEqual(game.keys, ["DOWN"])
+            self.assertEqual(len(self.cat.paths), 1)

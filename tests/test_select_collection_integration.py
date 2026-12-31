@@ -14,7 +14,7 @@ from tools import select_collection_capture as cap
 from tools.select_collection import Recorder, Sample, run_auto, run_manual, main
 from tools.select_collection_review import review_round
 from tools.select_collection_route import Halt
-from tools.select_collection_simulate import frame, traversal
+from tools.select_collection_simulate import Simulation, frame, traversal
 
 
 def quiet(_):
@@ -60,8 +60,12 @@ class GeneratedBoundary(unittest.TestCase):
 
     def test_review_round_and_isolated_pr1_roundtrip(self):
         with cap.Catalog(self.root) as c:
-            w, _ = traversal(self.detector, c, "down", 1, log=quiet)
-            self.assertEqual(w.saved, 1)
+            game = Simulation()
+            recorder = Recorder(c, "down", "spout", log=quiet)
+            run_auto(game, self.detector, recorder, game, mode="down", count=1,
+                     clock=lambda: game.now, sleep=game.sleep, log=quiet)
+            self.assertEqual(recorder.saved, 1)
+            self.assertEqual(game.keys, [])
         rounds = self.base / "rounds"
         a, first, resumed = review_round(self.root, rounds, self.cal, status=quiet)
         self.assertFalse(resumed)

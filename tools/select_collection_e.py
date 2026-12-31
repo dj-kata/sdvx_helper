@@ -16,7 +16,6 @@ RIGHT = (578, 884, 724, 972)
 ROWS = {"above": -174, "selected": 0, "below": 174, "two_below": 348}
 MAX_GAP = .350  # processing/acquisition age, never arrival deadline
 OBSERVATION_GAP = .400  # existing general route interval
-OPERATION_LIMIT = 5.
 # Only a local transition registration proposal, not a permitted row jump.
 OFFSET_SEARCH = 12
 # Conservative sharp-edge support (generated detailed/block art controls have
@@ -252,7 +251,6 @@ class FrameEvidence:
     masks: tuple = ()
     left: np.ndarray | None = None
     right: np.ndarray | None = None
-    registered_shift: bool = False
 
     @property
     def eligible(self):
@@ -305,9 +303,6 @@ def inspect_frame(detector, image, geometry=None):
     # badge or no positive number ink cannot masquerade as an available chart.
     if (np.asarray(norm.crop((581,977,635,1021)).convert('L'))>180).sum()<60:
         state.reason='badge_number_ink_unverified';return state
-    # A unique common registration permits negative evidence even when
-    # offset rows cannot establish a positive capture or stable arrival.
-    state.registered_shift = dy not in (None, 0) and rows.get('selected') is not None
     if dy != 0 or rows.get('selected') is None:
         state.reason='list_position_unverified';return state
     if not cap._thumbnail_match(norm):

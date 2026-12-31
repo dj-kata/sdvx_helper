@@ -261,7 +261,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     started = clock()
     last = geometry = None
 
-    def read():
+    def read(*, skip_before=None):
         nonlocal last, geometry
         win.check()
         sample = source.poll()
@@ -278,6 +278,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             return None
         guard(sample.sequence > last.sequence and sample.at > last.at, "acquisition order lost")
         last = sample
+        if skip_before is not None and sample.at < skip_before:
+            return None
         image = apply_region(sample.image, region)
         guard(image.size == geometry[0], "capture geometry changed")
         norm = cap.normalized_rgb(cap.oriented_pixels(image, geometry[2]), geometry)
@@ -289,9 +291,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         detected = key is None
         down = key == "DOWN"
         deadline = origin + TIMEOUT_MS / 1000
+        earliest = origin + QUALITY_MS / 1000
         while clock() < deadline:
             sleep(.005)
-            view = read()
+            # After a horizontal change only the save frame needs decoding.
+            view = read(skip_before=earliest if detected and not down and not crossing else None)
             if view is None or not origin < last.at <= deadline:
                 continue
             if down and view.slot is None and cap.blank_panel(view.panel):
@@ -307,7 +311,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if crossing:
                 stats["crossings"] += 1
                 return view, None
-            if last.at < origin + QUALITY_MS / 1000:
+            if last.at < earliest:
                 continue
             ob = cap.classify(view.image, detector.calibration, geometry, automatic=True)
             if ob.kind == "song":
@@ -316,7 +320,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         stats["timeouts"] += 1
         raise Halt(f"timeout: {key or 'start'} {'selection' if detected else 'transition'}")
 
-    def move(view, key, target=None, crossing=False):
+    def after_write(view):
         # Refresh the baseline after disk I/O. A cached publication alone
         # cannot authorize another input.
         deadline = clock() + .35
@@ -328,6 +332,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             sleep(.005)
         guard(current.slot == view.slot and not view.change(current, True),
               "selection changed before input")
+        return current
+
+    def move(current, key, target=None, crossing=False):
         win.check()
         origin = clock()
         win.tap(key)
@@ -344,12 +351,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 recorder.suspects.append(dict(song=stats["songs"]+1, previous=recorder.last[1].name))
         return after, ob, origin
 
-    def save(ob, origin, event):
+    def save(ob, origin, event, *, new_song=False):
         elapsed = round((last.at-origin)*1000, 3)
         begin = clock()
         win.check()
-        _, path = recorder.record(ob, song_number=stats["songs"], timing={
+        _, path = recorder.record(ob, song_number=stats["songs"] + int(new_song), timing={
             "quality_origin": event, "elapsed_ms": elapsed, "quality_ms": QUALITY_MS})
+        if new_song:
+            stats["songs"] += 1
         log(f"[CAPTURE] song={stats['songs']} slot={ob.slot+1} origin={event} "
             f"frame_ms={elapsed} save_ms={(clock()-begin)*1000:.1f} path={path.name}")
 
@@ -384,20 +393,22 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         event = "F8_release"
         view, ob = acquire(origin)
         while view is not None:
-            stats["songs"] += 1
-            save(ob, origin, event)
+            save(ob, origin, event, new_song=True)
             if mode == "all":
                 seen = {view.slot}
                 for target in scan(view.slot, 3 if ob.levels[3] is None else 4):
                     key = "RIGHT" if (target > view.slot) != reverse else "LEFT"
-                    view, ob, origin = move(view, key, target, target in seen)
+                    # Crossing a collected slot already provided a fresh
+                    # pre-input frame. Only disk writes require a refresh.
+                    current = after_write(view) if ob is not None else view
+                    view, ob, origin = move(current, key, target, target in seen)
                     if target not in seen:
                         save(ob, origin, key)
                         seen.add(target)
             if stats["songs"] == count:
                 break
             event = "DOWN"
-            view, ob, origin = move(view, event)
+            view, ob, origin = move(after_write(view), event)
         reason = "folder_boundary" if view is None else "count_limit"
         return 0
     except BaseException as exc:
