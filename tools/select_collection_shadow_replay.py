@@ -47,6 +47,7 @@ class Acquisition:
     processed_at: float | None = None
     decision_at: float | None = None
     gap_verified: bool = True
+    passive_completed_at: float | None = None
 
 
 def _catalog_snapshot(recorder):
@@ -546,6 +547,17 @@ class ComparisonSession:
             self.post_dropped += 1
             self.post_gap = True
 
+    def complete_passive(self, sample, completed_at, *, post=False):
+        """Seal only this acquisition for E. A-D keep the recognition timestamp."""
+        timeline = self.post_frames if post else self.frames
+        if not self.passive or not timeline:
+            return
+        entry = timeline[-1]
+        sm = entry.sample
+        if ((sm.generation, sm.sequence, sm.at) == (sample.generation, sample.sequence, sample.at)
+                and entry.passive_completed_at is None):
+            entry.passive_completed_at = completed_at
+
     def observe(self,sample,ob,now):
         if self.frames and (self.frames[-1].sample.generation,self.frames[-1].sample.sequence,
                             self.frames[-1].sample.at) == (sample.generation,sample.sequence,sample.at):
@@ -711,8 +723,11 @@ class ComparisonSession:
                     except Exception:
                         pass
                 image = entry.image if isinstance(entry.image, PassivePixels) else apply_region(entry.image,self.region)
+                completed = entry.passive_completed_at
+                if completed is None:
+                    completed = entry.decision_at or entry.processed_at or entry.now
                 record = method_e.observe(image,generation=sm.generation,
-                    sequence=sm.sequence,at=sm.at,now=entry.decision_at or entry.processed_at or entry.now,
+                    sequence=sm.sequence,at=sm.at,now=completed,
                     sender_new=sm.sender_new,gap_verified=entry.gap_verified,
                     full_observation=entry.observation,
                     variant_approved=approved)

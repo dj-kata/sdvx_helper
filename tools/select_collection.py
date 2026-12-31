@@ -431,17 +431,21 @@ def _record_passive_tail(source, win, trace, clock, sleep, archive, comparison,
         if (sample.sequence, sample.at) != (seq, at):
             guard(sample.sequence > seq and sample.at > at, "passive publication regressed")
             seq, at = sample.sequence, sample.at
-            # A poll may itself cross the deadline; do not accept evidence
-            # that was not observed within the original five-second window.
-            if at <= deadline and now <= deadline:
-                archive.note(sample, now, phase="post_a_stop", status="record_only")
+            # An in-window publication returned late must still veto E.
+            # A new publication acquired after the deadline is out of scope.
+            if at <= deadline:
+                completed = now
                 if comparison is not None:
                     # Record-only E failure must never mark the frozen A-D
                     # timeline incomplete. Record the E-specific gap only.
                     try:
                         comparison.observe_passive_record_only(sample, None, now)
+                        completed = clock()
+                        comparison.complete_passive(sample, completed, post=True)
                     except Exception:
                         comparison.post_gap = True
+                if now <= deadline:
+                    archive.note(sample, now, processed_at=completed, phase="post_a_stop", status="record_only")
         wait = min(.05, deadline-clock())
         if wait > 0:
             sleep(wait)
@@ -505,6 +509,7 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                         # Account for every publication, including one whose
                         # observation raises before it can be classified.
                         status = "processing_failed"
+                        completed = None
                         try:
                             if timing:
                                 timing.mark("validation_ms")
@@ -543,7 +548,10 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                             destination_seen |= status == "destination"
                             move_candidate_seen |= bool(trace.w.arrived or
                                                         status in ("destination", "candidate", "skip", "contradiction"))
-                            trace.observe(sample, ob, None, False, clock()-now)
+                            completed = clock()
+                            if comparison is not None:
+                                comparison_safe(comparison, "complete_passive", sample, completed)
+                            trace.observe(sample, ob, None, False, completed-now)
                             if timing:
                                 timing.mark("trace_ms")
                         finally:
@@ -551,7 +559,8 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
                             if archive is not None:
                                 try:
                                     j = getattr(trace.w, "jackets", None)
-                                    archive.note(sample, now, processed_at=clock(), phase="a_active", status=status,
+                                    archive.note(sample, now, processed_at=completed if completed is not None else clock(),
+                                                 phase="a_active", status=status,
                                                  conflict=bool(trace.w.skip or trace.w.conflict is not None),
                                                  old_pairs=None if j is None else j.as_dict())
                                 except Exception:

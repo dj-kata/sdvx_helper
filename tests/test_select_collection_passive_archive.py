@@ -1,4 +1,5 @@
 """Synthetic passive archive regression: same real A route, no OS keys."""
+from contextlib import nullcontext
 from io import BytesIO
 import json
 from pathlib import Path
@@ -34,7 +35,7 @@ class PassiveArchiveTests(unittest.TestCase):
         self.bad = neighbor(self.destination, title(c.copy(), 951), 174)
         self.skip = neighbor(c,b,-174)
 
-    def drive(self, name, frames, *, archive=True, interrupt=None, compare=False):
+    def drive(self, name, frames, *, archive=True, interrupt=None, compare=False, terminal=None):
         clock = FakeClock()
         logs = []
         root = self.root/name
@@ -51,15 +52,37 @@ class PassiveArchiveTests(unittest.TestCase):
                 if camera.start is not None:
                     # Independent 150ms publications in the passive phase;
                     # full five-second evidence fits the existing 320MiB cap.
-                    clock.sleep(.11 if interrupt == "late_poll" else .10)
+                    if terminal:
+                        camera.index += 1
+                        # Independent sender cadence even when A stops before its wait.
+                        clock.sleep(max(0., camera.start + camera.index*.25 - .05 - clock()))
+                    else:
+                        clock.sleep(.11 if interrupt == "late_poll" else .10)
                     elapsed = clock()-camera.start
-                    if elapsed >= .32:
+                    if terminal and camera.index >= 2:
+                        image = frames[min(camera.index-2,len(frames)-1)]
+                    elif elapsed >= .32:
                         image = frames[min(int((elapsed-.32)/.12),len(frames)-1)]
                     if interrupt == "disconnect" and elapsed >= .65:
                         return None
                 return app.Sample(image, 1, round(clock()*1000), clock(), sender_new=True)
         cam = Camera()
         keys = ReceiptKeys(cam,clock)
+        stage_patch = nullcontext()
+        if terminal:
+            from tools.select_collection_e import PassivePixels
+            from tools.select_collection_panes import PaneEvidence
+            stage, delay = terminal
+            owner, method = {"rows": (app.Route, "observe_passive_down"),
+                             "panes": (PaneEvidence, "observe"),
+                             "tail": (PassivePixels, "capture")}[stage]
+            original_stage = getattr(owner, method)
+            def delayed(*args, **kwargs):
+                result = original_stage(*args, **kwargs)
+                if cam.index == 20:
+                    clock.sleep(delay)
+                return result
+            stage_patch = patch.object(owner, method, staticmethod(delayed) if stage=="tail" else delayed)
         original = keys.pressed
         def pressed(k):
             if interrupt == "F9" and k == keys.F9 and cam.start is not None:
@@ -70,7 +93,9 @@ class PassiveArchiveTests(unittest.TestCase):
             logs.append(line)
             if line.startswith("[PASSIVE]"):
                 cam.start = clock()
-        with cap.Catalog(root) as cat:
+                if interrupt == "focus":
+                    keys.focus_loss = cam.start + .65
+        with stage_patch, cap.Catalog(root) as cat:
             rec=app.Recorder(cat,"down","mock",log=log)
             try:
                 app.run_auto(cam,cap.Detector(self.cal),rec,keys,mode="down",count=2,
@@ -121,7 +146,7 @@ class PassiveArchiveTests(unittest.TestCase):
                 self.assertGreater(manifest["omitted_by_stage_limit"],0)
 
     def test_extension_stops_on_f9_and_disconnect(self):
-        for interrupt,reason in (("F9","F9 stop"),("disconnect","passive capture disconnected or stale")):
+        for interrupt,reason in (("F9","F9 stop"),("focus","focus lost"),("disconnect","passive capture disconnected or stale")):
             with self.subTest(interrupt=interrupt):
                 result,metadata,_=self.drive(interrupt,[self.bad,self.destination],interrupt=interrupt)
                 self.assertEqual(result["stop_reason"],"passive row contradiction")
@@ -138,6 +163,36 @@ class PassiveArchiveTests(unittest.TestCase):
         self.assertEqual(a["frames"],b["frames"])
         self.assertGreater(b["method_e"]["record_only_retained"],0)
         self.assertGreater(manifest["record_ended_at"],new["ended_at"])
+
+    def test_terminal_completion_includes_active_work_and_record_only_retention(self):
+        from tests.test_select_collection_e import move_strip
+        for stage in ("rows","panes","tail"):
+            frames = [self.destination]
+            if stage == "tail":
+                # This fixture stops A while E can still evaluate the tail.
+                frames.insert(0,move_strip(self.destination,7))
+            for delay in (.050,.051):
+                with self.subTest(stage=stage,delay=delay):
+                    result,manifest,logs=self.drive(f"{stage}-{delay}",frames,compare=True,
+                                                    terminal=(stage,delay))
+                    self.assertEqual(result["stop_reason"],"passive row contradiction" if stage=="tail"
+                                     else "passive_observation_complete")
+                    last=next(f for f in manifest["frames"] if f["stage"]=="last")
+                    self.assertAlmostEqual(last["acquisition_at"]-result["started_at"],4.95)
+                    e=next(json.loads(line.split(" ",1)[1])["method_e"] for line in logs
+                           if line.startswith("[MOVE_COMPARE] "))
+                    self.assertEqual(len(e["profiles"]),6)
+                    for profile in e["profiles"].values():
+                        self.assertEqual(profile["movement_confirmed"],delay==.050)
+                        self.assertIsNone(profile["capture_possible_at"])
+                        self.assertFalse(profile["continue_candidate"])
+                        self.assertEqual(profile["next_key_permission"],"not_authorized")
+                    if delay>.050:
+                        self.assertEqual(e["first_failure"]["reason"],"operation_limit")
+                        self.assertEqual(e["first_failure"]["sequence"],last["sequence"])
+                    else:
+                        self.assertAlmostEqual(e["frames"][-1]["processed_at"],manifest["deadline"])
+                    self.assertAlmostEqual(last["processed_at"],last["acquisition_at"]+delay)
 
     def test_last_poll_beyond_deadline_is_not_movement_evidence(self):
         result,_,logs=self.drive("late",[self.destination],interrupt="late_poll",compare=True)
