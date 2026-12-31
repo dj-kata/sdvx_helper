@@ -35,7 +35,7 @@ class PassiveArchiveTests(unittest.TestCase):
         self.bad = neighbor(self.destination, title(c.copy(), 951), 174)
         self.skip = neighbor(c,b,-174)
 
-    def drive(self, name, frames, *, archive=True, interrupt=None, compare=False, terminal=None):
+    def drive(self, name, frames, *, archive=True, interrupt=None, compare=False, terminal=None, jackets=False):
         clock = FakeClock()
         logs = []
         root = self.root/name
@@ -100,6 +100,7 @@ class PassiveArchiveTests(unittest.TestCase):
             try:
                 app.run_auto(cam,cap.Detector(self.cal),rec,keys,mode="down",count=2,
                              clock=clock,sleep=clock.sleep,log=log,observe_down=True,
+                             capture_passive_jackets=jackets,
                              compare_movement=compare,passive_archive=path if archive else None)
             except Halt as exc:
                 self.assertIn(str(exc),("passive row contradiction","passive suspected skip"))
@@ -112,6 +113,9 @@ class PassiveArchiveTests(unittest.TestCase):
             self.assertTrue(path.is_file())
             with ZipFile(path) as z:
                 manifest=json.loads(z.read("manifest.json"))
+                if not jackets:
+                    self.assertNotIn("jacket_diagnostics",manifest)
+                    self.assertFalse(any(name.endswith("/jacket.png") for name in z.namelist()))
                 self.assertLessEqual(len(manifest["frames"]),MAX_FRAMES)
                 self.assertEqual(manifest["automatic_inputs"],0)
                 self.assertTrue(manifest["diagnostic_only"])
@@ -249,6 +253,65 @@ class PassiveArchiveTests(unittest.TestCase):
         self.assertEqual(archive.omitted_timings,4)
         self.assertFalse(archive.frames)
 
+    def test_private_jackets_match_retained_publications(self):
+        from tools.select_collection_e import _sharpness
+        result,manifest,logs=self.drive("jackets",[self.destination],compare=True,jackets=True)
+        self.assertEqual(result["outcome"],"completed_move_confirmed")
+        method=next(json.loads(line.split(" ",1)[1])["method_e"] for line in logs
+                    if line.startswith("[MOVE_COMPARE] "))
+        evaluated={row["sequence"]:row for row in method["frames"]}
+        stages={frame["stage"]:frame for frame in manifest["frames"]}
+        evidence=manifest["jacket_diagnostics"]
+        self.assertEqual(set(evidence),{"source","stable_after","last"})
+        with ZipFile(self.root/"jackets"/"passive-frames.zip") as z:
+            self.assertEqual(sum(n.endswith("/jacket.png") for n in z.namelist()),3)
+            for stage,item in evidence.items():
+                self.assertEqual(item["sequence"],stages[stage]["sequence"])
+                self.assertEqual(item["acquisition_at"],stages[stage]["acquisition_at"])
+                ref=self.source if stage=="source" else self.destination
+                with Image.open(BytesIO(z.read(item["file"]))) as im:
+                    self.assertEqual(im.size,(384,384))
+                    self.assertEqual(im.tobytes(),ref.crop(cap.BOXES["jacket"]).tobytes())
+                    ready,quality=_sharpness(im.crop(cap._RECAPTURE_CENTER))
+                self.assertEqual(item["quality_ready"],ready)
+                self.assertEqual(item["quality"],quality)
+                if stage!="source":
+                    row=evaluated[item["sequence"]]
+                    self.assertEqual(row["quality"]["checks"],quality["checks"])
+                    self.assertEqual(set(row["badge_components"]),{"slot","level"})
+
+    def test_jacket_identity_and_missing_stages(self):
+        from tools.select_collection_passive_archive import PassiveArchive
+        from tools.select_collection_e import PassivePixels
+        from types import SimpleNamespace
+        d=cap.Detector(self.cal)
+        geometry=d.observe(self.destination).geometry
+        archive=PassiveArchive(self.root/"unique.zip")
+        archive.generation=1
+        archive.geometry=geometry
+        sample=app.Sample(self.destination,1,7,1.,True)
+        archive.note(sample,1.,phase="post_a_stop",status="record_only")
+        archive.frames["stable_after"]=archive.frames["last"]
+        pixels=PassivePixels.capture(d,self.destination,geometry)
+        entry=SimpleNamespace(sample=sample,image=pixels)
+        comparison=SimpleNamespace(passive=True,first_source=None,witness=None,frames=[],post_frames=[entry])
+        archive.select_jackets(comparison)
+        self.assertIs(archive.jackets[7],pixels.jacket_rgb)
+        archive.finish()
+        with ZipFile(archive.path) as z:
+            items=json.loads(z.read("manifest.json"))["jacket_diagnostics"]
+            self.assertEqual(items["source"]["status"],"stage_missing")
+            self.assertEqual(items["last"]["same_as"],"stable_after")
+            self.assertEqual(sum(n.endswith("/jacket.png") for n in z.namelist()),1)
+        archive.path=self.root/"missing.zip"
+        entry.sample=app.Sample(self.destination,2,7,1.,True)
+        archive.select_jackets(comparison)
+        archive.finish()
+        with ZipFile(archive.path) as z:
+            items=json.loads(z.read("manifest.json"))["jacket_diagnostics"]
+            self.assertEqual(items["last"]["status"],"pixels_missing")
+            self.assertFalse(any(n.endswith("/jacket.png") for n in z.namelist()))
+
     def test_normal_and_cli_scope(self):
         result,manifest,_=self.drive("normal",[self.destination])
         self.assertEqual(result["outcome"],"completed_move_confirmed")
@@ -260,6 +323,8 @@ class PassiveArchiveTests(unittest.TestCase):
                         "panes_ms","archive_ms","wait_ms"):
                 self.assertGreaterEqual(row[key],0)
         self.assertEqual(manifest["record_stop_reason"],"passive_observation_complete")
+        with self.assertRaises(SystemExit):
+            app.main(["--capture-passive-jackets","--mode","down","--simulate"])
         with self.assertRaises(SystemExit) as err:
             app.main(["--capture-passive-frames","--mode","down","--simulate"])
         self.assertEqual(err.exception.code,2)

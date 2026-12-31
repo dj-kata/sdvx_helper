@@ -5,6 +5,7 @@ witnesses. No disk I/O on the acquisition path. A stopped route stays stopped;
 quiet pixels are a recording milestone, not a movement/capture verdict.
 """
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 import json
 from math import isfinite
@@ -21,6 +22,7 @@ ROI = (568, 675, 1056, 1460)
 ROW_OFFSETS = dict(above=-174, selected=0, below=174, two_below=348)
 STAGES = ("source", "first_change", "first_conflict", "stable_after", "last")
 MAX_FRAMES = len(STAGES)
+JACKET_STAGES = ("source", "stable_after", "last")
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,7 @@ class PassiveArchive:
         self.path = Path(path)
         self.geometry = self.region = self.run_id = self.generation = None
         self.frames = {}
+        self.jackets = None
         self.poll_timings = []
         self.omitted_timings = 0
         self.total = self.missing = self.omitted = 0
@@ -187,6 +190,61 @@ class PassiveArchive:
         self.old_end, self.old_reason = old_end, old_reason
         self.record_end, self.record_reason = record_end, record_reason
 
+    def select_jackets(self, comparison):
+        """After disarm, join existing pixels by publication, never by song or proximity."""
+        self.jackets = {}
+        from tools.select_collection_e import PassivePixels
+        if not comparison.passive:
+            return
+        source = comparison.first_source
+        w = comparison.witness
+        frame = self.frames.get("source")
+        if (frame and w and (self.generation, frame.sequence, frame.at) == (w.generation, w.sequence, w.at)
+                and source and source.geometry == self.geometry and source.parts):
+            image = source.parts.get("jacket")
+            if image is not None and image.mode == "RGB" and image.size == (384, 384):
+                self.jackets[frame.sequence] = image.tobytes()
+        wanted = {(f.sequence, f.at) for stage in ("stable_after", "last")
+                  if (f := self.frames.get(stage)) is not None}
+        for entry in (*comparison.frames, *comparison.post_frames):
+            sm = entry.sample
+            if (sm.generation == self.generation and (sm.sequence, sm.at) in wanted
+                    and isinstance(entry.image, PassivePixels) and entry.image.geometry == self.geometry):
+                self.jackets[sm.sequence] = entry.image.jacket_rgb
+
+    def _write_jackets(self, out):
+        from tools.select_collection_e import _sharpness
+        diagnostics, written = {}, {}
+        for stage in JACKET_STAGES:
+            frame = self.frames.get(stage)
+            if frame is None:
+                diagnostics[stage] = {"status": "stage_missing"}
+                continue
+            seq = frame.sequence
+            item = diagnostics[stage] = dict(sequence=seq, acquisition_at=frame.at)
+            if seq in written:
+                item.update(status="same_acquisition", same_as=written[seq])
+                continue
+            rgb = self.jackets.get(seq)
+            if rgb is None or len(rgb) != 384*384*3:
+                item["status"] = "pixels_missing"
+                continue
+            try:
+                image = Image.frombytes("RGB", (384, 384), rgb)
+                center = image.crop(cap._RECAPTURE_CENTER)
+                ready, metrics = _sharpness(center)
+                buf = BytesIO()
+                image.save(buf, "PNG")
+            except (ValueError, TypeError, RuntimeError, OSError, ArithmeticError):
+                item["status"] = "diagnostic_failed"
+                continue
+            path = stage + "/jacket.png"
+            out.writestr(path, buf.getvalue())
+            written[seq] = stage
+            item.update(status="saved", file=path, center_rgb_sha256=sha256(center.tobytes()).hexdigest(),
+                        quality_ready=bool(ready), quality=metrics)
+        return diagnostics
+
     def finish(self):
         if not self.frames:
             return False
@@ -229,5 +287,7 @@ class PassiveArchive:
                             publications_seen=self.total, missing=self.missing, omitted_by_stage_limit=self.omitted,
                             first_gap=self.first_gap, stable_after_is_not_move_confirmation=True,
                             max_saved_stages=MAX_FRAMES, frames=frames)
+            if self.jackets is not None:
+                manifest["jacket_diagnostics"] = self._write_jackets(out)
             out.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, allow_nan=False, indent=2))
         return True

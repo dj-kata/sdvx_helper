@@ -696,7 +696,8 @@ def comparison_safe(comparison, method, *args):
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              diagnostic_archive=None, observe_down=False, diagnose_one=False,
-             movement_archive=None, passive_archive=None, variant_policy=False, compare_movement=False, clock=time.monotonic, sleep=time.sleep, log=log):
+             movement_archive=None, passive_archive=None, capture_passive_jackets=False,
+             variant_policy=False, compare_movement=False, clock=time.monotonic, sleep=time.sleep, log=log):
     """Windows entry point with injected source/clock/key sink for regression."""
     if observe_down or diagnose_one:
         guard(observe_down != diagnose_one and diagnostic_archive is None and count == 2
@@ -705,6 +706,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
           "movement crops require a single-operation diagnostic")
     guard(passive_archive is None or observe_down,
           "passive crops require explicit passive observation")
+    guard(not capture_passive_jackets or (passive_archive is not None and compare_movement),
+          "passive jackets require passive frames and movement comparison")
     passive_record = None
     if passive_archive is not None:
         from tools.select_collection_passive_archive import PassiveArchive
@@ -1607,6 +1610,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         if worker is not None:
             worker.shutdown(wait=True)
         win.disarm()
+        if capture_passive_jackets:
+            # Pin only the requested crops before comparison.finish releases its buffer.
+            try:
+                passive_record.select_jackets(comparison)
+            except Exception:
+                log("[WARN] Passive jacket diagnostics incomplete")
         if comparison is not None:
             # No comparison analysis or I/O until real input is disarmed.
             # Also report invalid/failed taps even when no replay began.
@@ -1731,6 +1740,8 @@ def main(argv=None):
                         help="--diagnose-one only: local bounded raw crop archive")
     parser.add_argument("--capture-passive-frames", action="store_true",
                         help="--observe-down only: bounded right-list recording, including post-A-stop evidence")
+    parser.add_argument("--capture-passive-jackets", action="store_true",
+                        help="opt-in private source/stable/last jacket crops from passive comparison")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--session", type=int, default=1)
     parser.add_argument("--out", type=Path)
@@ -1775,6 +1786,8 @@ def main(argv=None):
         parser.error("--capture-movement-frames requires --diagnose-one")
     if args.capture_passive_frames and not args.observe_down:
         parser.error("--capture-passive-frames requires --observe-down")
+    if args.capture_passive_jackets and not (args.capture_passive_frames and args.compare_movement):
+        parser.error("--capture-passive-jackets requires --capture-passive-frames and --compare-movement")
     if args.simulate:
         if args.mode not in ("down", "all"):
             parser.error("--simulate requires Down or All")
@@ -1860,6 +1873,7 @@ def main(argv=None):
                                     diagnose_one=args.diagnose_one, compare_movement=args.compare_movement,
                                     movement_archive=catalog.root/"movement-frames.zip"
                                     if args.capture_movement_frames else None,
+                                    capture_passive_jackets=args.capture_passive_jackets,
                                     passive_archive=catalog.root/"passive-frames.zip"
                                     if args.capture_passive_frames else None,
                                     diagnostic_archive=root/"start-trace.zip" if args.diagnose_start else None)

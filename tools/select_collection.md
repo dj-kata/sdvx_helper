@@ -29,6 +29,71 @@ Manualは既定で連続待機、F9またはCtrl+Cで停止。指定画像から
 未検証の静止素材としてメタに記録する。フォルダ・暗転・認識不能は保存しない。
 画像入力、手動、ReviewNew、模擬はキーボード送信器を生成しない。
 
+### 第4枠の校正候補をローカルで比較する
+
+従来の7枚（K7）を基準として残す。校正の自動切替はない。既存の
+`-Calibration` / `--calibration` に明示したJSONだけが対象となる。
+[私用校正の形式](select_propose.md)に従い、原本を退避し、PNGを含む作業用コピーで
+候補ごとに別名のJSONを作る。`digits` は同一のまま、`right` の配列に
+`{"image":"example/difficulty.png","slot":"APPEND","level":19}` のように
+目視確認した84×72の原寸PNGを追記する。パスはJSON配下の相対パスのみ。
+同じ枠・レベルの既存行は置き換えない。校正元と評価用の画像は分離する。
+
+|候補|追加する第4枠の表示とレベル|APPENDの見本数（17 / 18 / 19）|
+|---|---|---|
+|K7|基準のMXM 17、GRV 18|1 / 1 / 0|
+|K8|K7にVVD 18|1 / 2 / 0|
+|K10|K8にINF 18、HVN 17|2 / 3 / 0|
+|K11|K10にXCD 19|2 / 3 / 1|
+
+K11の右数字見本は06・13・15・16・17・18・19。表示6種の目視内訳と
+数字の網羅範囲は別。表示種別を譜面キーにせず、認識値は共通の `APPEND`。
+左の選択タブとその位置の数字を期待値とし、非選択の第4枠の存在から補完しない。
+右枠と右数字は独立に照合する。`covered` はそのラベルに有効な見本があることを示し、
+字形の網羅や今回の読取成功は保証しない。受動比較の `method_e.frames` で
+`badge_coverage` と `badge_components.slot` / `.level` の判定・理由・最良候補・
+次点差を確認する。未確定時の最良候補は読取値ではない。右一致でも画質保留は残る。
+
+以下はリポジトリ直下で既存のWindows版uvを使うオフライン読込検査。
+候補ごとに実行し、枚数・内訳と目視ラベルを照合する。同一画素の二重登録や
+相反するラベル、見本の文字不足があれば候補を使わない。
+
+```powershell
+$uvLines = @(Get-Content -LiteralPath .env | Where-Object { $_ -match '^WUV=' })
+if ($uvLines.Count -ne 1) { throw 'Check WUV' }
+$WUV = ($uvLines[0] -split '=',2)[1].Trim().Trim('"').Trim("'")
+if (-not (Test-Path -LiteralPath $WUV -PathType Leaf)) { throw 'Check Windows uv' }
+$k7 = Read-Host '基準K7のJSONの絶対パス'
+$candidate = Read-Host '検査する候補JSONの絶対パス'
+@'
+from pathlib import Path
+import sys
+from tools.select_collection_capture import load_calibration
+base, candidate = [load_calibration(Path(p)) for p in sys.argv[1:]]
+def rows(cal):
+    return [t for t in cal["identity"]["templates"] if t.get("right")]
+def digits(cal):
+    return [t for t in cal["identity"]["templates"] if "digit" in t]
+refs = rows(candidate)
+if len(rows(base)) != 7 or not base["identity"]["complete_digits"] or digits(base) != digits(candidate):
+    raise SystemExit("check K7 and digit templates")
+def label(t):
+    return t["slot"], t["level"], t["pixels_sha256"]
+if not set(map(label, rows(base))).issubset(map(label, refs)):
+    raise SystemExit("missing K7 references")
+if len({t["pixels_sha256"] for t in refs}) != len(refs):
+    raise SystemExit("duplicate or conflicting badge")
+if not all(t["valid_slot"] and t["valid_level"] for t in refs):
+    raise SystemExit("invalid badge ink")
+print(len(refs), {k: len(v) for k, v in candidate["right"].items()})
+'@ | & $WUV run --isolated --locked --python 3.12 python -B -X utf8 - $k7 $candidate
+if ($LASTEXITCODE -ne 0) { throw 'Check calibration' }
+$cal = $k7
+```
+
+比較時だけ候補を指定し、同じ静止画を使う。K7に戻すときは `$cal = $k7`
+として新規出力先を使う。既存の収集・承認データと混在させない。
+
 ### 自動送り (Down / All)
 
 > 現在は通常巡回を保留。下記「1操作の観測」を先に参照。
@@ -706,6 +771,19 @@ A認識、右一覧収録で正規化画素を共有する。次の取得には�
 変換した段階に含まれる。途中停止などで到達しなかった段階は値を持たない。
 50msの待ちは処理後に加わる。各段階の時間は入力遅延を示さず、判定にも使わない。
 方式Eの鮮度350ms・取得間隔400ms・処理を含む5秒期限は別々に確認する。
+
+左ジャケットの原寸が必要な場合のみ、上記3指定に
+`-CapturePassiveJackets`（Pythonは `--capture-passive-jackets`）を追加する。
+既定では左画像を診断ZIPに含めない。観測終了・disarm後に、元の観測と比較バッファから
+`source`、右一覧の静穏候補 `stable_after`、`last` の同一取得の左384×384を
+最大3枚、各段階の `jacket.png` として非公開ZIPに保存する。追加取得は行わない。
+manifestの `jacket_diagnostics` に取得番号・取得時刻、中央344×344のRGBハッシュ、
+画質再計算値を記録。世代・番号・取得時刻・幾何設定が一致しない画素は使わない。
+同一取得は `same_acquisition` の `same_as` を参照。段階なしは `stage_missing`、
+画素なしは `pixels_missing`、診断失敗は `diagnostic_failed`。欠測を他の取得で補わない。
+同じ番号の方式Eの記録と照合する。事後の再計算だけではEの評価・保存許可を意味しない。
+絵柄と低解像度表示を切り分けられない場合は、同じ版の絵の出所と寸法が分かる
+無加工の原寸参照を別途用意して比較する。実測ログ・全画像・校正はローカルで保管する。
 
 本人の目視移動と比較し、未確認ならD2/A2や通常巡回へ進まない。
 ログ・collection-progress.json・passive-frames.zip・目視回答（後日訂正可）を手元の

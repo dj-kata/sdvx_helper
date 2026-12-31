@@ -26,7 +26,8 @@ param(
     [string]$ReviewDir,
     [string]$Addon,
     [string]$Condition,
-    [switch]$PrepareOnly
+    [switch]$PrepareOnly,
+    [switch]$CapturePassiveJackets
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -64,6 +65,7 @@ try {
     if ($CompareMovement) { $cli += "--compare-movement" }
     if ($CaptureMovementFrames) { $cli += "--capture-movement-frames" }
     if ($CapturePassiveFrames) { $cli += "--capture-passive-frames" }
+    if ($CapturePassiveJackets) { $cli += "--capture-passive-jackets" }
     if ($Screen) { $cli += '--screen' }
     if ($PrepareOnly) { $cli += '--prepare-only' }
     Write-Host '[WAIT] Windows uv: preparing fixed dependencies in an isolated environment (.venv unchanged)'

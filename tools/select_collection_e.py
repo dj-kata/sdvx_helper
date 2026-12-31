@@ -274,6 +274,10 @@ class PassivePixels:
             raise ValueError('unverified passive geometry')
         return cls(geometry, tuple(norm.crop(box).tobytes() for box in _TAIL_BOXES))
 
+    @property
+    def jacket_rgb(self):
+        return self.regions[_TAIL_BOXES.index(cap.BOXES['jacket'])]
+
     def restore(self):
         norm = Image.new('RGB', cap.SIZE)
         for box, data in zip(_TAIL_BOXES, self.regions):
@@ -707,6 +711,10 @@ class MethodE:
                  right_vs_source=_mae(self.source_right_raw,f.right),
                  left_vs_window_start=_mae(self.first.left if self.first else None,f.left),
                  right_vs_window_start=_mae(self.first.right if self.first else None,f.right))
+        if self.passive and f.badge:
+            # The left selection, label coverage and actual right pixels are distinct.
+            rec['badge_components'] = {name: f.badge.get(name + '_details')
+                                       for name in ('slot', 'level')}
         if self.key!='DOWN':
             coverage=expected_badge_coverage(self.detector,self.source,self.key,self.up,
                                               'LEFT' if self.up=='RIGHT' else 'RIGHT')
