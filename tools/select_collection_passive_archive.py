@@ -9,9 +9,10 @@ from io import BytesIO
 import json
 from math import isfinite
 from pathlib import Path
+from time import perf_counter
 from zipfile import ZipFile
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 from tools import select_collection_capture as cap
 from tools.select_collection_jackets import evaluate_rows
@@ -43,13 +44,7 @@ def right_roi(image, geometry, region):
     image = cap.apply_region(image, region)
     if image.size != size or angle not in cap.TURN or box != cap.centered(size, angle in (90, 270)):
         return None
-    norm = ImageOps.flip(image) if flip else image
-    norm = norm if box == (0, 0, *size) else norm.crop(box)
-    if angle:
-        norm = norm.transpose(cap.TURN[angle])
-    if norm.size != cap.SIZE:
-        norm = norm.resize(cap.SIZE, Image.Resampling.BILINEAR)
-    return norm.crop(ROI).convert("RGB")
+    return cap.normalized_rgb(cap.oriented_pixels(image, flip), geometry).crop(ROI)
 
 
 def normalized(roi):
@@ -77,12 +72,35 @@ def quiet(a, b):
             and all(a[name].same_art(b[name]) for name in present))
 
 
+class PollTiming:
+    """Wall-clock diagnostics only. Never feed these values to the route."""
+    def __init__(self, archive):
+        self.archive = archive
+        self.previous = perf_counter()
+
+    def acquired(self, sample):
+        sequence = getattr(sample, "sequence", None)
+        self.row = dict(sequence=sequence if type(sequence) is int else None)
+        if len(self.archive.poll_timings) < 101:
+            self.archive.poll_timings.append(self.row)
+        else:
+            self.archive.omitted_timings += 1
+        self.mark("poll_ms")
+
+    def mark(self, name):
+        now = perf_counter()
+        self.row[name] = round((now - self.previous) * 1000, 3)
+        self.previous = now
+
+
 class PassiveArchive:
     """Archive first events and the latest actual observation, not a video."""
     def __init__(self, path):
         self.path = Path(path)
         self.geometry = self.region = self.run_id = self.generation = None
         self.frames = {}
+        self.poll_timings = []
+        self.omitted_timings = 0
         self.total = self.missing = self.omitted = 0
         self.old_end = self.record_end = self.start_at = self.deadline = None
         self.old_reason = self.record_reason = None
@@ -207,6 +225,7 @@ class PassiveArchive:
                             started_at=self.start_at, deadline=self.deadline,
                             a_ended_at=self.old_end, a_stop_reason=self.old_reason,
                             record_ended_at=self.record_end, record_stop_reason=self.record_reason,
+                            poll_timings=self.poll_timings, omitted_timings=self.omitted_timings,
                             publications_seen=self.total, missing=self.missing, omitted_by_stage_limit=self.omitted,
                             first_gap=self.first_gap, stable_after_is_not_move_confirmation=True,
                             max_saved_stages=MAX_FRAMES, frames=frames)

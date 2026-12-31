@@ -6,6 +6,8 @@ PR4's calibration/recognition helpers are reused unchanged.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 import base64
@@ -64,6 +66,53 @@ def crops(image):
     return {name: image.crop(box).convert("RGB") for name, box in BOXES.items()}
 
 
+_passive_poll = ContextVar("passive_poll", default=None)
+
+
+@contextmanager
+def passive_normalization(image, region):
+    """Share only the current passive poll's pixels, never observations or times."""
+    scope = {"raw": image, "region": region, "selected": image if region is None else None}
+    token = _passive_poll.set(scope)
+    try:
+        yield
+    finally:
+        _passive_poll.reset(token)
+        scope.clear()
+
+
+def oriented_pixels(image, flip):
+    """Flip once across auto-rotation attempts, including non-passive reads."""
+    if not flip:
+        return image
+    scope = _passive_poll.get()
+    if scope and scope["selected"] is image:
+        if "flipped" not in scope:
+            scope["flipped"] = ImageOps.flip(image)
+        return scope["flipped"]
+    return ImageOps.flip(image)
+
+
+def normalized_rgb(oriented, geometry):
+    """Keep the existing flip, crop, rotation, resize and RGB conversion order."""
+    scope = _passive_poll.get()
+    share = scope and oriented is scope.get("flipped" if geometry[2] else "selected")
+    if share and scope.get("geometry") == geometry:
+        return scope["rgb"]
+    size, box, _, angle = geometry
+    norm = oriented
+    if box != (0, 0, *size):
+        norm = norm.crop(box)
+    if angle:
+        norm = norm.transpose(TURN[angle])
+    if norm.size != SIZE:
+        norm = norm.resize(SIZE, Image.Resampling.BILINEAR)
+    norm = norm.convert("RGB")
+    if share:
+        scope.update(geometry=geometry, rgb=norm)
+    return norm
+
+
 def apply_region(image, region):
     if region is None:
         return image
@@ -71,6 +120,11 @@ def apply_region(image, region):
     if not (x >= 0 and y >= 0 and w >= 320 and h >= 320
             and x + w <= image.width and y + h <= image.height):
         raise ValueError("capture region outside input")
+    scope = _passive_poll.get()
+    if scope and scope["raw"] is image and scope["region"] == region:
+        if scope["selected"] is None:
+            scope["selected"] = image.crop((x, y, x+w, y+h))
+        return scope["selected"]
     return image.crop((x, y, x+w, y+h))
 
 
@@ -1904,8 +1958,7 @@ class Detector:
         return self._observe(image, verified)
 
     def _observe(self, image, verified, *, remember=False):
-        if self.flip_y:
-            image = ImageOps.flip(image)
+        oriented = oriented_pixels(image, self.flip_y)
         if self.rotate != "auto":
             angles = [int(self.rotate)]
         else:
@@ -1918,13 +1971,8 @@ class Detector:
             box = centered(image.size, angle in (90, 270))
             if min(box[2]-box[0], box[3]-box[1]) < 320:
                 continue
-            norm = image if box == (0, 0, *image.size) else image.crop(box)
-            if angle:
-                norm = norm.transpose(TURN[angle])
-            if norm.size != SIZE:
-                norm = norm.resize(SIZE, Image.Resampling.BILINEAR)
-            norm = norm.convert("RGB")
             geometry = (image.size, box, self.flip_y, angle)
+            norm = normalized_rgb(oriented, geometry)
             if not _ui_gate(norm):
                 continue
             # Do not reinterpret a known selection UI at another rotation

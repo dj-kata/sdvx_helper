@@ -451,6 +451,7 @@ def _record_passive_tail(source, win, trace, clock, sleep, archive, comparison,
 def _passive_down(source, detector, region, win, route, trace, clock, sleep, log, comparison=None,
                   archive=None, source_sample=None):
     """Compare publications only. The manual key time and count are unknown."""
+    from tools.select_collection_passive_archive import PollTiming
     trace.start()
     if archive is not None:
         try:
@@ -475,71 +476,95 @@ def _passive_down(source, detector, region, win, route, trace, clock, sleep, log
         while clock() < deadline:
             guard(not win.pressed(win.F9), "F9 stop")
             win._check_target()  # Allow a manual arrow without sampling it.
+            timing = PollTiming(archive) if archive is not None else None
             sample = source.poll()
             now = clock()
-            # Keep safety checks below even if this poll crossed the
-            # deadline. A publication outside the window is not evidence.
-            if comparison is not None and (sample is None or sample.at <= deadline):
-                comparison_safe(comparison, "poll", sample, now)
-            win._check_target()
-            guard(_sender_fresh(sample, now), "passive capture disconnected or stale")
-            guard(sample.generation == trace.w.generation, "passive generation changed")
-            if (sample.sequence, sample.at) != (seq, at):
-                guard(sample.sequence > seq and sample.at > at, "passive publication regressed")
-                seq, at = sample.sequence, sample.at
-                if start < at <= deadline:
-                    publication = dict(sequence=seq, at=at)
-                    if first_new is None:
-                        first_new = publication
-                    if last_new is not None:
-                        gap = at - last_new["at"]
-                        max_gap = gap if max_gap is None else max(max_gap, gap)
-                    last_new = publication
-                    # Account for every publication, including one whose
-                    # observation raises before it can be classified.
-                    status = "processing_failed"
-                    try:
-                        ob = observe(detector, sample, region)
-                        if comparison is not None:
-                            comparison_safe(comparison, "observe", sample, ob, clock())
-                        route.observe_passive_down(ob, generation=sample.generation, sequence=seq,
-                                                   at=at, after=start)
-                        status = (trace.w.passive_state or "unverified"
-                                  if ob.kind == "song" and ob.sig is not None else "unreadable")
-                        # Passive diagnostic only: independent source/destination
-                        # epochs, never replay a cached or unknown frame. Head
-                        # candidates are deliberately excluded from auto input.
-                        if getattr(ob,"parts",None) and status in ("source_echo","destination"):
-                            from tools.select_collection_panes import PaneEvidence, compare_panes
-                            if status != pane_state:
-                                pane_tracker = PaneEvidence(measure_candidates=True)
-                                pane_state = status
-                            trace.w.passive_panes = pane_tracker.observe(
-                                cap._collection_text_masks(ob.parts,clipped_status=False),
-                                generation=sample.generation,sequence=seq,at=at)
-                            if status == "destination":
-                                trace.w.pane_comparison = compare_panes(
-                                    getattr(trace.w,"source_panes",None),trace.w.passive_panes)
-                        else:
-                            pane_tracker = pane_state = None
-                            trace.w.passive_panes = None
-                        destination_seen |= status == "destination"
-                        move_candidate_seen |= bool(trace.w.arrived or
-                                                    status in ("destination", "candidate", "skip", "contradiction"))
-                        trace.observe(sample, ob, None, False, clock()-now)
-                    finally:
-                        status_counts[status] = status_counts.get(status, 0) + 1
-                        if archive is not None:
-                            try:
-                                j = getattr(trace.w, "jackets", None)
-                                archive.note(sample, now, processed_at=clock(), phase="a_active", status=status,
-                                             conflict=bool(trace.w.skip or trace.w.conflict is not None),
-                                             old_pairs=None if j is None else j.as_dict())
-                            except Exception:
-                                archive.missing += 1
-                    guard(not trace.w.skip, "passive suspected skip")
-                    guard(trace.w.conflict is None, "passive row contradiction")
+            if timing:
+                timing.acquired(sample)
+            with cap.passive_normalization(sample.image if sample is not None else None, region):
+                # Keep safety checks below even if this poll crossed the
+                # deadline. A publication outside the window is not evidence.
+                if comparison is not None and (sample is None or sample.at <= deadline):
+                    comparison_safe(comparison, "poll", sample, now)
+                if timing:
+                    timing.mark("comparison_ms")
+                win._check_target()
+                guard(_sender_fresh(sample, now), "passive capture disconnected or stale")
+                guard(sample.generation == trace.w.generation, "passive generation changed")
+                if (sample.sequence, sample.at) != (seq, at):
+                    guard(sample.sequence > seq and sample.at > at, "passive publication regressed")
+                    seq, at = sample.sequence, sample.at
+                    if start < at <= deadline:
+                        publication = dict(sequence=seq, at=at)
+                        if first_new is None:
+                            first_new = publication
+                        if last_new is not None:
+                            gap = at - last_new["at"]
+                            max_gap = gap if max_gap is None else max(max_gap, gap)
+                        last_new = publication
+                        # Account for every publication, including one whose
+                        # observation raises before it can be classified.
+                        status = "processing_failed"
+                        try:
+                            if timing:
+                                timing.mark("validation_ms")
+                            ob = observe(detector, sample, region)
+                            if timing:
+                                timing.mark("recognition_ms")
+                            if comparison is not None:
+                                comparison_safe(comparison, "observe", sample, ob, clock())
+                            if timing:
+                                timing.mark("metadata_ms")
+                            route.observe_passive_down(ob, generation=sample.generation, sequence=seq,
+                                                       at=at, after=start)
+                            if timing:
+                                timing.mark("rows_ms")
+                            status = (trace.w.passive_state or "unverified"
+                                      if ob.kind == "song" and ob.sig is not None else "unreadable")
+                            # Passive diagnostic only: independent source/destination
+                            # epochs, never replay a cached or unknown frame. Head
+                            # candidates are deliberately excluded from auto input.
+                            if getattr(ob,"parts",None) and status in ("source_echo","destination"):
+                                from tools.select_collection_panes import PaneEvidence, compare_panes
+                                if status != pane_state:
+                                    pane_tracker = PaneEvidence(measure_candidates=True)
+                                    pane_state = status
+                                trace.w.passive_panes = pane_tracker.observe(
+                                    cap._collection_text_masks(ob.parts,clipped_status=False),
+                                    generation=sample.generation,sequence=seq,at=at)
+                                if status == "destination":
+                                    trace.w.pane_comparison = compare_panes(
+                                        getattr(trace.w,"source_panes",None),trace.w.passive_panes)
+                            else:
+                                pane_tracker = pane_state = None
+                                trace.w.passive_panes = None
+                            if timing:
+                                timing.mark("panes_ms")
+                            destination_seen |= status == "destination"
+                            move_candidate_seen |= bool(trace.w.arrived or
+                                                        status in ("destination", "candidate", "skip", "contradiction"))
+                            trace.observe(sample, ob, None, False, clock()-now)
+                            if timing:
+                                timing.mark("trace_ms")
+                        finally:
+                            status_counts[status] = status_counts.get(status, 0) + 1
+                            if archive is not None:
+                                try:
+                                    j = getattr(trace.w, "jackets", None)
+                                    archive.note(sample, now, processed_at=clock(), phase="a_active", status=status,
+                                                 conflict=bool(trace.w.skip or trace.w.conflict is not None),
+                                                 old_pairs=None if j is None else j.as_dict())
+                                except Exception:
+                                    archive.missing += 1
+                                if timing:
+                                    timing.mark("archive_ms")
+                        guard(not trace.w.skip, "passive suspected skip")
+                        guard(trace.w.conflict is None, "passive row contradiction")
+            if timing:
+                timing.mark("checks_ms")
             sleep(.05)
+            if timing:
+                timing.mark("wait_ms")
     except BaseException as exc:
         failure = "Ctrl+C" if isinstance(exc, KeyboardInterrupt) else str(exc)
         a_end = clock()

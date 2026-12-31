@@ -219,6 +219,26 @@ class MethodETests(unittest.TestCase):
                         self.assertEqual(profile['continue_candidate'],reason is None)
                         self.assertEqual(profile['next_key_permission'],'not_authorized')
 
+    def test_passive_final_processing_deadline_is_independent_of_freshness(self):
+        for end,reason in ((5.,None),(5.001,'operation_limit'),
+                           (5.3,'acquisition_identity_or_freshness_unverified')):
+            with self.subTest(end=end):
+                flow=self.method(self.before,passive=True)
+                for i in range(1,21):
+                    at=i*.245
+                    flow.observe(self.after,generation=1,sequence=i,at=at,now=end if i==20 else at)
+                result=flow.finish()
+                if reason:
+                    self.assertEqual(result['first_failure']['reason'],reason)
+                    self.assertEqual(result['first_failure']['sequence'],20)
+                else:
+                    self.assertIsNone(result['first_failure'])
+                for profile in result['profiles'].values():
+                    self.assertEqual(profile['movement_confirmed'],reason is None)
+                    self.assertIsNone(profile['capture_possible_at'])
+                    self.assertFalse(profile['continue_candidate'])
+                    self.assertEqual(profile['next_key_permission'],'not_authorized')
+
     def test_passive_normalization_matches_raw_readout(self):
         from PIL import ImageOps
         from tools.select_collection_e import PassivePixels

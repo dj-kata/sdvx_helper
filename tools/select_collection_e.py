@@ -10,7 +10,7 @@ from math import isfinite
 from hashlib import sha256
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from tools import select_collection_capture as cap
 from tools.select_collection_jackets import compare_jackets, evaluate_rows, observation_rows
@@ -68,19 +68,15 @@ def _normalize(detector, image, geometry):
         if detector.last in angles:
             angles.remove(detector.last)
             angles.insert(0, detector.last)
-    flipped = ImageOps.flip(image) if detector.flip_y else image
+    oriented = cap.oriented_pixels(image, detector.flip_y)
     for angle in angles:
         box = cap.centered(image.size, angle in (90, 270))
         if min(box[2]-box[0], box[3]-box[1]) < 320:
             continue
-        norm = flipped if box == (0, 0, *image.size) else flipped.crop(box)
-        if angle:
-            norm = norm.transpose(cap.TURN[angle])
-        if norm.size != cap.SIZE:
-            norm = norm.resize(cap.SIZE, Image.Resampling.BILINEAR)
-        norm = norm.convert("RGB")
+        candidate = (image.size, box, detector.flip_y, angle)
+        norm = cap.normalized_rgb(oriented, candidate)
         if cap._ui_gate(norm):
-            return norm, (image.size, box, detector.flip_y, angle)
+            return norm, candidate
     return None, None
 
 
