@@ -1,53 +1,90 @@
-# 未統合の自動収集を検証する条件（P2受動を先行）
+# PR #75 自動収集のWindows実機試験
 
-[PR #75](https://github.com/dj-kata/sdvx_helper/pull/75) 専用。main やこの文書の導入ブランチでは実行不可。
-PR #75 の最新最終検証コメントが指定する完全な HEAD/tree に対応する隔離環境でのみ使う。旧手順の固定SHA・キットは流用しない。
-[実機課題 #76](https://github.com/dj-kata/sdvx_helper/issues/76) の解決や操作許可を意味しない。
+PowerShell 7。既存の作業ツリーや .venv、通常版バイナリ、既存収集先には書き込まない。
+ソースの .env に Windows 版 uv の WUV が1行必要。校正 JSON と参照 PNG は既存セットを読み取り専用で使う。
+試験は OBS Spout とゲームを監視できる状態で、一段ずつ行う。
 
-## 開始前の停止条件
+## 1～3　最新HEAD、校正、Simulate
 
-1. Windows PowerShell の隔離checkout直下で `git status --short` が空か確認。
-   PR #75 の最新の独立レビュー対象・最終検証コメントから**完全SHAとtreeの両方**を取得し、常に固定版を比較する。
-   指定SHA/treeに一致しなければ停止し、最新版を推定して別版で実行しない。
-2. [WUVと校正の準備](../../tools/select_collection.md)に従う。既存 .venv は変更せず、校正JSONと参照PNGの組・ハッシュを旧7枚のまま照合。
-   原本、既存の収集先、固定レビューコピーを別媒体に退避し、試行別に新規出力先を使う。送信元・回転も前回確認値を維持。
-3. [オフライン回帰](../../tools/select_collection.md)と[関連事例](../pitfalls.md)を確認。
-   `.\tools\Collect-Select.ps1 -Mode All -Count 3 -Simulate` は人工2曲でキー送信なし。実画像や実機の成功に数えない。
+ソースのルートで実行。PR の最終検証コメントにある SHA と tree を入力する。
+隔離 worktree と試験データは確認のため残す。
 
-## 次の本人試験は P2 受動1回のみ
+```powershell
+$ErrorActionPreference = 'Stop'
+$src = (Get-Location).Path
+$expected = (Read-Host 'PR #75 の検証済み HEAD (40桁)').Trim()
+$tree = (Read-Host '検証済み tree (40桁)').Trim()
+git fetch origin refs/heads/codex/select-jacket-collection
+if ($LASTEXITCODE -ne 0) { throw 'fetch failed' }
+$head = git rev-parse FETCH_HEAD
+if ($head -ne $expected -or (git rev-parse 'FETCH_HEAD^{tree}') -ne $tree) { throw 'HEAD/tree mismatch' }
+$base = Join-Path $env:LOCALAPPDATA ("sdvx-test-" + [guid]::NewGuid())
+$work = Join-Path $base 'source'
+git worktree add --detach $work $head
+if ($LASTEXITCODE -ne 0) { throw 'worktree failed' }
+$line = @(Get-Content -LiteralPath (Join-Path $src '.env') | Where-Object { $_ -match '^WUV=' })
+if ($line.Count -ne 1) { throw 'Check WUV' }
+$wuv = ($line[0] -split '=',2)[1].Trim().Trim('"').Trim("'")
+if (!(Test-Path -LiteralPath $wuv -PathType Leaf)) { throw 'Check Windows uv' }
+Set-Location $work
+Set-Content -LiteralPath .env -Value $line[0] -Encoding utf8NoBOM -NoNewline
+$cal = (Resolve-Path -LiteralPath ((Read-Host '校正JSONの絶対パス').Trim().Trim('"'))).Path
+& $wuv run --isolated --locked --python 3.12 python -B -c 'import sys,SpoutGL,imagehash; from pathlib import Path; from tools.select_collection_capture import load_calibration; c=load_calibration(Path(sys.argv[1])); assert set(c["digits"])==set(range(10)); print(c["identity"]["json_sha256"],len(c["identity"]["templates"]))' $cal
+if ($LASTEXITCODE -ne 0) { throw 'dependency/calibration check failed' }
+.\tools\Collect-Select.ps1 -Mode All -Count 3 -Simulate
+```
 
-FLOOR INFECTION Medley の MXM 18、旧7枚、前回の WUV/送信元/回転を確認。新規出力先で `-ObserveDown -CompareMovement -CapturePassiveFrames` を指定。READY 後に前面で F8 を押して離し、`[PASSIVE]` の表示後に手動で↓を1回だけ押す。自動キー送信は0。A停止が発生しても明示した記録専用経路は元の5秒の枠内のみ後続の右一覧を取得する。F9/失焦/供給断/取得異常では即終了。記録後に A を復活させない。
+校正のハッシュと参照枚数を手元の記録と照合する。模擬試験の期待値は2曲7件、→→→↓←←↓、folder_boundary。実キーは送らない。
 
-`[PASSIVE_RESULT]` を旧Aの判定、`[PASSIVE_RECORD_RESULT]` を記録終了、`[MOVE_COMPARE]` を仮比較として別々に読む。終了コードや撮影候補だけで移動成功と見なさない。目視結果（0/1/2行以上/不明）を必ず別記し、右一覧の原本と照合。後続が未収録なら未評価のまま。
+## 4～12　実機
 
-左画質の同一取得照合が必要な場合のみ、同じ1回に `-CapturePassiveJackets` を追加する。
-[診断手順](../../tools/select_collection.md)に従い、非公開ZIPの取得番号と中央画素の画質指標を照合。
-K7を維持し、追加校正はオフラインで同じ右画像を比較する。
+次の関数を一度定義する。必要なら sender、回転、反転、領域を従来の設定に合わせる。
+各試行で新規出力を使い、ログはその外側に置く。Ctrl+C や F9 で停止後は結果を調べてから再開する。
 
-本人の別指示まで自動単発（D2/A2を含む）・通常巡回を行わない。Manualの撮影のみと確認GUIは別試験。
+```powershell
+function Invoke-SelectionTrial([string]$Mode, [int]$Count) {
+    $script:trial = Join-Path $base ("$Mode-$Count-" + [guid]::NewGuid())
+    $options = @{ Mode=$Mode; Count=$Count; Calibration=$cal; Out=$trial; Sender='Spout_OBS_Filter'; Rotate='auto' }
+    if ($Mode -eq 'Manual') { $options.Once = $true }
+    Write-Host $trial
+    & .\tools\Collect-Select.ps1 @options *>&1 | Tee-Object -FilePath "$trial.log"
+}
+```
 
-## 通常巡回は保留
+初めに楽曲を選択。Manual は撮影のみ。Down / All は READY を確認してからゲームを前面にし、F8 を押して離す。
+開始後は自分で選曲操作をしない。意図しない動作は F9 で中止。以下は**一行ずつ**実行し、結果を確認してから次へ進む。
 
-↓1回で2行進む現象を切り分け中。[観測手順](../../tools/select_collection.md)に従い、許可された監視者が Spout と前面ウィンドウを確認。
-**Down と All は独立して判定する。** [系統別の判定条件と追加の停止条件](../../tools/select_collection.md)を各系統に適用し、試行ごとに新しい出力先を使う。
+```powershell
+Invoke-SelectionTrial Manual 1  # 4　5画像が同じ選択に対応
+Invoke-SelectionTrial Down 2    # 5　↓1回
+Invoke-SelectionTrial Down 10   # 6　↓9回
+Invoke-SelectionTrial All 1     # 7　ADVまたはEXHから。3～4枠を各1回
+Invoke-SelectionTrial All 3     # 8　端から次曲へ。余分な↓なし
+Invoke-SelectionTrial All 3     # 9　3枠と4枠の混在。架空の第4枠なし
+Invoke-SelectionTrial Down 2    # 10　BEST表示あり・なしを含む位置
+Invoke-SelectionTrial Down 2    # 11　パック末尾またはALL最終曲から。1保存で正常終了
+Invoke-SelectionTrial All 100   # 12　短時間試験に問題がない場合の連続試験
+```
 
-以下は今回の続行許可ではない。後日本人が明示判断した時だけ適用する。
+第4枠→3枠曲のEXH→第4枠の引き継ぎは該当箇所から Down 3 でも確認する。
 
-1. 各系統でまず `-ObserveDown`（自動送信0回）を行う。READY 後にゲーム前面で F8 を押して離し、`[PASSIVE]` 後に手動で↓1回。`[PASSIVE_RESULT]` の `completed_move_confirmed` と目視1行がともに必要。終了コード0だけでは判定できず、観測成功も送信許可にはならない。
-2. 当該系統の明示許可がある場合のみ、Down と All を別々に `-DiagnoseOne` で最大1操作ずつ確認する。Down の行移動、All の NOV→ADV について、それぞれ正本の期待条件と目視を照合する。
-3. **自系統の単発診断に成功した系統だけ**通常試験への移行を検討できる。他系統の結果で代用しない。未確認、不一致、矛盾、異常停止なら当該系統を止め、ログで影響範囲を確認する。共通の安全に影響する場合や影響を切り分けられない場合は両方停止。再送・逆補正・自動復帰は行わない。
+## 各試行の確認
 
-## 通常試験には保留解除と系統別の明示許可も必要
+```powershell
+$progress = Get-Content -Raw -LiteralPath (Join-Path $trial 'collection-progress.json') | ConvertFrom-Json
+$progress.stop_reason
+$progress.metrics
+$progress.possible_double_moves | Format-Table
+Select-String -LiteralPath "$trial.log" -Pattern 'CHANGE|CAPTURE|DUPLICATE|MOVE|STOP|SUMMARY'
+Get-ChildItem -LiteralPath $trial -Directory -Filter 'chart_*' | Sort-Object Name | ForEach-Object {
+    $meta = Get-Content -Raw -LiteralPath (Join-Path $_.FullName 'meta.json') | ConvertFrom-Json
+    [pscustomobject]@{ Capture=$_.Name; Slot=$meta.observed_slot; Levels=($meta.observed_levels -join '/'); Ms=$meta.source.elapsed_ms; PNG=@(Get-ChildItem -LiteralPath $_.FullName -Filter '*.png').Count }
+} | Format-Table
+Invoke-Item -LiteralPath $trial
+```
 
-単発成功だけでは開始しない。以下は上記条件を満たした系統の範囲に限る。
-
-[境界確認の正本](../../tools/select_collection.md)に従い Manual 後、Down は2曲、All は2曲から安定後に連続10曲。両方を試す場合は Down、All の順。3枠では EXH まで。4枠との往復で架空枠・二重保存がないことを確認。
-All で末尾残り3曲から Count 3 は次の↓なし、4 はフォルダ到達後の撮影・追加入力とも0。先頭循環は別記録。全曲とパックを分ける。
-
-異常時は F9 または Ctrl+C。フォーカス喪失・Spout途絶・飛びでは追加入力なしを確認し、自動再開しない。
-停止を確認して最終確定枠とログを照合。異常出力は隔離し、既存データに差があれば上書きせず退避物から別の場所へ復元・比較する。
-ログ・ZIP・画像は手元に保全し、版、校正識別子、目視移動、保存数、送信数、停止理由だけを匿名化して[報告](../../docs/development/verification.md)する。
-
-
-非公開回収ZIPには今回の `passive-frames.zip`、試行ログ、collection-progress.json、使用HEAD/treeと本人の目視回答を含める。
-試行別ZIPを新規作成し、外部公開・コミットしない。元画像・校正は旧版を維持し、未収録を補完しない。
+- 原寸の jacket.png でぼけ、切替途中、BEST 帯の保持を確認。title、title_right、difficulty、levels と選択が一致するか照合する。
+- 画面で数えた枠数と charts = saved + duplicates を比較。crossings は通過のみ。重複ならログの既存保存先も確認。各保存先の PNG は5枚。
+- CHANGE は入力から変化フレームまで、CAPTURE の frame_ms は取得まで、save_ms は照合・保存・進捗更新の合計。実機では elapsed_ms と mean_ms も記録する。Simulate の仮想時間とは区別する。
+- possible_double_moves の song、previous、capture と目視の移動量を比較。不足分は手動で再選択。unknown は判定不能。フォルダ自体の保存や追加キーがないことを確認する。
+- 時間切れや失焦は stop_reason と最後の確定先を控える。既存原本や校正を変更せず、画像・ログは非公開で保管する。
