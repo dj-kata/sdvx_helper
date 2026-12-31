@@ -53,3 +53,9 @@ v1の機能は全て網羅したい。
 |自動収集の実機試験（PR #75 限定）|[Runbook](engineering/runbooks/select-collection-test.md)|
 
 固有の詳細は[開発索引](engineering/README.md)から選ぶ。
+
+## Project 節目の確認
+
+途中参加・担当交代時も上記の入口、[Issue・PR運用](docs/development/issue-workflow.md)、[Project節目判断・更新要求](docs/development/project-updates.md)を明示的に読む。承認済み固定refと管理hashを照合する。
+CodexのローカルAGENTS探索とDot等の明示読取を区別し、リンク先の暗黙読込を仮定しない。
+固有手順を優先し、矛盾時は該当操作を保留する。規約導入だけでは受付Issueへの自動投稿・Project更新・standing承認・Secret操作・workflow_dispatchを許可しない。AI自己承認は禁止。P16の実運用は対象ごとの本人受入後に限る。

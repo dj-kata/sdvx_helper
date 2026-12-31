@@ -9,3 +9,5 @@
 - 最新報告URL：〈記入〉
 
 検証欄では[根拠と結果](../verification.md)を区別。詳細は[別紙](verification-report.md)へのリンクでもよい。
+
+Projectが関係する場合は[Project更新記録書式](project-update.md)も参照し、本人の非公開報告と公開記録を分ける。
