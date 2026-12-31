@@ -32,6 +32,7 @@ from tools.select_propose_image import (
 from src.select_addon import parse
 
 SIZE = (1080, 1920)
+TIMEOUT_MS = 1000
 BOXES = {
     "jacket": (78, 225, 462, 609),
     "title": (148, 912, 532, 980),
@@ -804,11 +805,15 @@ _RECAPTURE_CANDIDATES = 8
 
 
 def _timed_capture(info):
+    """Validate the wait recorded at capture, independent of today's quality setting."""
+    if not isinstance(info, dict):
+        return False
+    quality = info.get("quality_ms")
     elapsed = info.get("elapsed_ms")
     return (info.get("method") == "spout" and info.get("collection_mode") in ("down", "all")
             and info.get("quality_origin") in ("F8_release", "DOWN", "LEFT", "RIGHT")
-            and info.get("quality_ms") == 250 and type(elapsed) in (int, float)
-            and 250 <= elapsed <= 1000)
+            and type(quality) is int and type(elapsed) in (int, float)
+            and 0 < quality <= elapsed <= TIMEOUT_MS)
 
 
 def _recapture_context(info, slot, levels):
@@ -1021,6 +1026,8 @@ class Catalog:
                 or any(k in meta and type(meta[k]) is not bool for k in flags)
                 or any(meta.get(k) for k in flags[:3]) or meta.get("stable") is False):
             raise ValueError("capture metadata invalid or transition")
+        if meta.get("stability") == "input_wait" and not _timed_capture(meta.get("source")):
+            raise ValueError("invalid capture timing")
         if {path.name for path in folder.glob("*.png")} != expected:
             raise ValueError("capture PNG set changed or incomplete")
         payloads = {key: proposal.read_bytes(folder/(key+".png"), proposal.MAX_PNG_BYTES)

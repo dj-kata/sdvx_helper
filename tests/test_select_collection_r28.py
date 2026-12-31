@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from tools.select_collection_capture import BOXES, SIZE, SLOTS, Catalog, Signature
+from tools.select_collection_capture import BOXES, SIZE, SLOTS, Catalog, Signature, _timed_capture
 from tools.demo_select_propose import levels_image
 
 
@@ -61,6 +62,48 @@ class Recapture(unittest.TestCase):
                 self.assertEqual(self.check_duplicate(cat, info=current), original)
                 self.assertIsNone(self.check_duplicate(cat, info=dict(timed, elapsed_ms=249)))
                 self.assertIsNone(self.check_duplicate(cat, info=timed, slot=SLOTS[1]))
+
+    def timed(self, quality, elapsed):
+        return dict(method="spout", collection_mode="down", quality_origin="DOWN",
+                    quality_ms=quality, elapsed_ms=elapsed, geometry=self.info["geometry"],
+                    still_input=False, collection_slot=SLOTS[0], capture_region=None)
+
+    def test_invalid_input_wait(self):
+        for quality, elapsed in [(250, 249), (300, 250), (0, 250), (-1, 250), (200, -1),
+                                 (250, 1001), (True, 250), ("250", 250), (250.0, 250),
+                                 (250, True), (250, "250"), (250, None), (None, 250),
+                                 (250, float("inf")), (float("inf"), 300), (250, float("nan"))]:
+            with self.subTest(quality=quality, elapsed=elapsed):
+                self.assertFalse(_timed_capture(self.timed(quality, elapsed)))
+
+    def test_wait_changes_preserve_exact_and_recapture(self):
+        for saved in (250, 200, 300):
+            root = self.root / str(saved)
+            with Catalog(root) as cat:
+                original = cat.save(self.parts, Signature.make(self.parts), self.timed(saved, saved),
+                                    slot=SLOTS[0], levels=self.levels)
+            for current in (200, 250, 300):
+                with self.subTest(saved=saved, current=current), patch("tools.select_collection.QUALITY_MS", current):
+                    with Catalog(root) as cat:
+                        self.assertEqual(cat.duplicate(Signature.make(self.parts)), original)
+                        info = self.timed(current, current + .5)
+                        self.assertEqual(self.check_duplicate(cat, info=info), original)
+
+    def test_corrupt_input_wait_cannot_suppress_save(self):
+        root = self.root / "timed"
+        info = self.timed(250, 250)
+        with Catalog(root) as cat:
+            original = cat.save(self.parts, Signature.make(self.parts), info,
+                                slot=SLOTS[0], levels=self.levels)
+            path = original / "meta.json"
+            meta = json.loads(path.read_text())
+            meta["source"]["elapsed_ms"] = 249
+            path.write_text(json.dumps(meta))
+            self.assertIsNone(cat.duplicate(Signature.make(self.parts)))
+            self.assertIsNone(self.check_duplicate(cat, info=info))
+        with Catalog(root) as cat:
+            self.assertTrue(cat.issues)
+            self.assertEqual(cat.paths, [])
 
     def test_rebuild_and_distinct_logs(self):
         with Catalog(self.root, status=self.logs.append) as cat:

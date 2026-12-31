@@ -18,7 +18,7 @@ from PIL import Image, ImageOps
 from tools import select_propose as proposal
 from tools import select_collection_capture as cap
 from tools.select_collection_capture import (
-    Catalog, Detector, Stable, apply_region, load_calibration,
+    Catalog, Detector, Stable, TIMEOUT_MS, apply_region, load_calibration,
 )
 from tools.select_collection_route import Halt, SLOTS, guard, scan
 from tools.select_collection_transition import View, movement
@@ -248,13 +248,13 @@ def run_manual(source, detector, recorder, *, once=False, region=None, stop=lamb
 
 
 QUALITY_MS = 250
-TIMEOUT_MS = 1000
 
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              clock=time.monotonic, sleep=time.sleep, log=log):
     """One input in flight. Times are receiver acquisition times, never poll counts."""
     guard(mode in ("down", "all") and 1 <= count <= 1000, "invalid route")
+    guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= TIMEOUT_MS, "invalid quality wait")
     guard(set(detector.calibration["digits"]) == set(range(10)), "incomplete digit calibration")
     stats = dict(songs=0, crossings=0, keys=0, timeouts=0, possible_double=0)
     reason = "interrupted"

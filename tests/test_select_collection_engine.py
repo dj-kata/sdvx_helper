@@ -160,6 +160,21 @@ class Engine(unittest.TestCase):
         self.assertEqual(self.cat.progress["metrics"]["timeouts"], 1)
         self.assertEqual(len(self.cat.paths), 1)
 
+    def test_configured_wait_saved_by_recorder(self):
+        for ms in (200, 250, 300):
+            with self.subTest(ms=ms), patch("tools.select_collection.QUALITY_MS", ms):
+                with cap.Catalog(Path(self.enterContext(TemporaryDirectory()))) as catalog:
+                    game = Game()
+                    recorder = Recorder(catalog, "down", "spout", log=self.log.append)
+                    run_auto(game, self.detector, recorder, game, mode="down", count=2,
+                             clock=lambda: game.now, sleep=game.sleep, log=self.log.append)
+                    self.assertEqual(len(catalog.paths), 2)
+                    for path in catalog.paths:
+                        meta = json.loads((path / "meta.json").read_text())
+                        self.assertEqual(meta["stability"], "input_wait")
+                        self.assertEqual(meta["source"]["quality_ms"], ms)
+                        self.assertEqual(meta["source"]["elapsed_ms"], ms)
+
     def test_T18_acquisition_not_poll_time(self):
         game = Game()
         game.stale = True
