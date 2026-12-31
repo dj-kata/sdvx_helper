@@ -476,12 +476,6 @@ class Signature:
                 and (self.exact_key == other.exact_key or
                      all(text_matches(self.titles[i], other.titles[i]) for i in (1, 0, 2))))
 
-    def different_song(self, other):
-        # Both title panes must provide positive different-text evidence. A
-        # failed match or changed artist/artwork is not evidence of next song.
-        return (not self.folder and not other.folder
-                and all(_different_text(self.titles[i], other.titles[i]) for i in (0, 2)))
-
     def same(self, other, settling=False):
         if self.folder != other.folder:
             return False

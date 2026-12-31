@@ -114,14 +114,12 @@ class DetectorTests(unittest.TestCase):
         self.assertFalse(a.sig.same(b.sig))
         c = self.det.observe(frame(title_seed=91))
         self.assertFalse(a.sig.same_song(c.sig))
-        self.assertTrue(a.sig.different_song(c.sig))
-        # Change only one pane: cannot assert a distinct song or same song.
+        # A change in just the right pane also breaks the manual same-song match.
         one = frame()
         one.paste(frame(title_seed=91).crop(cap.BOXES["title_right"]),
                   cap.BOXES["title_right"][:2])
         d = self.det.observe(one)
         self.assertFalse(a.sig.same_song(d.sig))
-        self.assertFalse(a.sig.different_song(d.sig))
 
     def test_scrolling_title_stability_but_not_duplicate_key(self):
         import random
@@ -149,9 +147,6 @@ class DetectorTests(unittest.TestCase):
             self.assertEqual(emitted, i >= 6)
         self.assertTrue(observations[0].sig.same_song(observations[6].sig))
         self.assertNotEqual(observations[0].sig.exact_key, observations[6].sig.exact_key)
-        # A scrolling title cannot be used as positive proof of next-song
-        # identity; require human confirmation if its change is ambiguous.
-        self.assertFalse(observations[0].sig.different_song(observations[6].sig))
 
     def test_flat_no_image_can_be_collected_without_hash_registration(self):
         im = frame()
