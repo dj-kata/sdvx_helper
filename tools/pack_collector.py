@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 
+from tools import pack_export
 from tools import select_collection as all_mode
 from tools import select_collection_capture as cap
 from tools import select_propose as proposal
@@ -180,6 +181,9 @@ class Monitor:
         self.pending = self.confirmed = self.ready_shown = False
         self.field = self.before = self.after = self.distance = None
         self.zip_status = self.verify_status = "not_attempted"
+        self.destination = self.output = self.fallback = None
+        self.export_kind = self.export_location = None
+        self.export_status = self.copy_check = self.explorer = "not_attempted"
         self.reason = "error"
         self.recorder = self.detector = None
         self.sent_songs = self.sent_charts = 0
@@ -287,6 +291,10 @@ class Monitor:
             "zip_error": ("zip_failed" if self.zip_status == "failed" else
                           "verify_failed" if self.verify_status == "failed" else None),
             "zip": self.zip_status, "verification": self.verify_status,
+            "export": self.export_status, "export_kind": self.export_kind,
+            "export_location": self.export_location, "export_verification": self.copy_check,
+            "export_fallback": bool(self.fallback), "fallback_reason": self.fallback,
+            "explorer_open": self.explorer,
             "included_songs": self.sent_songs, "included_charts": self.sent_charts,
         }
         with (root / "diagnostics.txt").open("x", encoding="utf-8-sig") as out:
@@ -405,21 +413,68 @@ def live(root, cal, commit, monitor):
             path = pack_archive.build(root, recorder.submission_paths, reason, commit, identity,
                                       songs=recorder.submission_songs, suspects=recorder.submission_suspects)
             monitor.zip_status, monitor.verify_status = "ok", "failed"
+            expected = pack_export.digest(path)
             report = pack_archive.verify(path)
             monitor.verify_status = "ok"
             monitor.sent_songs, monitor.sent_charts = report["songs"], report["charts"]
+            monitor.output = pack_export.publish(path, expected, report["complete"],
+                                                 monitor.destination, monitor)
         except Exception:
             print("ZIPの作成・確認に失敗しました。提出せず、原本を残して依頼者にご相談ください。")
             return 1
+        print("収集が完了しました" if report["complete"] else "収集が途中で停止しました")
+        if monitor.fallback:
+            print("exeと同じ場所に保存できなかったため、検証済みZIPを別の場所に保存しました。")
         print(f"{report['songs']}曲・{report['charts']}譜面・要確認 {report['review_count']}件")
         for entry in report['low_quality']:
             row = report["captures"][entry - 1]
             print(f"再撮影候補：{row['song']}曲目・{row['slot']}枠目 {row['difficulty']} {row['path']}")
         for song in report["possible_double_moves"]:
             print(f"二重移動の疑い：{song}曲目への移動")
-        print("提出ZIP：" if report["complete"] else "部分ZIP：", path.name)
-        print("画像に個人情報がないか確認し、ZIPだけを渡してください。")
+        print("提出ZIP：" if report["complete"] else "部分ZIP：", monitor.output.name)
+        print("保存先：", monitor.output.parent)
+        if report["complete"]:
+            print("曲数と画像の映り込みを確認し、pack- で始まるZIPだけを渡してください。")
+            print("次のパックは先頭曲を選び、PackCollector.exeをもう一度起動してください。")
+        else:
+            print("部分ZIPは収集が完了していないため、通常の提出には使用しないでください。")
         return 0 if report["complete"] else 1
+
+
+def open_folder(folder):
+    try:
+        os.startfile(str(proposal.safe_path(folder)))
+    except (OSError, ValueError, AttributeError):
+        print("フォルダを開けません。エクスプローラーのアドレス欄に次の場所を入力してください：", folder)
+        return "failed"
+    print("フォルダを開きました：", folder)
+    return "ok"
+
+
+def finish(root, monitor):
+    # live() and its input lock, receiver and key monitor have all exited.
+    output = monitor.output
+    if output and monitor.export_kind == "complete":
+        monitor.explorer = open_folder(output.parent)
+    if root:
+        try:
+            monitor.write(root)
+            print("診断情報：diagnostics.txt（提出不要）")
+        except OSError:
+            print("診断情報を保存できませんでした。")
+    choices = ["Enter：閉じる"]
+    if root:
+        choices.insert(0, "D＋Enter：診断の保存先")
+    if output:
+        choices.insert(0, "O＋Enter：ZIPの保存先")
+    try:
+        choice = input(" ／ ".join(choices) + " > ").strip().lower()
+        if choice == "o" and output:
+            open_folder(output.parent)
+        elif choice == "d" and root:
+            open_folder(root)
+    except (OSError, EOFError, KeyboardInterrupt):
+        pass
 
 
 def main(argv=None):
@@ -443,7 +498,8 @@ def main(argv=None):
     try:
         if not args.check_calibration:
             root = new_root(Path(os.environ["LOCALAPPDATA"]))
-            print("保存先：", root)
+            monitor.destination = home if getattr(sys, "frozen", False) else None
+            print("原本・診断の保存先：", root)
         try:
             monitor.commit = version(home)
             cal = check_calibration(home)
@@ -459,20 +515,8 @@ def main(argv=None):
         print("中止しました。多重起動・OBS接続・保存先を確認してください。原本は削除しません。")
         return 1
     finally:
-        if root:
-            try:
-                monitor.write(root)
-                print("診断情報：diagnostics.txt（提出ZIPの外）")
-            except OSError:
-                print("診断情報を保存できませんでした。")
         if not args.check_calibration:
-            try:
-                if root and input("O + Enter：保存先を開く ／ Enter：閉じる > ").strip().lower() == "o":
-                    os.startfile(str(root))
-                elif not root:
-                    input("Enterで閉じる > ")
-            except (OSError, EOFError, KeyboardInterrupt):
-                pass
+            finish(root, monitor)
 
 
 if __name__ == "__main__":

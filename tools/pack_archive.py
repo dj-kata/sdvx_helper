@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zipfile import ZIP_STORED, ZipFile
@@ -116,7 +117,8 @@ def build(root, captures, reason, commit, calibration, simulated=False, *, songs
     root = proposal.safe_path(root)
     rows = []
     label = ("SIMULATION-" if simulated else "") + ("pack" if reason == "boundary" else "partial")
-    target = root / f"{label}-{uuid4().hex}.zip"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = root / f"{label}-{stamp}-{uuid4().hex[:8]}.zip"
     with TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)/"pending"
         with ZipFile(stage, "x") as z:

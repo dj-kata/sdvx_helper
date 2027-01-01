@@ -116,6 +116,21 @@ def _exercise(root, assets, case):
         root, recorder.submission_paths, result, "1" * 40, detector.calibration["identity"]["json_sha256"],
         simulated=True, songs=recorder.submission_songs, suspects=recorder.submission_suspects)
     manifest = pack_archive.verify(archive)
+    from tools import pack_export
+    # Never use the running executable's directory or launch Explorer here.
+    home = root / "模擬 配布先"
+    home.mkdir()
+    fingerprint = pack_export.digest(archive)
+    copied = pack_export.publish(archive, fingerprint, manifest["complete"], home, monitor)
+    expected_dir = "提出用" if manifest["complete"] else "途中停止"
+    _expect(copied.parent == home / expected_dir and pack_archive.verify(copied) == manifest,
+            "destination verification")
+    blocked = root / "blocked"
+    blocked.mkdir()
+    (blocked / expected_dir).touch()
+    fallback = pack_export.publish(archive, fingerprint, manifest["complete"], blocked, Monitor())
+    _expect(fallback == archive and pack_export.digest(archive) == fingerprint, "local fallback")
+    archive = copied
     full = case == "boundary"
     count = 7 if full else 4 if case == "mismatch" else 1
     _expect(manifest["simulated"] is True and manifest["reason"] == result
