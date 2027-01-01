@@ -47,12 +47,12 @@ function Invoke-SelectionTrial([string]$Mode, [int]$Count) {
 }
 ```
 
-初めに楽曲を選択。Manual は撮影のみ。Down / All は READY を確認してからゲームを前面にし、F8 を普通に短押しする。長押しせず1回で開始できることを確認する。押しっぱなしで起動しても開始しないこと、確認途中で離して READY に戻ったら次の新規押下まで保存・送信しないことも確認する。
+初めに楽曲を選択。Manual は撮影のみ。Down / All は READY を確認してからゲームを前面にし、F8 を0.5秒程度押して離す。押しっぱなしで起動しても開始しないこと、確認途中で離して READY に戻ったら次の新規押下まで保存・送信しないことも確認する。
 開始後は自分で選曲操作をしない。意図しない動作は F9 で中止。以下は**一行ずつ**実行し、結果を確認してから次へ進む。
 
 ```powershell
 Invoke-SelectionTrial Manual 1  # 5画像と選択が一致
-Invoke-SelectionTrial Down 2    # 短押しで開始し、↓1回
+Invoke-SelectionTrial Down 2    # F8で開始し、↓1回
 Invoke-SelectionTrial All 1     # ごりらがいるんだ NOV開始
 Invoke-SelectionTrial All 1     # 同 EXH開始
 Invoke-SelectionTrial All 1     # Enchanté BEST枠あり
@@ -79,7 +79,8 @@ $progress = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $trial 'coll
 $progress.stop_reason
 $progress.metrics
 $progress.possible_double_moves | Format-Table
-Select-String -LiteralPath "$trial.log" -Pattern 'WARN|DIAG|CHANGE|CAPTURE|DUPLICATE|MOVE|STOP|SUMMARY'
+$progress.low_quality_captures | Format-Table song,slot,difficulty,level,frame_ms,sx,sy,quality_skipped,path -AutoSize -Wrap
+Select-String -LiteralPath "$trial.log" -Pattern 'LOW_QUALITY|WARN|DIAG|CHANGE|CAPTURE|DUPLICATE|MOVE|STOP|SUMMARY'
 Get-ChildItem -LiteralPath $trial -Directory -Filter 'chart_*' | Sort-Object Name | ForEach-Object {
     $meta = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $_.FullName 'meta.json') | ConvertFrom-Json
     [pscustomobject]@{ Capture=$_.Name; Slot=$meta.observed_slot; Levels=($meta.observed_levels -join '/'); Ms=$meta.source.elapsed_ms; PNG=@(Get-ChildItem -LiteralPath $_.FullName -Filter '*.png').Count }
@@ -102,4 +103,38 @@ Show-SelectionTrial
 
 ## 画質と所要時間
 
-各試行の後に Show-SelectionTrial で確認する。CAPTURE の sx, sy が両方0.15以上なら frame_ms が800以上で WARN があること。quality_ms は400。metrics の quality_retries（待ち直した譜面数）、quality_skipped_frames（見送り枚数）、low_quality_accepted（低画質採用数）をログと照合する。ALL 100 では画像と件数、所要時間を従来の600 ms固定試験（370保存、339.89秒）と比較する。曲順・条件が異なる場合は記録する。
+Down / All は初回の F8 解放、以後は矢印押下から400 ms以降の有効な新規取得で判定する。sx と sy がともに0.15以上なら待ち直し、通常画質になった時点で保存する。900 ms以降の最初の有効候補も低画質なら警告付きで新規保存し、次へ進む。既存撮影との重複は新規保存に含めない。1000 msの期限を延長せず、古い画像は使わない。
+
+各試行後に Show-SelectionTrial で metrics の quality_retries（待ち直した譜面数）、quality_skipped_frames（見送り枚数）、low_quality_accepted（今回の低画質新規保存数）をログと照合する。ALL 100 は依頼者の旧400～800 ms実測（370保存、低画質3件、278.782秒）と比較し、条件の違いも記録する。
+
+## 低画質保存一覧と手動再収集
+
+新規保存時に WARN、終了時に今回分だけ LOW_QUALITY が出る。0件なら SUMMARY の low_quality_accepted が0で、一覧表示はない。F9やエラー停止時も確定済みの分を確認する。収集先直下の collection-progress.json の low_quality_captures は再開前も含む保存順の履歴。旧版の記録は遡って追加しない。対応済みの行も残るので path で区別し、再撮影先を別途控える。
+
+- song は各実行の開始曲を1とした曲順、slot は左から1～4、difficulty は nov / adv / exh / APPEND。level は選択枠の実測値、observed_levels は左からの全枠（空欄は null）。
+- path は収集先からの相対フォルダ名。frame_ms は起点から取得までの時間、sx / sy は横 / 縦の判定値、quality_skipped はその譜面で見送った枚数。
+
+Windows PowerShell 5.1 で確認する。端末を開き直した場合は $trial に元の収集先の絶対パスを設定する。
+
+```powershell
+$p = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $trial 'collection-progress.json') | ConvertFrom-Json
+$p.low_quality_captures | Format-List *
+```
+
+1. 対象の path 内の title.png、title_right.png、difficulty.png、levels.png と jacket.png で曲・譜面・画質を目視確認する。元の収集を停止し、ゲームでその曲と枠を選び、高画質表示を確認する。
+2. 上の準備を済ませた端末で、次のコマンドを対象ごとに実行する。Manual は F8 不要。安定した選択を1件撮影する。自動画質判定は行わないため、新しい5画像を必ず目視確認する。
+
+```powershell
+$retry = Join-Path $base ("retake-" + [guid]::NewGuid())
+.\tools\Collect-Select.ps1 -Mode Manual -Once -Calibration $cal -Out $retry
+Get-ChildItem -LiteralPath $retry -Directory -Filter 'chart_*'
+```
+
+3. 同一収集先では完全一致・再撮影一致の重複判定がある。上の例は毎回別の空の収集先を使い、原本を変更しない。同じ収集先で重複でも別撮影として残す場合のみ Manual の -ForceOnce を使う。
+4. 元の ReviewNew では低画質の撮影を「再撮影」または却下にして承認対象から外す。再撮影先は次のコマンドで別途レビューする。既存の addon や条件を使う場合は元と同じ -Addon、-Condition を指定する。
+
+```powershell
+.\tools\Collect-Select.ps1 -Mode ReviewNew -Calibration $cal -Out $retry
+```
+
+曲キーと譜面を確認し、高画質の代表だけを承認する。[レビューと書き出し](../../tools/select_review.md)の後、[登録手順](../../tools/select_register.md)に従う。再撮影だけでは既存の承認・登録は変わらない。旧画像をすでに登録した場合は自動置換されないため、登録済みの内容を確認する。

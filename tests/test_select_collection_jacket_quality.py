@@ -80,7 +80,7 @@ class Sequence(Simulation):
                 return Sample(self.folder, 1, sample.sequence, sample.at, True)
             if self.failure == "wrong":
                 return Sample(self.wrong, 1, sample.sequence, sample.at, True)
-        if ms >= 790 and ms < self.gap_until:
+        if ms >= 890 and ms < self.gap_until:
             return self.cached
         if ms < self.recovery:
             sample = Sample(self.low, 1, sample.sequence, sample.at, True)
@@ -115,8 +115,8 @@ class QualityWait(unittest.TestCase):
         self.assertEqual(game.now, 0.555)
         self.assertEqual(self.scores.call_count, 1)
 
-    def drive(self, game, mode="down", count=2):
-        root = Path(self.enterContext(TemporaryDirectory()))
+    def drive(self, game, mode="down", count=2, root=None):
+        root = root or Path(self.enterContext(TemporaryDirectory()))
         self.logs = []
         self.root = root
         with cap.Catalog(root) as cat:
@@ -137,8 +137,8 @@ class QualityWait(unittest.TestCase):
         self.assertEqual(stats, json.loads(self.logs[-1].removeprefix("[SUMMARY] ")))
         return stats
 
-    def test_recovery_originals_and_800_normal(self):
-        for ms in (400, 520, 800):
+    def test_recovery_originals_through_900(self):
+        for ms in (400, 520, 800, 860, 900):
             game = Sequence(recovery=ms)
             self.scores.reset_mock()
             stats = self.drive(game)
@@ -147,14 +147,15 @@ class QualityWait(unittest.TestCase):
             self.assertEqual(stats["quality_retries"], int(ms > 400))
             self.assertEqual(stats["quality_skipped_frames"], skipped)
             self.assertEqual(stats["low_quality_accepted"], 0)
-            self.assertFalse(any(s.startswith("[WARN]") for s in self.logs))
+            self.assertFalse(any(s.startswith(("[WARN]", "[LOW_QUALITY]")) for s in self.logs))
+            self.assertEqual(self.progress()["low_quality_captures"], [])
             self.assertEqual(cap.read_parts(self.paths[1]), cap.crops(frame(1)))
             source = json.loads((self.paths[1] / "meta.json").read_text())["source"]
             self.assertEqual((source["quality_ms"], source["elapsed_ms"]), (400, ms))
             self.assertEqual(game.keys, ["DOWN"])
 
     def test_limit_and_missing_publications(self):
-        for gap, elapsed, skips in ((0, 800, 40), (840, 840, 39)):
+        for gap, elapsed, skips in ((0, 900, 50), (950, 950, 49)):
             game = Sequence(gap_until=gap)
             stats = self.drive(game, count=3)
             self.assertEqual((stats["songs"], stats["saved"], stats["duplicates"]), (2, 2, 0))
@@ -172,6 +173,82 @@ class QualityWait(unittest.TestCase):
             captures = [s for s in self.logs if s.startswith("[CAPTURE]")]
             self.assertEqual(len(captures), 2)
             self.assertIn(f"quality_skipped={skips} low_quality_accepted=1", captures[-1])
+
+            (entry,) = self.progress()["low_quality_captures"]
+            self.assertEqual(
+                entry,
+                dict(
+                    song=2,
+                    slot=1,
+                    difficulty=meta["observed_slot"],
+                    level=meta["observed_levels"][0],
+                    observed_levels=meta["observed_levels"],
+                    path=self.paths[1].name,
+                    frame_ms=elapsed,
+                    sx=0.3,
+                    sy=0.3,
+                    quality_skipped=skips,
+                ),
+            )
+            self.assertTrue(self.logs[-3].startswith("[LOW_QUALITY] 1 "))
+            for field in (
+                "song",
+                "slot",
+                "difficulty",
+                "level",
+                "path",
+                "frame_ms",
+                "sx",
+                "sy",
+                "quality_skipped",
+            ):
+                self.assertIn(f"{field}={entry[field]}", self.logs[-2])
+
+    def progress(self):
+        return json.loads((self.root / cap.PROGRESS).read_text())
+
+    def test_new_low_saves_only_across_restart(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        (root / cap.PROGRESS).write_text('{"schema":1}')
+        self.scores.side_effect = None
+        self.scores.return_value = (0.25, 0.35)
+        stats = self.drive(Simulation(slot=1), "all", 1, root)
+        rows = self.progress()["low_quality_captures"]
+        self.assertEqual((stats["low_quality_accepted"], stats["crossings"]), (4, 1))
+        self.assertEqual([r["slot"] for r in rows], [2, 1, 3, 4])
+        self.assertEqual([r["path"] for r in rows], [p.name for p in self.paths])
+        self.assertTrue(self.logs[-6].startswith("[LOW_QUALITY] 4 "))
+        stats = self.drive(Simulation(), "down", 2, root)
+        self.assertEqual((stats["duplicates"], stats["low_quality_accepted"]), (1, 1))
+        history = self.progress()["low_quality_captures"]
+        self.assertEqual(history[:-1], rows)
+        self.assertEqual(history[-1]["song"], 2)
+        self.assertTrue(self.logs[-3].startswith("[LOW_QUALITY] 1 "))
+        self.assertIn(history[-1]["path"], self.logs[-2])
+        self.assertEqual(sum(s.startswith("[WARN]") for s in self.logs), 1)
+
+    def test_stop_keeps_only_committed_entries(self):
+        self.scores.side_effect = None
+        self.scores.return_value = (0.25, 0.35)
+        write = cap._write_capture_pngs
+        for stop in ("F9 stop", "disconnect", "disk full"):
+            game = Sequence(failure=stop)
+
+            def save(stage, parts):
+                if game.keys:
+                    raise OSError("disk full")
+                write(stage, parts)
+
+            with self.subTest(stop=stop), patch.object(cap, "_write_capture_pngs", save):
+                with self.assertRaises(OSError if stop == "disk full" else Halt):
+                    self.drive(game)
+                progress = self.progress()
+                self.assertEqual(progress["metrics"]["low_quality_accepted"], 1)
+                self.assertEqual(
+                    [r["path"] for r in progress["low_quality_captures"]], [self.paths[0].name]
+                )
+                self.assertIn(self.paths[0].name, self.logs[-2])
+                self.assertEqual(len(self.paths), 1)
 
     def test_timeout_and_protections(self):
         for failure in ("F9 stop", "game lost focus", "disconnect", "wrong", "cached"):

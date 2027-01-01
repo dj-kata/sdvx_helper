@@ -139,6 +139,9 @@ class Recorder:
         self.current_slots = {}
         self.song_number = None
         self.suspects = list(catalog.progress.get("possible_double_moves", []))
+        if mode in ("down", "all"):
+            self.low_quality_captures = catalog.progress.setdefault("low_quality_captures", [])
+            guard(isinstance(self.low_quality_captures, list), "invalid low_quality_captures in progress")
 
     def record(self, ob, *, stable_frames=None, stable_ms=None, song_number=None, timing=None):
         guard(ob.kind == "song" and ob.slot in range(4), "not a verified song")
@@ -162,6 +165,14 @@ class Recorder:
                                      slot=SLOTS[ob.slot], levels=ob.levels)
             status = "saved"
             self.saved += 1
+            if timing is not None and ob.quality is not None and ob.quality.low:
+                # Append only after commit, before the existing atomic progress write.
+                self.low_quality_captures.append(dict(
+                    song=song_number, slot=ob.slot + 1, difficulty=SLOTS[ob.slot],
+                    level=ob.levels[ob.slot], observed_levels=list(ob.levels),
+                    path=path.name, frame_ms=timing["elapsed_ms"],
+                    sx=ob.quality.sx, sy=ob.quality.sy, quality_skipped=ob.quality.skipped,
+                ))
         else:
             path, status = old, "duplicate"
             self.duplicates += 1
@@ -248,7 +259,7 @@ def run_manual(source, detector, recorder, *, once=False, region=None, stop=lamb
 
 
 QUALITY_MS = 400
-QUALITY_LIMIT_MS = 800
+QUALITY_LIMIT_MS = 900
 MAX_COUNT = 10_000
 
 
@@ -258,8 +269,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     guard(mode in ("down", "all") and 1 <= count <= MAX_COUNT, "invalid route")
     guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= QUALITY_LIMIT_MS <= TIMEOUT_MS, "invalid quality wait")
     guard(set(detector.calibration["digits"]) == set(range(10)), "incomplete digit calibration")
+    history = recorder.low_quality_captures
+    first_new = len(history)
     stats = dict(songs=0, crossings=0, keys=0, timeouts=0, possible_double=0,
-                 quality_retries=0, quality_skipped_frames=0, low_quality_accepted=0)
+                 quality_retries=0, quality_skipped_frames=0)
     reason = "interrupted"
     started = clock()
     last = geometry = None
@@ -378,7 +391,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         elapsed = round((last.at-origin)*1000, 3)
         begin = clock()
         win.check()
-        _, path = recorder.record(ob, song_number=stats["songs"] + int(new_song), timing={
+        status, path = recorder.record(ob, song_number=stats["songs"] + int(new_song), timing={
             "quality_origin": event, "elapsed_ms": elapsed, "quality_ms": QUALITY_MS})
         if new_song:
             stats["songs"] += 1
@@ -386,11 +399,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         quality = ob.quality
         details = (f"song={stats['songs']} slot={ob.slot+1} difficulty={SLOTS[ob.slot]} "
                    f"frame_ms={elapsed} sx={quality.sx:.6f} sy={quality.sy:.6f} path={path.name}")
-        if quality.low:
-            stats["low_quality_accepted"] += 1
+        accepted = quality.low and status == "saved"
+        if accepted:
             log(f"[WARN] low quality at wait limit {details}")
         log(f"[CAPTURE] {details} origin={event} save_ms={save_ms:.1f} "
-            f"quality_skipped={quality.skipped} low_quality_accepted={int(quality.low)}")
+            f"quality_skipped={quality.skipped} low_quality_accepted={int(accepted)}")
 
     try:
         log("[WAIT] 楽曲を選択し、READY後にゲーム前面でF8を押して離す。F9停止")
@@ -451,6 +464,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         total = round((clock()-started)*1000, 2)
         stats.update(charts=charts, elapsed_ms=total, mean_ms=round(total/charts, 2) if charts else None,
                      saved=recorder.saved, duplicates=recorder.duplicates, reason=reason)
+        captures = history[first_new:]
+        stats["low_quality_accepted"] = len(captures)
+        if captures:
+            log(f"[LOW_QUALITY] {len(captures)} captures require review")
+            for item in captures:
+                log("song={song} slot={slot} difficulty={difficulty} level={level} "
+                    "frame_ms={frame_ms} sx={sx:.6f} sy={sy:.6f} "
+                    "quality_skipped={quality_skipped} path={path}".format(**item))
         log("[SUMMARY] " + json.dumps(stats, ensure_ascii=False))
         recorder.finish(reason, songs=stats["songs"], metrics=stats)
 
