@@ -75,6 +75,13 @@ manifest の low_quality は撮影順（1始まり）、possible_double_moves �
 
 通常Allは12 ms・待機なし・1秒のまま。Packは50/0/1500 ms。追加待機後も新たな取得と位置確認が必須。開始は従来の1秒、各遷移はキー押下時点からの固定期限で、再送なし。1秒超の実測値は丸め込まない。受領時はR7のpack_archiveで検査する（旧ツールの上限は1秒）。提出形式・切り抜きは同じ。
 
-diagnostics.txt の press_status / release_status はOS応答、actual_hold_ms は高分解能のAPI完了間隔。ゲーム側の受付を示さない。prior_keys は直前3回まで。fresh_frames は遷移評価対象の新規UIフレーム数。same_slot_frames だけなら移動未観測、first_change_field がスコア等なら周辺変化の可能性。expected_slot_frames と classification_failures は枠移動後の読取失敗、unknown_slot_frames は枠不明、quality_rejected_frames は画質待ち。APPENDは第4枠。DOWNは同枠の別曲もあるので枠だけで成否を決めない。
+diagnostics.txt の press_status / release_status はOS応答、actual_hold_ms は高分解能のAPI完了間隔。ゲーム側の受付を示さない。prior_keys は直前19回（最新は別欄）まで。fresh_frames は遷移評価対象の新規UIフレーム数。same_slot_frames だけなら移動未観測、first_change_field がスコア等なら周辺変化の可能性。expected_slot_frames と classification_failures は枠移動後の読取失敗、unknown_slot_frames は枠不明、quality_rejected_frames は画質待ち。APPENDは第4枠。DOWNは同枠の別曲もあるので枠だけで成否を決めない。
 
 横移動タイムアウト時は前面・新鮮な直近観測・両画像の選曲UIと曲表示・枠・レベルを確認できた場合だけ原本側に levels_before.png / levels_timeout.png（488×112）を保存。失敗しても停止理由は維持。診断、設定、画像は提出しない。実機ではゲーム単体の映像に限定し、目視で選択枠と曲数を照合する。
+
+## R8：方向別設定と観測統計
+
+LEFT/RIGHT は Horizontal、DOWN は Vertical。項目ごとに方向指定→R7共通指定→初期値の順。上書きされる値も検査し、不正なら入力しない。既存INIは変更しない。
+
+diagnostics.txt の observed_new は F8 解放以降に順序・鮮度を通った新規観測、evaluated_ui は待機中のデコード省略やUI不成立を除いた数。observed_fps は収集側の実効値で、処理・保存時間を含み送信側FPSや連番欠落率を表さない。interval_ms は新規取得の間隔。max_no_new_ms は開始・終了端も含む。平均・最大・最小は全体、中央値は直近2048標本（2件以上）、p95は同20件以上のみ。
+各方向の requests は送信要求、accepted / released はOS応答。expected_ms は横なら変化判定後の期待枠、DOWNなら変化後に曲として分類できた最初の候補（別曲の保証ではない）。capture_ms は画質待ち後の採用フレーム時刻まで。saved は保存成功数、通過・正常境界は除外。last_fresh_age_ms は待ち切れ時の最終新規フレームの経過時間。ゲーム側の入力受理は推測しない。

@@ -1,4 +1,5 @@
 """Pack-only public settings and bounded, local input diagnostics."""
+from collections import deque
 from dataclasses import dataclass
 import re
 import stat
@@ -8,19 +9,29 @@ from tools import select_collection_capture as cap
 NAME = "PackCollector.ini"
 TEMPLATE = """; PackCollector 動作設定（ミリ秒）。通常は変更不要です。
 ; 保存後は再起動してください。長押しによる二重移動に注意。
+; Horizontal は難易度（左右）、Vertical は楽曲（下）です。
 [Input]
 ; 押下時間 10～80。反映しない場合だけ 70、80 の順に試す
-KeyHoldMs = 50
+HorizontalKeyHoldMs = 50
+VerticalKeyHoldMs = 50
 ; 送信前待機 0～500。必要なら 50、100 の順に試す
-PreInputDelayMs = 0
+HorizontalPreInputDelayMs = 0
+VerticalPreInputDelayMs = 0
 
 [Capture]
 ; 遷移待ち 1000～5000。タイムアウトしても再送しません
-TransitionTimeoutMs = 1500
+HorizontalTransitionTimeoutMs = 1500
+VerticalTransitionTimeoutMs = 1500
 """.encode("utf-8-sig")
 RULES = {("Input", "KeyHoldMs"): (10, 80),
          ("Input", "PreInputDelayMs"): (0, 500),
          ("Capture", "TransitionTimeoutMs"): (1000, 5000)}
+
+
+COMMON = tuple(RULES)
+for section, name in COMMON:
+    for prefix in ("Horizontal", "Vertical"):
+        RULES[section, prefix + name] = RULES[section, name]
 
 
 @dataclass(frozen=True)
@@ -29,6 +40,19 @@ class Settings:
     pre_input_delay_ms: int = 0
     transition_timeout_ms: int = 1500
     config_source: str = "default"
+    vertical: tuple | None = None
+
+    def direction(self, key):
+        if key == "DOWN" and self.vertical is not None:
+            return self.vertical
+        return self.key_hold_ms, self.pre_input_delay_ms, self.transition_timeout_ms
+
+    def show(self):
+        print("動作モード：自動収集")
+        for label, key in (("難易度変更（左右）", "RIGHT"), ("楽曲変更（下）", "DOWN")):
+            hold, delay, limit = self.direction(key)
+            print(f"【{label}】キー押下時間 {hold} ms / 送信前待機時間 {delay} ms / "
+                  f"画面遷移タイムアウト {limit} ms")
 
 
 def load(home):
@@ -58,8 +82,63 @@ def load(home):
                 or not RULES[pair][0] <= int(value) <= RULES[pair][1]):
             raise ValueError(number)
         values[pair] = int(value)
-    return Settings(*(values.get(pair, default) for pair, default in
-                      zip(RULES, (50, 0, 1500))), config_source="ini")
+    def resolve(prefix):
+        return tuple(values.get((section, prefix + name), values.get((section, name), default))
+                     for (section, name), default in zip(COMMON, (50, 0, 1500)))
+
+    horizontal, vertical = resolve("Horizontal"), resolve("Vertical")
+    return Settings(*horizontal, "ini", vertical if vertical != horizontal else None)
+
+
+class Times:
+    """Whole-session moments, nearest-rank percentiles over a bounded tail."""
+    def __init__(self):
+        self.samples = deque(maxlen=2048)
+        self.n = self.total = 0
+        self.high = self.low = None
+
+    def add(self, ms):
+        self.samples.append(ms)
+        self.high = max(self.high, ms) if self.n else ms
+        self.low = min(self.low, ms) if self.n else ms
+        self.n += 1
+        self.total += ms
+
+    def report(self):
+        if not self.n:
+            return None
+        data = sorted(self.samples)
+        n = len(data)
+        return dict(n=self.n, mean=round(self.total/self.n, 3), min=round(self.low, 3),
+                    max=round(self.high, 3), tail=n,
+                    median=round((data[(n-1)//2]+data[n//2])/2, 3) if n >= 2 else None,
+                    p95=round(data[(95*n-1)//100], 3) if n >= 20 else None)
+
+
+class Frames:
+    def __init__(self):
+        self.start = self.last = None
+        self.gaps = Times()
+        self.max_wait = self.count = self.evaluated = 0
+
+    def fresh(self, now):
+        if self.start is None:
+            return
+        self.count += 1
+        if self.last is not None:
+            self.gaps.add((now-self.last)*1000)
+        self.max_wait = max(self.max_wait, now-(self.start if self.last is None else self.last))
+        self.last = now
+
+    def report(self, end):
+        if self.start is None or end is None:
+            return {}
+        duration = end - self.start
+        return dict(observation_s=round(duration, 3), observed_new=self.count,
+                    evaluated_ui=self.evaluated, observed_fps=round(self.count/duration, 2)
+                    if self.count >= 2 and duration > 0 else None, interval_ms=self.gaps.report(),
+                    max_no_new_ms=round(1000*max(self.max_wait, end-(
+                        self.start if self.last is None else self.last)), 3))
 
 
 def slot(index):
@@ -70,13 +149,44 @@ class Trace:
     def __init__(self):
         self.fields = {}
         self.history = []
+        self.frames = Frames()
+        self.counts = {key: dict(requests=0, accepted=0, released=0, saved=0, timeout=0, unexpected=0)
+                       for key in ("LEFT", "RIGHT", "DOWN")}
+        self.times = {key: {field: Times() for field in (
+            "requested_hold_ms", "actual_hold_ms", "first_change_ms", "expected_ms", "capture_ms")}
+                      for key in self.counts}
+        self.serial = 0
         self.before = self.latest = None
 
+    def close(self, result):
+        f = self.fields
+        if not f or "result" in f:
+            return
+        f["result"] = result
+        key = f["last_key"]
+        counters = self.counts[key]
+        counters["requests"] += 1
+        counters["accepted"] += int(f.get("press_status") == "accepted")
+        counters["released"] += int(f.get("release_status") == "accepted")
+        counters["saved"] += int(result == "saved")
+        counters["timeout"] += int(bool(f.get("deadline_expired")))
+        counters["unexpected"] += int(f["unexpected_slot_frames"] > 0)
+        for name, timer in self.times[key].items():
+            if f.get(name) is not None:
+                timer.add(f[name])
+
+    def report(self, end):
+        rows = self.frames.report(end)
+        for key, stats in self.counts.items():
+            rows[key] = {**stats, **{k: v.report() for k, v in self.times[key].items()}}
+        return rows
+
     def start(self, key, before, target):
+        self.serial += 1
         if self.fields:
-            self.history = (self.history + [self.fields])[-3:]
+            self.history = (self.history + [self.fields])[-19:]
         self.before, self.latest = before, None
-        self.fields = dict(last_key=key, before_slot=slot(before.slot),
+        self.fields = dict(number=self.serial, last_key=key, before_slot=slot(before.slot),
                            expected_slot=slot(target) if target is not None else "any",
                            last_observed_slot=None, first_change_field=None, first_change_ms=None,
                            fresh_frames=0, same_slot_frames=0, expected_slot_frames=0,

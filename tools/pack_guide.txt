@@ -27,6 +27,8 @@ SDVX パック収集｜Windows 64bit・1回の起動につき1パック
 ・D＋Enterで診断を開き、実画面と最後の枠を確認。診断画像は提出不要です。
 ・終了後、exeと同じ場所の PackCollector.ini をメモ帳で編集しUTF-8で保存。
   再起動して表示を確認し、先頭から。毎回ひとつの項目だけ変更してください。
+  難易度変更だけなら Horizontal、曲移動だけなら Vertical から始まる行を直します。
+  例：曲が移らない → VerticalKeyHoldMs = 70
   KeyHoldMs（押下、10～80）：50 → 70 → 80。二重移動なら短くして中止。
   PreInputDelayMs（送信前、0～500）：0 → 50 → 100。連続操作時の調整用。
   TransitionTimeoutMs（遷移待ち、1000～5000）：1500 → 2000。映像遅延時のみ。

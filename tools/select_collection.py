@@ -361,6 +361,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         if not order.advance(sample, now):
             return None
         last = sample
+        if monitor is not None:
+            monitor.trace.frames.fresh(now)
         if skip_before is not None and round(sample.at - skip_before, 9) < 0:
             return None
         image = apply_region(sample.image, region)
@@ -377,7 +379,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         detected = key is None
         down = key == "DOWN"
         trace = monitor.trace if monitor is not None and key else None
-        timeout = monitor.settings.transition_timeout_ms if trace else TIMEOUT_MS
+        timeout = monitor.settings.direction(key)[2] if trace else TIMEOUT_MS
         deadline = origin + timeout / 1000
         earliest = origin + QUALITY_MS / 1000
         skipped = 0
@@ -421,7 +423,11 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 continue
             if view.slot is None or target is not None and view.slot != target:
                 continue
+            if trace and not down:
+                trace.fields.setdefault("expected_ms", elapsed_ms)
             if crossing:
+                if trace:
+                    trace.close("crossing")
                 stats["crossings"] += 1
                 return view, None
             if elapsed_ms < QUALITY_MS:
@@ -431,6 +437,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 if trace:
                     trace.fields["classification_failures"] += 1
                 continue
+            if trace and down:
+                trace.fields.setdefault("expected_ms", elapsed_ms)
             quality = cap.JacketQuality(*cap.quality_scores(ob.parts["jacket"]), skipped)
             win.check()
             if quality.low and elapsed_ms < QUALITY_LIMIT_MS:
@@ -443,7 +451,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 stats["quality_skipped_frames"] += 1
                 continue
             ob.quality = quality
+            if trace:
+                trace.fields["capture_ms"] = elapsed_ms
             return view, ob
+        if trace:
+            trace.fields["deadline_expired"] = clock() >= deadline
+            trace.fields["last_fresh_age_ms"] = round(1000 * (clock()-last.at), 2)
         if trace and not down:
             trace.timeout(monitor.folder, win, detector, clock())
         stats["timeouts"] += 1
@@ -482,9 +495,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         return current
 
     def move(current, key, target=None, crossing=False):
-        if monitor is not None and monitor.settings.pre_input_delay_ms:
+        if monitor is not None and monitor.settings.direction(key)[1]:
             monitor.stage = "pre_input"
-            until = clock() + monitor.settings.pre_input_delay_ms / 1000
+            until = clock() + monitor.settings.direction(key)[1] / 1000
             while clock() < until:
                 sleep(.005)
                 previous = last
@@ -525,6 +538,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             monitor.stage = "save"
         status, path = recorder.record(ob, song_number=stats["songs"] + int(new_song), timing={
             "quality_origin": event, "elapsed_ms": elapsed, "quality_ms": QUALITY_MS})
+        if monitor is not None and event != "F8_release":
+            monitor.trace.close(status)
         if new_song:
             stats["songs"] += 1
         save_ms = (clock() - begin) * 1000
@@ -569,6 +584,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             win.check()
             sleep(.01)
         started = origin = clock()
+        if monitor is not None:
+            monitor.trace.frames.start = started
         event = "F8_release"
         view, ob = acquire(origin)
         while view is not None:

@@ -152,6 +152,10 @@ def _exercise(root, assets, case):
             _expect(monitor.recoveries and monitor.confirmed, "UI recovery and stable boundary")
             _expect(game.tie_count == monitor.order.skipped > 0
                     and game.tied_keys == {"initial", "LEFT", "RIGHT", "DOWN"}, "ties")
+            summary = monitor.trace.report(monitor.stop_at)
+            _expect(summary["DOWN"]["requests"] == 2 and summary["DOWN"]["timeout"] == 0
+                    and summary["DOWN"]["saved"] == 1 and summary["observed_new"] > 0,
+                    "direction statistics")
             low = recorder.low_quality_captures
             _expect(len(low) == 1 and low[0]["frame_ms"] == 900 and low[0]["slot"] == 2,
                     "retake at quality limit")

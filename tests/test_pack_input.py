@@ -66,14 +66,14 @@ class InputTests(unittest.TestCase):
                 route.WindowsKeyContract.fake().tap(key)
                 sleep.assert_called_once_with(.012)
 
-    def play(self, case, delay=0, limit=1500):
+    def play(self, case, delay=0, limit=1500, vertical=None):
         root = Path(self.enterContext(TemporaryDirectory()))
         demo.calibration(root)
         detector = pack.ReadyDetector(pack.cap.load_calibration(root / "calibration.json"), lambda _: None)
         game = _Sender("plain")
         game.slot = 3 if case == "second" else 0
         tap, poll, check = game.tap, game.poll, game.check
-        monitor = pack.Monitor("a"*40, config.Settings(80, delay, limit), root)
+        monitor = pack.Monitor("a"*40, config.Settings(80, delay, limit, vertical=vertical), root)
         times = []
 
         def send(key):
@@ -171,3 +171,48 @@ class InputTests(unittest.TestCase):
         self.assertGreater(f["classification_failures"], 0)
         self.assertFalse(list(root.glob("levels_*.png")))
         self.assertEqual(self.play("unknown")[0], "boundary")
+
+    def test_direction_priority(self):
+        self.path.write_text("[Input]\nKeyHoldMs=70\nHorizontalKeyHoldMs=80\n"
+                             "VerticalPreInputDelayMs=150\n[Capture]\nVerticalTransitionTimeoutMs=5000")
+        settings = config.load(self.home)
+        self.assertEqual(settings.direction("DOWN"), (70, 150, 5000))
+        self.assertEqual(settings.direction("RIGHT"), (80, 0, 1500))
+        for bad in ("KeyHoldMs=0", "HorizontalKeyHoldMs=10", "VertcalKeyHoldMs=12",
+                    "VerticalPreInputDelayMs=501", "VerticalKeyHoldMs=9"):
+            self.path.write_text("[Input]\nHorizontalKeyHoldMs=50\nVerticalKeyHoldMs=70\n" + bad)
+            with self.assertRaises(ValueError):
+                config.load(self.home)
+
+    def test_direction_keys(self):
+        for horizontal, vertical in ((50, 80), (80, 30)):
+            win = route.WindowsKeyContract.fake()
+            win.__class__ = pack.PackWin
+            win.settings = config.Settings(horizontal, vertical=(vertical, 0, 1500))
+            for key in ("LEFT", "RIGHT", "DOWN"):
+                with patch("time.sleep") as sleep:
+                    win.tap(key)
+                sleep.assert_called_once_with((vertical if key == "DOWN" else horizontal)/1000)
+
+    def test_direction_timeout(self):
+        self.assertEqual(self.play("down_late", limit=1000, vertical=(50, 100, 2000))[0], "boundary")
+        self.assertEqual(self.play("down_late", limit=2000, vertical=(50, 100, 1000))[0], "timeout")
+
+    def test_bounded_trace(self):
+        from types import SimpleNamespace
+        trace = config.Trace()
+        trace.frames.start = 0
+        for i in range(2200):
+            trace.frames.fresh((i+1)*.25)
+            trace.start("RIGHT", SimpleNamespace(slot=0), 1)
+            trace.fields.update(press_status="accepted", release_status="accepted", actual_hold_ms=51)
+            trace.close("saved")
+            trace.close("error")
+        self.assertEqual([row["number"] for row in trace.history + [trace.fields]], list(range(2181, 2201)))
+        result = trace.report(551)
+        self.assertEqual(result["RIGHT"]["accepted"], 2200)
+        self.assertEqual(result["RIGHT"]["actual_hold_ms"]["p95"], 51)
+        self.assertEqual(result["RIGHT"]["saved"], 2200)
+        self.assertEqual(result["interval_ms"]["tail"], 2048)
+        self.assertEqual(result["interval_ms"]["median"], 250)
+        self.assertEqual(result["max_no_new_ms"], 1000)

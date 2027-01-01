@@ -144,7 +144,7 @@ class PackWin(Win):
     settings = pack_input.Settings()
 
     def tap(self, key):
-        return super().tap(key, hold_ms=self.settings.key_hold_ms)
+        return super().tap(key, hold_ms=self.settings.direction(key)[0])
 
 
     def watch_once(self):
@@ -224,6 +224,7 @@ class Monitor:
 
     def observe(self, at, valid):
         self.last_at = at
+        self.trace.frames.evaluated += int(valid)
         if not valid:
             self.trace.latest = None
             self.reset_blank()
@@ -318,6 +319,8 @@ class Monitor:
             "version": VERSION, "commit": self.commit, "resolution": det.size if det else None,
             "normalized": cap.SIZE if geometry else None, "crop": geometry[1] if geometry else None,
             "rotation": geometry[3] if geometry else None, "flip_y": geometry[2] if geometry else None,
+            **self.trace.report(self.stop_at),
+            "horizontal_ms": self.settings.direction("LEFT"), "vertical_ms": self.settings.direction("DOWN"),
             **vars(self.settings), **self.trace.fields, "prior_keys": self.trace.history,
             **clock_info(), **(self.order.diagnostics() if self.order else {}),
             "reason_detail": self.detail(),
@@ -419,6 +422,7 @@ def collect(source, detector, recorder, win, *, monitor=None, **options):
         monitor.stop_at = clock()
         done.set()
         watcher.join()
+        monitor.trace.close(monitor.reason)
         monitor.trace.before = monitor.trace.latest = None
     return monitor.reason
 
@@ -510,7 +514,7 @@ def finish(root, monitor):
         try:
             monitor.write(root)
             print("診断情報：diagnostics.txt（提出不要）")
-        except OSError:
+        except Exception:
             print("診断情報を保存できませんでした。")
     choices = ["Enter：閉じる"]
     if root:
@@ -544,9 +548,7 @@ def main(argv=None):
         if not args.self_test and not args.check_calibration:
             finish(None, Monitor())
         return 1
-    print(f"動作設定（{settings.config_source}）：キー押下時間 {settings.key_hold_ms} ms / "
-          f"送信前の追加待機 {settings.pre_input_delay_ms} ms / "
-          f"画面遷移タイムアウト {settings.transition_timeout_ms} ms")
+    settings.show()
     if args.self_test:
         if getattr(sys, "frozen", False):
             import SpoutGL
