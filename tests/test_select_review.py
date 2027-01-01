@@ -70,7 +70,7 @@ class ReviewTests(unittest.TestCase):
     def test_root_correction_demotes_and_requires_review(self):
         s = self.session()
         with self.assertRaises(ValueError):
-            s.approve_batch(["chart_A_nov", "chart_A_adv", "chart_A_exh"])
+            s.approve_batch(["chart_A_adv", "chart_A_exh"])
         s.approve_batch(["chart_A_nov"])
         for dep in ("chart_A_adv", "chart_A_exh"):
             self.approve(s, dep, s.effective_key(dep))

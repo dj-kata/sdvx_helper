@@ -47,12 +47,26 @@ class ReviewFixture(unittest.TestCase):
         del data["decisions"][source]
         demo.write_json(path, data)
 
-    def test_single_verified_root_is_insufficient(self):
+    def test_one_unchanged_root_needs_complete_group_and_verified_right(self):
         s = self.create_demo()
         root, dep = "chart_A_nov", "chart_A_adv"
-        self.approve_one(s, root)
         with self.assertRaises(ValueError):
             s.approve_batch([dep])
+        self.approve_one(s, root)
+        # R7: positive individual confirmation of the original direct key
+        # does not make the inference direct, or waive dependency checks.
+        s.approve_batch([dep])
+        self.assertEqual(s.rows[dep]["status"], "inferred")
+        s.undo_batch()
+        s.set_alias("chart_A_exh", "needs individual review")
+        with self.assertRaises(ValueError):
+            s.approve_batch([dep])
+
+    def test_single_root_unverified_right_still_insufficient(self):
+        s = self.create_demo(unverified=True)
+        self.approve_one(s, "chart_A_nov")
+        with self.assertRaises(ValueError):
+            s.approve_batch(["chart_A_adv"])
 
     def test_r13_independently_confirmed_inference_not_batch(self):
         s = self.create_demo(unverified=True)

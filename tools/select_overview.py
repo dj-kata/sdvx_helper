@@ -60,7 +60,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
     from PySide6.QtGui import QShortcut, QKeySequence
     from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
                                    QTableView, QComboBox, QSpinBox, QLabel, QFileDialog, QAbstractItemView)
-    from tools.select_review_ui import batch_preview_text, safe_tooltip
+    from tools.select_review_ui import batch_preview_text, safe_tooltip, preview_selection, commit_selection
 
     class OverviewDialog(QDialog):
         restoring = False
@@ -233,7 +233,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
     def approve():
         selected = visible_sources(model.groups, checked)
         manual = kind.currentText() == "手動案"
-        p = session.batch_preview(selected, imported=manual)
+        p, token = preview_selection(session, selected, manual)
         counts = Counter("手動" if manual else session.rows[s]["status"] for s in p["eligible"])
         keys = {c["key"] for c in p["changes"]}
         songs = {session.inputs.charts[k]["song"] for k in keys}
@@ -242,7 +242,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
                    f'選択内除外 {len(p["excluded"])} / 未選択 {sum(len(g["sources"]) for g in model.groups)-len(selected)}\n')
         if confirmation(dialog, "一括承認の確認", summary + batch_preview_text(p, session.inputs.charts, session.inputs.master),
                         checkbox="対象の対応と通常画像の安定性を確認しました") and p["eligible"]:
-            session.approve_batch(p["eligible"], imported=manual)
+            commit_selection(session, visible_sources(model.groups, checked), token, manual)
             checked.difference_update(p["eligible"])
             change()
 

@@ -200,7 +200,7 @@ def ledger_search_text(key, row, master=None):
 
 
 DETAIL_FIELDS = ("status", "proposal_key", "proposal_song", "proposal_title", "slot", "levels",
-                 "right_check", "candidates", "candidate_gap", "candidate_tie", "reasons",
+                 "right_check", "candidates", "candidate_gap", "candidate_tie", "global_gap", "single_candidate_check", "reasons",
                  "evidence", "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
 
 
@@ -253,6 +253,19 @@ def review_detail_text(row, decision, warnings, charts, master=None):
     return "\n".join(out)
 
 
+def preview_selection(session, selected, imported=False):
+    from tools.select_review_inputs import state_fingerprint
+    preview = session.batch_preview(selected, imported=imported)
+    return preview, state_fingerprint([session.state, preview])
+
+
+def commit_selection(session, selected, token, imported=False):
+    preview, current = preview_selection(session, selected, imported)
+    if current != token or not set(preview["eligible"]) <= set(selected):
+        raise ValueError("選択・判断・根拠が変わりました。再確認してください")
+    session.approve_batch(preview["eligible"], imported=imported)
+
+
 def batch_preview_text(preview, charts, master=None):
     # Human view only; preview and decisions retain all raw values.
     lines = [f"対象 {len(preview['eligible'])}件、除外 {len(preview['excluded'])}件"]
@@ -260,6 +273,8 @@ def batch_preview_text(preview, charts, master=None):
         key = change["key"]
         lines.append(change["source"] + ": " + chart_label(charts, key, master))
         lines.append(chart_identity(charts, key, master))
+        if change.get("single_root"):
+            lines.append("推定（直接根拠1枠）: " + change["single_root"])
         lines.append(f"変更: {json.dumps(change.get('previous'), ensure_ascii=False)} → {change['status']}")
     for source, reasons in preview["excluded"].items():
         lines.append(source + " 除外: " + " / ".join(reasons))
@@ -1049,7 +1064,7 @@ def run_ui(session):
                 self.status.setText("対象撮影を明示的にチェックしてください。")
                 return
             try:
-                preview = session.batch_preview(selected)
+                preview, token = preview_selection(session, selected)
                 eligible = preview["eligible"]
                 if not eligible:
                     confirmation(self, "一括承認対象なし", batch_preview_text(preview, session.inputs.charts, session.inputs.master))
@@ -1065,7 +1080,7 @@ def run_ui(session):
                     # and re-evaluate inside the core before mutation.
                     if not set(eligible) <= set(selected):
                         raise ValueError("非表示または未選択の対象が含まれています")
-                    session.approve_batch(eligible)
+                    commit_selection(session, visible_checked(self.group_rows, self.checked), token)
                     self.changed = True
                     self.status.setText("承認しました（下書き未保存）。")
                     self.refresh()

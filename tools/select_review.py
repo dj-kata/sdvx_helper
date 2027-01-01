@@ -15,6 +15,7 @@ from tools.select_review_ledger import build_ledger, assignment_keys, collaborat
 from tools.select_propose import read_bytes, safe_path
 from tools.select_propose_match import NearHashIndex
 from tools.select_levels import compatible
+from tools.select_review_single import single_root_failure, can_alias
 from tools import select_candidates as candidates
 from tools.select_portal_text import master_artist, portal_search_text
 
@@ -45,10 +46,13 @@ class ReviewSession:
         self._key_counts = Counter()
         self._saved_fingerprint = state_fingerprint(self.state)
         self._dependents = defaultdict(set)
+        self._proposal_groups = defaultdict(list)
         self._hash_sources = defaultdict(list)
         self._hash_songs_cache = {}
         self._conflict_cache = {}
         for r in inputs.rows:
+            if r.get("proposal_song") is not None:
+                self._proposal_groups[r["proposal_song"]].append(r["source"])
             if valid_hash(r.get('hash16')):
                 self._hash_sources[r['hash16']].append(r['source'])
             if r["status"] == "inferred":
@@ -329,7 +333,11 @@ class ReviewSession:
         if r["status"] == "inferred":
             roots = [s for s in self.evidence(source) if s in selected or
                      self.decisions.get(s, {}).get("status") == "approved"]
-            if len(roots) < 2 or self._lost(source) or any(
+            if not imported and r.get("evidence_count") == 1:
+                failure = single_root_failure(self, source, selected)
+                if failure:
+                    failures.append(failure)
+            elif len(roots) < 2 or self._lost(source) or any(
                     self.warnings(s) and not self.decisions.get(s, {}).get("manual") for s in roots):
                 failures.append("承認対象の直接根拠が2枠未満または変更済み")
         if (r.get("right_check") or {}).get("status") != "match":
@@ -362,6 +370,9 @@ class ReviewSession:
                 selected.add(s)
                 changes.append(dict(source=s, key=key, title=chart["title"], slot=chart["slot"],
                                     level=chart["level"], previous=d, status="approved"))
+                row = self.rows[s]
+                if row["status"] == "inferred" and row.get("evidence_count") == 1:
+                    changes[-1]["single_root"] = row["evidence"][0]["source"]
         return dict(eligible=eligible, excluded=excluded, changes=changes)
 
     @staticmethod
@@ -513,6 +524,7 @@ class ReviewSession:
         alias = alias.strip()
         if alias == self.state["aliases"].get(source, ""):
             return
+        require(not alias or can_alias(self, source), "同じ曲の1枠根拠による一括承認を先に解除してください")
         if self.decisions.get(source, {}).get("status") in {"approved", "example"}:
             self.decide(source, self.effective_key(source), "pending", manual=True,
                         reason="実機表示名変更・再確認")
