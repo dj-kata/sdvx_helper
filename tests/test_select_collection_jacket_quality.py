@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import numpy as np
 
 from tests.select_collection_test_support import generated_calibration
 from tools import select_collection_capture as cap
@@ -15,6 +16,24 @@ from tools.select_collection_simulate import Simulation, frame
 
 
 class Scores(unittest.TestCase):
+    def test_periodic_axes_and_zero_energy(self):
+        # Numerical signals only. No captured pixels or reference scores.
+        y, x = np.indices((286, 320))
+        for dx, dy in ((False, False), (True, False), (False, True), (True, True)):
+            # Absolute differences double the signal frequencies.
+            signal = 128 + dx * 25 * np.cos(2 * np.pi * 58 * x / 319)
+            signal += dy * 25 * np.cos(2 * np.pi * 52 * y / 285)
+            jacket = Mock()
+            jacket.crop.return_value.convert.return_value = signal.astype(np.uint8)
+            sx, sy = cap.quality_scores(jacket)
+            jacket.crop.assert_called_once_with((32, 33, 352, 319))
+            for enabled, score in ((dx, sx), (dy, sy)):
+                if enabled:
+                    self.assertGreater(score, 0.3)
+                else:
+                    self.assertEqual(score, 0.0)
+            self.assertEqual(cap.JacketQuality(sx, sy, 0).low, dx and dy)
+
     def test_threshold(self):
         self.assertTrue(cap.JacketQuality(0.15, 0.15, 0).low)
         for pair in ((0.149999, 0.3), (0.3, 0.149999)):
@@ -121,10 +140,10 @@ class QualityWait(unittest.TestCase):
     def test_recovery_originals_and_800_normal(self):
         for ms in (400, 520, 800):
             game = Sequence(recovery=ms)
-            with patch.object(cap, "quality_scores", wraps=cap.quality_scores) as scores:
-                stats = self.drive(game)
+            self.scores.reset_mock()
+            stats = self.drive(game)
             skipped = (ms - 400) // 10
-            self.assertEqual(scores.call_count, 2 + skipped)
+            self.assertEqual(self.scores.call_count, 2 + skipped)
             self.assertEqual(stats["quality_retries"], int(ms > 400))
             self.assertEqual(stats["quality_skipped_frames"], skipped)
             self.assertEqual(stats["low_quality_accepted"], 0)
