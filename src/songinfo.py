@@ -31,6 +31,7 @@ except ImportError:
     _REQUESTS_AVAILABLE = False
 
 from src.classes import difficulty
+from src.konaste import correct_titles
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -165,6 +166,7 @@ class SongDatabase:
     """楽曲DBをロードし、ジャケット照合・楽曲情報提供を行うクラス"""
 
     def __init__(self):
+        self.revision = 0
         self._snapshot = _Snapshot({}, {}, {}, None)
         self.load()
 
@@ -177,9 +179,11 @@ class SongDatabase:
         try:
             payload = _MUSICLIST_V2_PATH.read_bytes()
             master = pickle.loads(bz2.decompress(payload))
+            correct_titles(master["titles"])
             songs, aliases = self._build_song_cache(master)
             shadow = load_shadow(payload, master.get('titles', {}), self._snapshot.shadow)
             self._snapshot = _Snapshot(master, songs, aliases, shadow)
+            self.revision += 1
             logger.info(f"{_MUSICLIST_V2_PATH} 読み込み完了: {len(songs)} 曲")
         except Exception:
             logger.error(f"楽曲DBの読み込みに失敗しました:\n{traceback.format_exc()}")
@@ -226,6 +230,8 @@ class SongDatabase:
 
     def convert_v1_title(self, title: str) -> str:
         """v1表記の曲名をv2(portal)表記へ変換する。対応がなければ元の曲名を返す。"""
+        if title in self._songs:
+            return title
         return self._snapshot.aliases.get(title, title)
 
     def identify_jacket(self, jacket_img, diff: difficulty) -> Optional[str]:

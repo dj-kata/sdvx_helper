@@ -49,6 +49,7 @@ if str(_ROOT) not in sys.path:
 
 from src.classes import detect_mode
 from src.config import Config
+from src.konaste import correct_titles, portal_charts
 from src.define import RECT_INFO_JACKET, RECT_RESULT_JACKET, RECT_SELECT_JACKET
 from src.portal_manager import PortalManager
 from src.result_image import RESULT_INFO_CROP_SIZE, expand_result_info_area
@@ -123,6 +124,7 @@ def load_sdvxh(path: Path) -> dict:
 
 
 def save_sdvxh(data: dict, path: Path) -> None:
+    correct_titles(data["titles"])
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with bz2.open(tmp_path, "wb") as f:
@@ -172,7 +174,7 @@ def set_grade_value(data: dict, level: int, title: str, enabled: bool) -> None:
 
 def portal_chart_levels(portal_entry: dict) -> dict[str, int]:
     levels = {"nov": 0, "adv": 0, "exh": 0, "APPEND": 0}
-    for chart in portal_entry.get("charts", []) or []:
+    for chart in portal_charts(portal_entry):
         diff_name = str(chart.get("difficulty") or "")
         db_key = {"NOV": "nov", "ADV": "adv", "EXH": "exh"}.get(diff_name, "APPEND")
         try:
@@ -187,7 +189,7 @@ def portal_chart_levels(portal_entry: dict) -> dict[str, int]:
 def portal_entry_to_title_row(portal_entry: dict) -> list:
     title = str(portal_entry.get("title") or "")
     levels = portal_chart_levels(portal_entry)
-    return [
+    rows = {title: [
         title,
         str(portal_entry.get("artist") or ""),
         "",
@@ -195,7 +197,9 @@ def portal_entry_to_title_row(portal_entry: dict) -> list:
         levels["adv"],
         levels["exh"],
         levels["APPEND"],
-    ]
+    ]}
+    correct_titles(rows)
+    return rows[title]
 
 
 class FilterPanel(QGroupBox):
@@ -491,7 +495,7 @@ class SongEditPanel(QGroupBox):
             return
 
         old_title = self._title
-        new_title = self.title_edit.text().strip()
+        new_title = self.title_edit.text()
         if not new_title:
             QMessageBox.warning(self, "保存できません", "曲名は空にできません。")
             return
@@ -507,7 +511,7 @@ class SongEditPanel(QGroupBox):
         for db_key, _label, idx in DIFFS:
             row[idx] = int(self.level_spins[db_key].value())
 
-        title_v1 = self.title_v1_edit.text().strip()
+        title_v1 = self.title_v1_edit.text()
         if title_v1:
             while len(row) <= 7:
                 row.append("")
@@ -522,9 +526,13 @@ class SongEditPanel(QGroupBox):
         self._rename_nested_title(old_title, new_title)
         self._write_hashes(new_title)
         for lv, cb in self.grade_checks.items():
+            previous = grade_value(self._data, lv, old_title)
             if old_title != new_title:
                 self._data.setdefault(f"gradeS_lv{lv}", {}).pop(old_title, None)
-            set_grade_value(self._data, lv, new_title, cb.isChecked())
+            if previous and previous != "1" and not cb.isChecked():
+                self._data[f"gradeS_lv{lv}"][new_title] = previous
+            else:
+                set_grade_value(self._data, lv, new_title, cb.isChecked())
 
         self._title = new_title
         self.title_label.setText(new_title)
@@ -982,6 +990,8 @@ class MainWindow(QMainWindow):
 
     def _on_song_saved(self, old_title: str, title: str):
         key = self._current_key()
+        if key == "v2":
+            correct_titles(self._db[key]["titles"])
         self._mark_dirty(key)
         if old_title == title:
             if not self._update_table_row(title):
@@ -1013,6 +1023,7 @@ class MainWindow(QMainWindow):
             return
 
         v2.setdefault("titles", {})[title] = deepcopy(v1["titles"][title])
+        correct_titles(v2["titles"])
         for section in ("jacket", "info"):
             for db_key, _label, _idx in DIFFS:
                 src = v1.get(section, {}).get(db_key, {})

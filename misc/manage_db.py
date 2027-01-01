@@ -33,6 +33,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from src.config import Config
+from src.konaste import correct_titles, portal_charts
 from src.portal_manager import PortalManager
 
 _MUSICLIST_V1 = Path('resources') / 'musiclist.pkl'
@@ -61,6 +62,7 @@ def _load_sdvxh(path: Path) -> dict:
 
 def _save_sdvxh(data: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    correct_titles(data['titles'])
     with bz2.open(path, 'wb') as f:
         pickle.dump(data, f)
 
@@ -87,6 +89,7 @@ def add_song_to_v2(old_title: str, new_title: str, v1: dict, v2: dict) -> None:
             else:
                 new_info.append(old_title)
         v2.setdefault('titles', {})[new_title] = new_info
+        correct_titles(v2["titles"])
 
     for section in ('jacket', 'info'):
         for diff_key in ('nov', 'adv', 'exh', 'APPEND'):
@@ -207,7 +210,7 @@ def add_portal_song_to_v2(portal_entry: dict, v2: dict, hash_hex: str) -> tuple[
 
     levels = {'nov': 0, 'adv': 0, 'exh': 0, 'APPEND': 0}
     chart_keys = []
-    for chart in portal_entry.get('charts', []):
+    for chart in portal_charts(portal_entry):
         cdiff = chart.get('difficulty', '')
         db_key = _DIFF_NAME_TO_KEY.get(cdiff, 'APPEND')
         level = int(chart.get('level') or 0)
@@ -226,6 +229,7 @@ def add_portal_song_to_v2(portal_entry: dict, v2: dict, hash_hex: str) -> tuple[
         levels['APPEND'],
     ]
 
+    correct_titles(v2['titles'])
     for db_key in chart_keys:
         v2.setdefault('jacket', {}).setdefault(db_key, {})[title] = hash_hex
 
@@ -293,15 +297,24 @@ def run() -> None:
             print(f'  {i:4d}. {title}  [{artist}]')
         print('=' * 60)
 
-    mset = set(matched_titles)
-    dst: dict = {}
-    dst['titles'] = _filter_by_title(musiclist.get('titles', {}), mset)
-    for key in ('jacket', 'info'):
-        if key in musiclist:
-            dst[key] = _filter_diff_dict(musiclist[key], mset)
-    for key, val in musiclist.items():
-        if key.startswith('gradeS_lv') and isinstance(val, dict):
-            dst[key] = _filter_by_title(val, mset)
+    # Preserve v2-only songs, aliases, hashes and tier data on regeneration.
+    if _MUSICLIST_V2.exists():
+        dst = _load_sdvxh(_MUSICLIST_V2)
+        known = set(dst['titles'])
+        known.update(row[7] for row in dst['titles'].values() if len(row) > 7)
+        for title in matched_titles:
+            if title not in known:
+                add_song_to_v2(title, title, musiclist, dst)
+    else:
+        mset = set(matched_titles)
+        dst: dict = {}
+        dst['titles'] = _filter_by_title(musiclist.get('titles', {}), mset)
+        for key in ('jacket', 'info'):
+            if key in musiclist:
+                dst[key] = _filter_diff_dict(musiclist[key], mset)
+        for key, val in musiclist.items():
+            if key.startswith('gradeS_lv') and isinstance(val, dict):
+                dst[key] = _filter_by_title(val, mset)
 
     musiclist_v2 = dst
     print(f'\nmusiclistv2.sdvxh を保存中... ({len(musiclist_v2["titles"])} 曲)')
