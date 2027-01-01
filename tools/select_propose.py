@@ -153,6 +153,38 @@ def load_addon(path, header, charts):
                   "normal_count": len(data["normal"]), "exception_count": len(data["exceptions"])}
 
 
+# Reserved manual records deliberately use no chart_* directory and no
+# legacy PNG names. An older reader cannot discover/interpret them.
+MANUAL_DIR = "capture-only"
+MANUAL_PREFIX = "capture_"
+MANUAL_META = "capture.json"
+
+
+def is_manual_path(folder, root):
+    relative = folder.relative_to(root)
+    return (root.name.casefold() == MANUAL_DIR
+            or any(part.casefold() == MANUAL_DIR or part.casefold().startswith(MANUAL_PREFIX)
+                   for part in relative.parts))
+
+
+def has_manual_files(folder):
+    # Moving a manual record into chart_* must not enable the legacy path.
+    return any(p.name.casefold() == MANUAL_META or p.name.casefold().startswith("capture-")
+               for p in folder.iterdir())
+
+
+def manual_record(folder):
+    # Import lazily: the collection-side writer/validator reuses PR4's
+    # bounded byte and path readers.
+    from tools.select_collection_manual import read_manual_record
+    return read_manual_record(folder)
+
+
+def manual_digest(payloads, meta_bytes):
+    """Bind the exact five PNGs AND mandatory provenance to an approval."""
+    return capture_digest(sorted([*payloads.items(), (MANUAL_META, meta_bytes)]))
+
+
 def discover(root):
     """Enumerate each chart directory, including linked captures as invalid rows."""
     found = []
@@ -165,13 +197,26 @@ def discover(root):
         dirs.sort()
         # File-target or broken symlinks, and malformed chart_* files, are
         # included as invalid captures rather than silently disappearing.
-        found.extend(parent / name for name in files if name.startswith("chart_"))
+        in_manual = parent.name.casefold() == MANUAL_DIR
+        found.extend(parent / name for name in files if in_manual
+                     or name.casefold() == MANUAL_DIR or name.startswith("chart_")
+                     or name.casefold().startswith(MANUAL_PREFIX))
         for name in dirs[:]:
             path = parent / name
             linked = is_link(path.lstat())
-            if name.startswith("chart_"):
+            if in_manual or name.casefold().startswith(MANUAL_PREFIX):
                 found.append(path)
-            if linked:
+                # Unexpected nested children cannot become ordinary inputs.
+                dirs.remove(name)
+            elif name.casefold() == MANUAL_DIR:
+                if linked or parent != root or name != MANUAL_DIR:
+                    found.append(path)
+                    dirs.remove(name)
+            elif name.startswith("chart_"):
+                found.append(path)
+                if linked:
+                    dirs.remove(name)
+            elif linked:
                 dirs.remove(name)
     return sorted(found, key=lambda p: p.relative_to(root).as_posix())
 
@@ -180,8 +225,13 @@ def read_capture(folder, root, calibration):
     row = {"source": folder.relative_to(root).as_posix(), "digest": None, "meta_sha256": None,
            "slot": None, "levels": None, "hash8": None, "hash16": None,
            "features": None, "reasons": [], "invalid": False, "available_images": []}
+    if is_manual_path(folder, root):
+        return read_manual_capture(folder, row, calibration)
     try:
         require(safe_path(folder).is_dir(), "capture not directory")
+        if has_manual_files(folder):
+            row.update(invalid=True, reasons=["misplaced_manual_capture"])
+            return row
     except (OSError, ValueError):
         row.update(invalid=True, reasons=["linked_or_unreadable_capture"])
         return row
@@ -221,6 +271,11 @@ def read_capture(folder, root, calibration):
             row["meta_sha256"] = sha256(payload).hexdigest()
             flags = parse(payload)
             require(isinstance(flags, dict), "invalid meta")
+            # A legacy marker alone is not a manual recording. Never treat
+            # unsupported marker files as ordinary captured songs.
+            if any(key in flags for key in ("capture_only", "requires_manual_link")):
+                row["reasons"].append("invalid_manual_marker")
+                row["invalid"] = True
             if (any(flags.get(k) for k in ("transition", "switching", "in_transition"))
                     or flags.get("stable") is False):
                 row["reasons"].append("transition")
@@ -243,6 +298,36 @@ def read_capture(folder, root, calibration):
         except (OSError, ValueError, Image.DecompressionBombError):
             row["reasons"].append("image_analysis_failed")
             row["invalid"] = True
+    return row
+
+
+def read_manual_capture(folder, row, calibration):
+    row["capture_only"] = True
+    row["reasons"] = ["manual_link_required"]
+    try:
+        require(Path(row["source"]).parts == (MANUAL_DIR, folder.name),
+                "misplaced manual capture")
+        parts, meta, payloads, raw_meta = manual_record(folder)
+        images = {name + ".png": image for name, image in parts.items()}
+        row.update(digest=manual_digest(payloads, raw_meta),
+                   meta_sha256=sha256(raw_meta).hexdigest(),
+                   capture_provenance=meta,
+                   available_images=list(SIZES))
+        observation = analyze_images(images, calibration)
+        reasons = observation.pop("reasons", [])
+        invalid = observation.pop("invalid", False)
+        # Only missing title evidence is allowed; slot/digits/jacket/right
+        # conflicts remain hard rejection grounds even with user confirmation.
+        invalid = invalid or any(r != "title_unverified" for r in reasons)
+        row.update(observation, invalid=invalid,
+                   reasons=row["reasons"] + reasons)
+        if (row["slot"] != meta["observed_slot"]
+                or list(row["levels"]) != meta["observed_levels"]):
+            row["invalid"] = True
+            row["reasons"].append("manual_observation_mismatch")
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError,
+            SyntaxError, EOFError, struct.error, Image.DecompressionBombError):
+        row.update(invalid=True, reasons=["invalid_manual_capture"])
     return row
 
 
@@ -283,7 +368,8 @@ def page(root, rows, counts):
                     and row.get("right_check", {}).get("status") == "unverified"):
                 chunks.append("<p>右欄未照合・要目視確認（仮提案・未承認）</p>")
             for name in row["available_images"]:
-                path = root / row["source"] / name
+                path = root / row["source"] / ("capture-" + name
+                                                if row.get("capture_only") else name)
                 # Files were validated during this run. Avoid linking a path
                 # that has already turned into a link before report generation.
                 try:
@@ -297,6 +383,8 @@ def page(root, rows, counts):
                       "candidate_gap", "candidate_tie", "reasons", "evidence",
                       "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
             visible = {k: row.get(k) for k in fields}
+            if row.get("capture_only"):
+                visible.update(capture_only=True, provenance=row.get("capture_provenance"))
             chunks.append("<pre>" + escape(json.dumps(visible, ensure_ascii=False, indent=2)) + "</pre></article>")
         chunks.append("</details>")
     return "\n".join(chunks) + "</html>\n"
@@ -313,6 +401,18 @@ def calculate(root, calibration_path, *, synthetic_master=None, addon_path=None,
     folders = discover(root)
     require(bool(folders), "no chart_* capture directories")
     rows = [read_capture(folder, root, calibration) for folder in folders]
+    manual_records = [(root / row["source"], row["capture_provenance"])
+                      for row in rows if row.get("capture_only") and "capture_provenance" in row]
+    if manual_records:
+        # The recorder's order/link warning is display-only. A missing
+        # predecessor must not prove identity, but no row can become ordinary.
+        from tools.select_collection_manual import manual_order_issues
+        warnings = manual_order_issues(manual_records)
+        for row in rows:
+            warning = warnings.get(root / row["source"])
+            if warning:
+                row["manual_order_issue"] = warning
+                row["reasons"].append("manual_order_unverified")
     rows = propose(rows, master, charts, addon=addon, condition=condition, exclude_songs=exclude_songs)
     for row in rows:
         row.pop("features", None)
@@ -324,6 +424,10 @@ def calculate(root, calibration_path, *, synthetic_master=None, addon_path=None,
               "review_groups": len({row.get("group_id") or row["source"] for row in rows
                                     if row["status"] in ("review", "invalid")}),
               "duplicate_captures": sum(bool(row.get("duplicate_of")) for row in rows)}
+    manual = [r for r in rows if r.get("capture_only")]
+    if manual:
+        counts["manual_pending"] = sum(not r["invalid"] for r in manual)
+        counts["manual_invalid"] = sum(r["invalid"] for r in manual)
     return {"schema": SCHEMA, "approval": "unapproved",
             "master": {**header, "synthetic": synthetic_master is not None,
                        "songs": len(master["titles"]), "charts": len(charts)},

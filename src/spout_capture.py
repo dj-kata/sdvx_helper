@@ -37,6 +37,7 @@ class SpoutCapture:
         self._latest_frame = None
         self._generation = self._sequence = 0
         self._sample_at = None
+        self._sample_sender_new = False
         self._surface = None
 
     @staticmethod
@@ -62,6 +63,7 @@ class SpoutCapture:
             self._last_status = None
             self._connected = False
             self._latest_frame = None
+            self._sample_sender_new = False
         error = self.dependency_error()
         if error:
             self._emit_status("error", error)
@@ -98,6 +100,7 @@ class SpoutCapture:
             with self._lock:
                 self._connected = False
                 self._latest_frame = None
+                self._sample_sender_new = False
         return stopped
 
     def get_latest_frame(self):
@@ -108,6 +111,19 @@ class SpoutCapture:
         """Return the same cached frame with capture identity, without another read."""
         with self._lock:
             return self._latest_frame, (self._generation, self._sequence), self._sample_at
+
+    def latest_sample_evidence(self):
+        """Atomically report cached pixels, acquisition identity/time and evidence.
+
+        The legacy latest_sample() contract still counts *all* readbacks.
+        sender_new is true only for a readback whose receiveTexture succeeded
+        with the sender's isFrameNew notification, and is invalidated on
+        disconnect/texture reconfiguration.  An unchanged image can be new;
+        periodic GPU rereads alone never prove a new sender frame.
+        """
+        with self._lock:
+            return (self._latest_frame, (self._generation, self._sequence),
+                    self._sample_at, self._sample_sender_new, self._connected)
 
     @property
     def is_connected(self):
@@ -143,6 +159,7 @@ class SpoutCapture:
                 with self._lock:
                     self._connected = False
                     self._latest_frame = None
+                    self._sample_sender_new = False
             if self._stop_event.wait(RETRY_INTERVAL):
                 break
 
@@ -233,6 +250,7 @@ class SpoutCapture:
                         connected = is_connected
                         with self._lock:
                             self._connected = connected
+                            self._sample_sender_new = False
                             if connected:
                                 self._generation += 1
                             else:
@@ -268,12 +286,17 @@ class SpoutCapture:
                     is_frame_new = bool(receiver.isFrameNew())
                     if result and width > 0 and height > 0:
                         last_receive_at = now
-                    elif now - last_receive_at >= FRAME_TIMEOUT:
-                        raise TimeoutError(
-                            f"接続中に{FRAME_TIMEOUT:g}秒間テクスチャを受信できませんでした "
-                            f"(receiveTexture={bool(result)}, isFrameNew={is_frame_new}, "
-                            f"isUpdated={is_updated}, size={width}x{height})"
-                        )
+                    else:
+                        # Legacy consumers may retain the last image; automatic
+                        # input must not be authorized after a failed receive.
+                        with self._lock:
+                            self._sample_sender_new = False
+                        if now - last_receive_at >= FRAME_TIMEOUT:
+                            raise TimeoutError(
+                                f"接続中に{FRAME_TIMEOUT:g}秒間テクスチャを受信できませんでした "
+                                f"(receiveTexture={bool(result)}, isFrameNew={is_frame_new}, "
+                                f"isUpdated={is_updated}, size={width}x{height})"
+                            )
 
                     size = (width, height)
                     if width <= 0 or height <= 0:
@@ -281,6 +304,10 @@ class SpoutCapture:
                         continue
 
                     if is_updated or texture_size != size:
+                        # A cached publication from the old texture is not
+                        # current selection evidence while changing its size.
+                        with self._lock:
+                            self._sample_sender_new = False
                         gl.glBindTexture(GL_TEXTURE_2D, texture.value)
                         gl.glTexImage2D(
                             GL_TEXTURE_2D,
@@ -321,6 +348,7 @@ class SpoutCapture:
                             self._latest_frame = rgb
                             self._sequence += 1
                             self._sample_at = now
+                            self._sample_sender_new = is_frame_new
                         last_read_at = now
 
                     receiver.waitFrameSync(self._sender_name, 16)

@@ -364,6 +364,46 @@ def levels_measure(image, digits):
     return values, details, reasons
 
 
+def _right_reference_groups(references, box, label_index):
+    """Use only the same component-wise valid reference ink as recognition."""
+    min_mean = RIGHT_LEVEL_MIN_MEAN if label_index == 1 else RIGHT_MIN_INK
+    groups = {}
+    for label, samples in references.items():
+        for sample in samples:
+            template = _right_region(sample, box)
+            if _right_region_valid(template, min_mean=min_mean):
+                groups.setdefault(label[label_index], []).append(template)
+    return groups
+
+
+def right_reference_coverage(references, slot, level):
+    """Report expected-label coverage independently of the current pixels.
+
+    The slot label and the whole two-digit level label are independent.  A
+    keyed sample without valid ink in that component does not cover it.  Even
+    a covered label needs another valid label for the margin test.  This is
+    diagnostic metadata only, not a substitute for ``right_measure``.
+    """
+    result = {}
+    for name, expected, box, index in (("slot", slot, RIGHT_SLOT_BOX, 0),
+                                       ("level", level, RIGHT_LEVEL_BOX, 1)):
+        groups = _right_reference_groups(references, box, index)
+        count = len(groups.get(expected, ())) if expected is not None else None
+        if expected is None:
+            status, reason = "unavailable", "expected_value_unavailable"
+        elif not count:
+            status, reason = "outside_calibration", "expected_reference_unavailable"
+        elif len(groups) < 2:
+            status, reason = "calibration_incomplete", "right_calibration_incomplete"
+        else:
+            status, reason = "covered", None
+        result[name] = {"expected": expected,
+                        "reference_available": bool(count) if count is not None else None,
+                        "valid_reference_count": count, "valid_label_count": len(groups),
+                        "coverage_status": status, "coverage_reason": reason}
+    return result
+
+
 def _right_component(feature, references, box, label_index):
     """Rank independent labels, not individual samples or slot/level pairs."""
     region = _right_region(feature, box)
@@ -371,12 +411,7 @@ def _right_component(feature, references, box, label_index):
     mse_limit = RIGHT_LEVEL_MAX_MSE if is_level else RIGHT_MAX_MSE
     relative_limit = RIGHT_LEVEL_MAX_RELATIVE_MSE if is_level else None
     min_mean = RIGHT_LEVEL_MIN_MEAN if is_level else RIGHT_MIN_INK
-    groups = {}
-    for label, samples in references.items():
-        for sample in samples:
-            template = _right_region(sample, box)
-            if _right_region_valid(template, min_mean=min_mean):
-                groups.setdefault(label[label_index], []).append(template)
+    groups = _right_reference_groups(references, box, label_index)
     details = {"status": "unverified", "reason": None, "value": None,
                "best_label": None, "mse": None, "margin": None,
                "mse_limit": mse_limit, "relative_mse": None,

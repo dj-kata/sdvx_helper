@@ -14,6 +14,7 @@ from tools.select_review_inputs import (
 from tools.select_review_ledger import build_ledger, assignment_keys, collaboration_payload
 from tools.select_propose import read_bytes, safe_path
 from tools.select_propose_match import NearHashIndex
+from tools.select_portal_text import master_artist, portal_search_text
 
 STATUSES = {"pending", "approved", "rejected", "example", "reshoot"}
 HARD_REASONS = {"transition", "invalid_meta", "flat_jacket", "jacket_unavailable",
@@ -90,11 +91,17 @@ class ReviewSession:
             return ()
         return (f"{number:064x}" for number, _ in self._near_index.near(int(value, 16)))
 
+    def _associated_capture(self, source):
+        status = self.decisions.get(source, {}).get("status")
+        return (not self.rows[source].get("invalid")
+                and status not in {"rejected", "reshoot"}
+                and (not self.rows[source].get("capture_only") or status == "approved"))
+
     def _associated_songs(self, value):
         if value not in self._hash_songs_cache:
             counts = Counter(self._addon_hash_songs.get(value, ()))
             for other in self._hash_sources.get(value, ()):
-                if self.rows[other].get("invalid") or self.decisions.get(other, {}).get("status") in {"rejected", "reshoot"}:
+                if not self._associated_capture(other):
                     continue
                 associated = self.inputs.charts.get(self.effective_key(other))
                 if associated is not None:
@@ -114,7 +121,7 @@ class ReviewSession:
             return False
         value = self.rows[source].get("hash16")
         own = self.inputs.charts.get(self.effective_key(source), {}).get("song")
-        included = not self.rows[source].get("invalid") and self.decisions.get(source, {}).get("status") not in {"rejected", "reshoot"}
+        included = self._associated_capture(source)
         for neighbor in self._near_values(value):
             for song, count in self._associated_songs(neighbor).items():
                 # For a correction, the source's own OLD assignment is not a
@@ -143,6 +150,12 @@ class ReviewSession:
             failures.append("右欄の難易度矛盾")
         if right.get("matched_level") not in (None, chart["level"]):
             failures.append("右欄のレベル矛盾")
+        if r.get("capture_only"):
+            from src.select_addon import SLOTS
+            master_levels = self.inputs.master["titles"][chart["song"]][3:7]
+            if (r.get("slot") != chart["slot"] or
+                    tuple(r.get("levels") or ()) != tuple(v or None for v in master_levels)):
+                failures.append("手動紐付けの難易度・全レベル列矛盾")
         if r.get("slot") is not None and r["slot"] != chart["slot"]:
             failures.append("左欄の難易度矛盾")
         # A verified selected level cannot be overridden via normal approval.
@@ -156,6 +169,8 @@ class ReviewSession:
     def warnings(self, source):
         r = self.rows[source]
         warnings = list(r.get("reasons", ()))
+        if r.get("capture_only"):
+            warnings.append("撮影のみ・個別紐付け必須（一括承認・他枠推定不可）")
         if (r.get("right_check") or {}).get("visual_review_required", True):
             warnings.append("右欄未照合・要目視確認")
         if self._lost(source) or self.decisions.get(source, {}).get("recheck"):
@@ -185,6 +200,9 @@ class ReviewSession:
                 "unprocessed": not d or d["status"] == "pending" or d.get("recheck"),
                 "right_unverified": (r.get("right_check") or {}).get("visual_review_required", True),
                 "review": r["status"] == "review", "invalid": r["status"] == "invalid",
+                "capture_only": bool(r.get("capture_only")),
+                "manual_unlinked": (bool(r.get("capture_only")) and not r.get("invalid")
+                                    and d.get("status") not in {"approved", "rejected", "reshoot"}),
                 "conflict": any("conflict" in v or "ambiguous" in v for v in reasons) or self._lost(source) or self._shared_conflict(source,key),
                 "near": any("near" in v or "distance" in v for v in reasons) or self._shared_conflict(source,key),
                 "exception": bool(r.get("exception_matches")),
@@ -196,12 +214,21 @@ class ReviewSession:
                 continue
             if filter_name and not flags.get(filter_name, False):
                 continue
+            # Only the ephemeral search string contains decoded display text.
+            # The original song key still defines the group and decisions.
             haystack = " ".join(str(v) for v in (source, key, chart.get("title"),
                                                 chart.get("song"), r.get("proposal_title"),
                                                 r.get("proposal_song"), r.get("group_id"))).casefold()
+            if query:
+                master = self.inputs.master
+                haystack += " " + portal_search_text(
+                    chart.get("title"), chart.get("song"), r.get("proposal_title"),
+                    r.get("proposal_song"), master_artist(master, chart.get("song")),
+                    master_artist(master, r.get("proposal_song")))
             if query and query not in haystack:
                 continue
-            group = chart.get("song") or r.get("group_id") or source
+            group = (chart.get("song") if not r.get("capture_only") or d.get("status") == "approved"
+                     else None) or r.get("group_id") or source
             groups[group].append(r)
         return dict(sorted(groups.items(), key=lambda item: (
             not any(self._priority(r["source"]) for r in item[1]), item[0])))
@@ -241,7 +268,7 @@ class ReviewSession:
         r = self.rows[source]
         key = self.effective_key(source)
         failures = self._hard(source, key)
-        if r["status"] not in NORMAL or self.warnings(source):
+        if r.get("capture_only") or r["status"] not in NORMAL or self.warnings(source):
             failures.append("個別確認が必要")
         if r["status"] == "inferred" and any(
                 self._priority(s) and not (
@@ -313,6 +340,9 @@ class ReviewSession:
                     and type(d["stable_normal"]) is bool and type(d["manual"]) is bool
                     and type(d["recheck"]) is bool and isinstance(d["reason"], str) and (d["basis"] is None or isinstance(d["basis"], str)),
                     "invalid review decision")
+            if self.rows[source].get("capture_only"):
+                require(d["manual"] is True and d["status"] != "example",
+                        "撮影のみ素材は個別紐付け・保留・却下・再撮影のみ")
             if d["status"] != "approved":
                 require(not d["stable_normal"] and d["basis"] is None, "unapproved stable_normal/basis flag")
         for source, d in self.decisions.items():
@@ -322,6 +352,12 @@ class ReviewSession:
                     "unsafe approval")
             if d["manual"]:
                 require(bool(d["reason"].strip()), "individual confirmation required")
+                if self.rows[source].get("capture_only"):
+                    # Re-read even when merely editing/saving an existing
+                    # confirmation. A frozen recording changed out-of-band
+                    # cannot become an approved local decision.
+                    from tools.select_review_ui import approval_images
+                    approval_images(self.inputs, self.rows[source])
             else:
                 reasons = self._batch_eligibility_reasons(source)
                 require(d["key"] == self.rows[source].get("proposal_key") and not reasons,
@@ -401,14 +437,17 @@ class ReviewSession:
         self._validate()
         result = {}
         for source, d in self.decisions.items():
-            if d["key"] is None or d["status"] == "reshoot":
-                continue
             row = self.rows[source]
+            if d["key"] is None or d["status"] == "reshoot" or (
+                    row.get("capture_only") and d["status"] != "approved"):
+                continue
             if row.get("digest") is None:
                 continue
             result[source] = dict(key=d["key"], digest=row["digest"], status=d["status"])
             if d["status"] == "approved":
                 result[source]["stable_normal"] = True
+                if row.get("capture_only"):
+                    result[source].update(capture_only=True, manual=True, reason=d["reason"])
         return result
 
     def _manifest(self, result):
@@ -462,6 +501,11 @@ class ReviewSession:
             return keys
 
     def ledger(self, *, exported=None, registration=None):
+        self._validate()
+        # A manual-source approval is never valid after provenance changes;
+        # a ledger built without registration must also revalidate it.
+        if any(r.get("capture_only") for r in self.inputs.rows):
+            self.inputs.revalidate()
         return build_ledger(self.inputs, self.decisions, exported=exported, registration=registration)
 
 

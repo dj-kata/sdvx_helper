@@ -98,6 +98,20 @@ def publish(output, data, ledger, history, header, charts):
 
 def scan_capture(folder, root):
     """Read one capture exactly as PR1 does, without registration writes."""
+    from tools import select_propose as proposal
+    if proposal.is_manual_path(folder, root):
+        row = {"status": "pending", "source": folder.relative_to(root).as_posix(),
+               "digest": None, "missing_titles": [], "capture_only": True}
+        try:
+            require(folder.relative_to(root).parts == (proposal.MANUAL_DIR, folder.name),
+                    "misplaced manual capture")
+            images, meta, payloads, meta_bytes = proposal.manual_record(folder)
+            row.update(digest=proposal.manual_digest(payloads, meta_bytes),
+                       hash=registration_hash(images["jacket"]),
+                       observed_slot=meta["observed_slot"], observed_levels=meta["observed_levels"])
+        except (OSError, ValueError, KeyError, TypeError, UnicodeError, Image.DecompressionBombError):
+            row["error"] = "invalid manual capture"
+        return row
     files = sorted(folder.glob("*.png"))
     digest = capture_digest((path.name, path.read_bytes()) for path in files)
     source = folder.relative_to(root).as_posix()
@@ -112,6 +126,7 @@ def scan_capture(folder, root):
         ],
     }
     try:
+        require(not proposal.has_manual_files(folder), "misplaced manual capture")
         with Image.open(folder / "jacket.png") as image:
             if image.format != "PNG":
                 raise ValueError("expected PNG")
@@ -120,6 +135,8 @@ def scan_capture(folder, root):
         if meta.exists():
             flags = read(meta)
             require(isinstance(flags, dict), "invalid meta")
+            require(not any(k in flags for k in ("capture_only", "requires_manual_link")),
+                    "unsupported manual marker")
             if (
                 any(
                     flags.get(k)
@@ -141,8 +158,11 @@ def scan(root, work):
     if ".." in root.parts:
         require(root.samefile(absolute_root), "capture root changes under path normalization")
     root = absolute_root
-    return [scan_capture(folder, root) for folder in sorted(root.rglob("chart_*"))
-            if folder.is_dir()]
+    from tools import select_propose as proposal
+    # Preserve ordinary scan semantics, but enumerate the isolated manual
+    # namespace explicitly; invalid/missing records cannot acquire a hash.
+    return [scan_capture(folder, root) for folder in sorted(proposal.discover(root))
+            if folder.is_dir() or proposal.is_manual_path(folder, root)]
 
 
 def render_review(root, work, rows, errors, counts):
@@ -184,6 +204,21 @@ def approved(rows, decisions, charts):
             "stale review or unknown key",
         )
         row.update(key=d["key"], status=d["status"])
+        if row.get("capture_only"):
+            from src.select_addon import SLOTS
+            chart = charts[d["key"]]
+            levels = {c["slot"]: c["level"] for c in charts.values()
+                      if c["song"] == chart["song"]}
+            require(d["status"] == "approved" and d.get("manual") is True
+                    and d.get("capture_only") is True
+                    and isinstance(d.get("reason"), str) and d["reason"].strip()
+                    and row.get("digest") is not None
+                    and row.get("observed_slot") == chart["slot"]
+                    and row.get("observed_levels") == [levels.get(slot) for slot in SLOTS],
+                    "manual capture requires individual approval and exact chart")
+        else:
+            require("capture_only" not in d and "manual" not in d,
+                    "manual decision does not match a manual record")
         if d["status"] == "approved":
             require(
                 d.get("stable_normal") is True and "hash" in row,
@@ -248,6 +283,30 @@ def merge(values, groups, charts):
                     if charts[left]["song"] != charts[right]["song"]:
                         near.append([distance, left, right])
     return {k: sorted(v) for k, v in candidates.items()}, conflicts, sorted(near)
+
+
+def manual_conflicts(rows, values, groups, charts):
+    """Preserve PR5's near-other-song/known-exception guard at final input.
+
+    Existing ordinary registration semantics remain unchanged. A manual
+    approval cannot authorize a collision with an imported/added group.
+    """
+    manual = [r for r in rows if r.get("capture_only") and r.get("status") == "approved"]
+    if not manual:
+        return []
+    from tools.select_propose_match import NearHashIndex
+    by_hash = defaultdict(set)
+    for key, value in values:
+        by_hash[int(value, 16)].add(charts[key]["song"])
+    exceptions = {int(sample, 16) for group in groups.values() for sample in group["samples"]}
+    index = NearHashIndex(by_hash.keys() | exceptions)
+    conflicts = set()
+    for r in manual:
+        song = charts[r["key"]]["song"]
+        h = int(r["hash"], 16)
+        if any(value in exceptions or by_hash[value] - {song} for value, _ in index.near(h)):
+            conflicts.add(r["key"])
+    return sorted(conflicts)
 
 
 def reports(
@@ -365,7 +424,8 @@ def run(root, work, inputs=(), assign=None):
             for source, digest in sources.items():
                 capture = captures[source]
                 require(
-                    capture["digest"] == digest and "hash" in capture,
+                    capture["digest"] == digest and "hash" in capture
+                    and not capture.get("capture_only"),
                     "invalid exception capture",
                 )
                 capture.setdefault("exceptions", []).append(name)
@@ -393,6 +453,7 @@ def run(root, work, inputs=(), assign=None):
             "以前の承認元が不明です。旧作業先を保存し、新規作業先で再構築してください"
         )
     candidates, conflicts, near = merge(values, groups, charts)
+    conflicts.update(manual_conflicts(rows, values, groups, charts))
     for row in rows:
         if "previous_keys" in row:
             conflicts.update(row["previous_keys"])
