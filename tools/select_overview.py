@@ -1,6 +1,6 @@
 """Multi-song review. Selection is transient and never a decision."""
+from hashlib import sha256
 from collections import Counter
-from functools import lru_cache
 from pathlib import Path
 
 from src.select_addon import parse, SLOTS
@@ -104,12 +104,18 @@ def create_overview(parent, session, pixmap, confirmation, error):
     timer = QTimer(dialog)
     scroll = table.verticalScrollBar()
 
-    @lru_cache(maxsize=384)
+    image_warning = QLabel()
+    image_warning.setTextFormat(Qt.TextFormat.PlainText)
+    image_warning.setWordWrap(True)
+    layout.addWidget(image_warning)
+
     def thumb(source, name):
         try:
             width = 300 if name == "title.png" else 74
             return pixmap(session.rows[source], name).scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            if name in session.rows[source].get("available_images", ()):
+                image_warning.setText(f"未検証・要再確認: {source}/{name}: {exc}")
             return None
 
     class Model(QAbstractTableModel):
@@ -250,7 +256,9 @@ def create_overview(parent, session, pixmap, confirmation, error):
         path, _ = QFileDialog.getOpenFileName(dialog, "ローカル候補表", "", "JSON (*.json)")
         if not path:
             return
-        data = parse(read_bytes(Path(path), MAX_JSON_BYTES))
+        raw = read_bytes(Path(path), MAX_JSON_BYTES)
+        digest = sha256(raw).hexdigest()
+        data = parse(raw)
         result = select_candidates.preview(session, data)
         old, new = data["origin_master_sha256"], session.inputs.header["master"]
         lines = [f"調査元 {old}\n現在 {new}\n" + ("一致" if old == new else "変更あり・現マスタで再照合"),
@@ -259,7 +267,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
             lines.append(f"{v} {item.get('source')} {item.get('song')} {item.get('slot')} {key}"
                          if isinstance(item, dict) else "無効")
         if confirmation(dialog, "未承認で反映・一致済みの個別確認指定も保持", "\n".join(lines)):
-            session.apply_candidates(data, result)
+            session.apply_candidates(data, result, path=Path(path), expected_digest=digest)
             checked.clear()
             change()
 
@@ -298,6 +306,9 @@ def create_overview(parent, session, pixmap, confirmation, error):
         view = dict(filter=kind.currentText(), query=query.text(),
                     source=model.groups[row]["sources"][0] if row >= 0 else None,
                     offset=max(0, -table.rowViewportPosition(row)) if row >= 0 else 0)
+        if ("overview" not in session.state and kind.currentIndex() == 0 and not query.text()
+                and not scroll.value() and not session.state["position"]):
+            return
         if session.state.get("overview") != view or session.state["position"] != scroll.value():
             session.state.update(overview=view, position=scroll.value())
             parent.changed = True
@@ -317,7 +328,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
     def save():
         remember()
         if parent.save():
-            stats.setText("途中保存しました")
+            stats.setText(parent.status.text() if hasattr(parent, "status") else "途中保存しました")
 
     for caption, action in (("Space 自動 / 停止", toggle_timer), ("全選択", lambda: choose("all")),
                             ("解除", lambda: choose("clear")), ("選択範囲を追加", lambda: choose("range")),
@@ -330,7 +341,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
         actions.addWidget(button)
 
     def show():
-        thumb.cache_clear()
+        image_warning.clear()
         refresh()
         if dialog.resume_scroll:
             toggle_timer()
@@ -340,4 +351,8 @@ def create_overview(parent, session, pixmap, confirmation, error):
         timer.stop()
         remember()
 
+    parent.overview_dialog = dialog
+    parent.overview_remember = remember
+    save_shortcut = QShortcut(QKeySequence("Ctrl+S"), dialog)
+    save_shortcut.activated.connect(save)
     return show

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
@@ -45,6 +46,7 @@ class ReviewSession:
         self.undo = {}
         self._key_counts = Counter()
         self._saved_fingerprint = state_fingerprint(self.state)
+        self._sheets = self._sheet_fingerprint()
         self._dependents = defaultdict(set)
         self._proposal_groups = defaultdict(list)
         self._hash_sources = defaultdict(list)
@@ -62,11 +64,82 @@ class ReviewSession:
             self._addon_hash_songs[value].add(inputs.charts[key]["song"])
         self._near_index = NearHashIndex(int(v, 16) for v in
                                          (self._hash_sources.keys() | self._addon_hash_songs.keys()))
-        self._validate()
+        self._validate(draft=self.unverified)
+        if self.state.get("candidate_files"):
+            try:
+                self._check_sheets()
+            except ValueError:
+                if not self.inputs.changed:
+                    raise
 
-    def apply_candidates(self, data, preview):
+    @property
+    def unverified(self):
+        return bool(self.inputs.problem or self.state.get("unverified"))
+
+    def mark_changed(self, reason="原本を再照合してください"):
+        self.inputs.mark_changed(reason)
+
+    def dirty(self):
+        return (state_fingerprint(self.state) != self._saved_fingerprint
+                or (self.inputs.changed and not self.state.get("unverified")))
+
+    def _sheet_fingerprint(self):
+        return state_fingerprint([self.state.get(k, {}) for k in
+                                  ("imports", "individual", "candidate_files")])
+
+    def _check_sheets(self):
+        require(self._sheets == self._sheet_fingerprint(), "候補表の取込結果が変化しました")
+        linked = self.state.get("candidate_files", {})
+        available = set()
+        for path, digest in linked.items():
+            try:
+                location = Path(path)
+                require(location.is_absolute() and not str(location).startswith(("//", chr(92)*2))
+                        and location.suffix.lower() == ".json", "候補表パス不正")
+                raw = read_bytes(location, 16 * 1024 * 1024)
+                require(sha256(raw).hexdigest() == digest, "候補表の指紋不一致")
+                available.update(state_fingerprint(row) for row in parse(raw)["rows"])
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.mark_changed(f"候補表の変更・読込失敗: {path}")
+                raise ValueError(self.inputs.problem) from exc
+        if linked:
+            for group in ("imports", "individual"):
+                require(all(state_fingerprint(item) in available for item in self.state[group].values()),
+                        "候補表と下書きの不一致")
+
+    def check_memory(self, *, draft=False):
+        self.inputs.check_memory(draft=draft)
+        require(len(self.rows) == len(self.inputs.rows) and all(
+            self.rows.get(row["source"]) is row for row in self.inputs.rows), "提案行が変更されました")
+        require(self.state["decisions"] is self.decisions, "判断一覧が変更されました")
+        require(self._sheets == self._sheet_fingerprint(), "取込内容が変更されました")
+        if not draft:
+            require(not self.unverified, "要再確認：原本を再照合してください")
+            self._check_sheets()
+
+    def revalidate(self):
         self.inputs.revalidate()
+        self._check_sheets()
+        self._validate()
+        self.state.pop("unverified", None)
+
+    def _latest(self):
+        self.check_memory()
+        require(self._saved_fingerprint == state_fingerprint(self.state)
+                == state_fingerprint(load_state(self.inputs, self.work)), "保存または再開して最新状態を確認してください")
+
+    def apply_candidates(self, data, preview, *, path=None, expected_digest=None):
+        self.check_memory()
+        if path is not None:
+            path = safe_path(path)
+            require(path.suffix.lower() == ".json", "JSON候補表を選択してください")
+            raw = read_bytes(path, 16 * 1024 * 1024)
+            require(expected_digest is None or sha256(raw).hexdigest() == expected_digest,
+                    "確認後に候補表ファイルが変化しました")
+            require(state_fingerprint(parse(raw)) == state_fingerprint(data), "確認後に候補表が変化しました")
+        data = deepcopy(data)
         require(candidates.preview(self, data) == preview, "候補が変化しました")
+        old_files = self.state.get("candidate_files")
         prior = self.decisions.copy(), self.state["imports"].copy(), self.state["individual"].copy()
         try:
             for item, (status, key) in zip(data["rows"], preview, strict=True):
@@ -78,12 +151,21 @@ class ReviewSession:
                 source = item["source"]
                 self.state["imports"][source] = dict(item)
                 self.decisions[source] = self._entry(key, "pending", False, True, status, False)
+            if path is not None:
+                self.state["candidate_files"] = {**(old_files or {}), str(path): sha256(raw).hexdigest()}
+            self._sheets = self._sheet_fingerprint()
+            self._check_sheets()
             self._validate()
         except Exception:
+            if old_files is None:
+                self.state.pop("candidate_files", None)
+            else:
+                self.state["candidate_files"] = old_files
             self.decisions.clear()
             self.decisions.update(prior[0])
             self.state["imports"] = prior[1]
             self.state["individual"] = prior[2]
+            self._sheets = self._sheet_fingerprint()
             self._validate()
             raise
 
@@ -380,7 +462,7 @@ class ReviewSession:
         return dict(key=key, status=status, stable_normal=stable_normal, manual=manual,
                     reason=reason, recheck=recheck, basis=basis)
 
-    def _validate(self):
+    def _validate(self, *, draft=False):
         self._hash_songs_cache.clear()
         self._conflict_cache.clear()
         self._key_counts = Counter(self.effective_key(s) for s in self.rows)
@@ -423,7 +505,12 @@ class ReviewSession:
                     # confirmation. A frozen recording changed out-of-band
                     # cannot become an approved local decision.
                     from tools.select_review_ui import approval_images
-                    approval_images(self.inputs, self.rows[source])
+                    try:
+                        approval_images(self.inputs, self.rows[source])
+                    except (OSError, ValueError) as exc:
+                        self.mark_changed(str(exc))
+                        if not draft:
+                            raise
             else:
                 imported = source in self.state["imports"]
                 reasons = self._batch_eligibility_reasons(source, imported=imported)
@@ -432,7 +519,7 @@ class ReviewSession:
         self._check_collisions(self.decisions)
 
     def approve_batch(self, sources, *, imported=False):
-        self.inputs.revalidate()
+        self.check_memory()
         preview = self.batch_preview(sources, imported=imported)
         require(bool(preview["eligible"]) and not preview["excluded"],
                 "承認対象外が含まれています。対象を選び直してください")
@@ -451,6 +538,7 @@ class ReviewSession:
             raise
 
     def undo_batch(self):
+        self.check_memory()
         require(self.undo and all(self.decisions.get(s) == new for s, (_, new) in self.undo.items()),
                 "取消対象がないか個別変更されています")
         previous = self.decisions.copy()
@@ -468,6 +556,7 @@ class ReviewSession:
         self.undo.clear()
 
     def decide(self, source, key, status, *, stable_normal=False, manual=False, reason=""):
+        self.check_memory()
         require(source in self.rows and status in STATUSES and
                 (key is None or key in self.inputs.charts), "unknown source/key/status")
         require(type(stable_normal) is bool and type(manual) is bool and isinstance(reason, str),
@@ -531,14 +620,26 @@ class ReviewSession:
         self.state["aliases"][source] = alias
 
     def save(self):
-        if (self.state["imports"] or self.state["individual"]
-                or any(d["status"] == "example" for d in self.decisions.values())):
-            self.inputs.revalidate()
-        self._validate()
-        self.state = save_state(self.inputs, self.work, self.state, self.state["revision"],
-                                expected_fingerprint=self._saved_fingerprint)
-        self._saved_fingerprint = state_fingerprint(self.state)
-        self.decisions = self.state["decisions"]
+        self.check_memory(draft=True)
+        try:
+            self._check_sheets()
+        except ValueError:
+            if not self.inputs.changed:
+                raise
+        self._validate(draft=True)
+        if self.inputs.changed:
+            self.state["unverified"] = True
+        if not self.dirty():
+            with work_lock(self.inputs, self.work):
+                require(state_fingerprint(load_state(self.inputs, self.work)) == self._saved_fingerprint,
+                        "review state changed in another process")
+            return
+        # Freeze the exact payload. A newer in-memory edit must remain dirty.
+        pending = deepcopy(self.state)
+        saved = save_state(self.inputs, self.work, pending, pending["revision"],
+                           expected_fingerprint=self._saved_fingerprint)
+        self._saved_fingerprint = state_fingerprint(saved)
+        self.state["revision"] = saved["revision"]
 
     def _export_decisions(self):
         self._validate()
@@ -582,20 +683,21 @@ class ReviewSession:
         # An explicit save is required; the lock covers the expensive
         # revalidation and output creation, not just the first revision read.
         with work_lock(self.inputs, self.work):
-            disk = load_state(self.inputs, self.work)
-            require(state_fingerprint(disk) == state_fingerprint(self.state), "保存または再開して最新状態を確認してください")
+            self._latest()
             result = self._export_decisions()
             files = {"export.json": self._manifest(result)}
             marker = "demo-decisions.json" if self.inputs.synthetic else "decisions.json"
             files[marker] = result
             if self.inputs.synthetic:
                 files["DEMO"] = "Synthetic master: not for registration.\n"
-            save_new_output(self.inputs, out, files, extra=(self.work,), success_marker=marker)
+            save_new_output(self.inputs, out, files, extra=(self.work,), success_marker=marker,
+                            final_check=self._latest)
             return result
 
     def read_export(self, path):
         # Private manifest is not a shareable result. An edited or superseded
         # export cannot be used to report current registration coverage.
+        self._latest()
         path = safe_path(path)
         current = self._export_decisions()
         require(state_fingerprint(load_state(self.inputs, self.work)) == state_fingerprint(self.state),
@@ -606,6 +708,7 @@ class ReviewSession:
         require(state_fingerprint(parse(read_bytes(path.parent / marker, 64 * 1024 * 1024))) == state_fingerprint(current),
                 "export decision file changed")
         self.inputs.revalidate()
+        self._latest()
         return current
 
     def write_assignment(self, out, *, export_path, registration, selected):
@@ -620,14 +723,15 @@ class ReviewSession:
             files = {"keys.txt": "\n".join(keys) + "\n",
                      "assignment.json": collaboration_payload(ledger, keys)}
             save_new_output(self.inputs, out, files, extra=(self.work, Path(export_path).parent,
-                            Path(registration)), success_marker="assignment.json")
+                            Path(registration)), success_marker="assignment.json", final_check=self._latest)
             return keys
 
     def ledger(self, *, exported=None, registration=None):
+        self.check_memory()
         self._validate()
         # A manual-source approval is never valid after provenance changes;
         # a ledger built without registration must also revalidate it.
-        if any(r.get("capture_only") for r in self.inputs.rows):
+        if registration is None:
             self.inputs.revalidate()
         return build_ledger(self.inputs, self.decisions, exported=exported, registration=registration)
 
@@ -691,7 +795,7 @@ def main():
                     extra.append(args.export_manifest.parent)
                 if args.assign:
                     extra.append(args.assign)
-                save_new_output(inputs, dest, files, extra=tuple(extra), success_marker=marker)
+                save_new_output(inputs, dest, files, extra=tuple(extra), success_marker=marker, final_check=session._latest)
                 print(json.dumps(ledger["counts"]["total"], ensure_ascii=False))
         else:
             require(not (args.export_manifest or args.registration or args.assign),

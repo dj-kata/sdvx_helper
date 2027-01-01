@@ -297,15 +297,40 @@ def image_bytes(inputs, row, name):
         raise ValueError("画像なし")
     # Source names are validated by the session. Recheck the path at display
     # time as well: never follow a symlink/junction to another location.
-    if row.get("capture_only"):
-        return approval_images(inputs, row)[name]
-    path = _capture_folder(inputs, row) / name
-    payload = read_bytes(path, MAX_PNG_BYTES)
-    decode_png(payload, SIZES[name])
-    return payload
+    try:
+        if row.get("capture_only"):
+            return approval_images(inputs, row)[name]
+        path = _capture_folder(inputs, row) / name
+        payload = verified_bytes(inputs, path)
+        decode_png(payload, SIZES[name])
+        return payload
+    except (ValueError, OSError) as exc:
+        invalidate(inputs, row, name, exc)
+
+
+def verified_bytes(inputs, path):
+    # Outside a review session, isolated path/format checks have no snapshot.
+    from tools.select_review_inputs import Inputs
+    if isinstance(inputs, Inputs):
+        return inputs.image_bytes(path)
+    return read_bytes(path, MAX_PNG_BYTES)
+
+
+def invalidate(inputs, row, name, exc):
+    reason = f"{row['source']}/{name}: {exc}"
+    if hasattr(inputs, "mark_changed"):
+        inputs.mark_changed(reason)
+    raise ValueError(reason) from exc
 
 
 def approval_images(inputs, row):
+    try:
+        return _approval_images(inputs, row)
+    except (ValueError, OSError) as exc:
+        invalidate(inputs, row, "承認画像", exc)
+
+
+def _approval_images(inputs, row):
     """Verify the actual bytes shown in the positive confirmation dialog.
 
     Do not enable approval if a capture has changed since proposal verification.
@@ -323,7 +348,7 @@ def approval_images(inputs, row):
     images = {}
     def named_bytes():
         for path in sorted(folder.glob("*.png")):
-            data = read_bytes(path, MAX_PNG_BYTES)
+            data = verified_bytes(inputs, path)
             if path.name in SIZES:
                 decode_png(data, SIZES[path.name])
                 images[path.name] = data
@@ -344,10 +369,15 @@ def run_ui(session):
     from PySide6.QtWidgets import (
         QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
         QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
-        QLineEdit, QListWidget, QMessageBox, QPushButton,
+        QLineEdit, QListWidget, QMessageBox, QPushButton, QPlainTextEdit,
         QScrollArea, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
         QTextEdit, QVBoxLayout, QWidget,
     )
+
+    def display_error(exc):
+        session.mark_changed(str(exc))
+        warning.setText(f"未検証・要再確認（承認・出力停止）: {exc}")
+        warning.show()
 
     def describe(key, *, identity=False):
         caption = chart_label(session.inputs.charts, key, session.inputs.master)
@@ -369,6 +399,8 @@ def run_ui(session):
         return box
 
     def error(parent, exc):
+        if session is not None and session.unverified and warning is not None:
+            warning.show()
         dialog = QMessageBox(parent)
         dialog.setIcon(QMessageBox.Icon.Warning)
         dialog.setWindowTitle("処理を中止しました")
@@ -390,7 +422,11 @@ def run_ui(session):
             panel = QWidget()
             columns = QHBoxLayout(panel)
             for row, key in comparison_rows:
-                data = approval_images(session.inputs, row)
+                try:
+                    data = approval_images(session.inputs, row)
+                except (ValueError, OSError) as exc:
+                    display_error(exc)
+                    raise
                 col = QVBoxLayout()
                 col.addWidget(label(describe(key, identity=True)))
                 col.addWidget(label(row["source"]))
@@ -409,7 +445,7 @@ def run_ui(session):
                 columns.addLayout(col, 1)
             scroll.setWidget(panel)
             layout.addWidget(scroll, 3)
-        box = QTextEdit()
+        box = QPlainTextEdit()
         box.setReadOnly(True)
         box.setPlainText(body)
         layout.addWidget(box, 1)
@@ -444,7 +480,12 @@ def run_ui(session):
 
     def pixmap(row, name):
         result = QPixmap()
-        result.loadFromData(image_bytes(session.inputs, row, name), "PNG")
+        try:
+            result.loadFromData(image_bytes(session.inputs, row, name), "PNG")
+        except (ValueError, OSError) as exc:
+            if name in row.get("available_images", ()):
+                display_error(exc)
+            raise
         if result.isNull():
             raise ValueError("画像を表示できません")
         return result
@@ -573,6 +614,10 @@ def run_ui(session):
             self.refreshing = False
             self.group = None
             root_layout = QVBoxLayout(self)
+            nonlocal warning
+            warning = label("未検証・要再確認（承認・出力停止）")
+            warning.setVisible(session.unverified)
+            root_layout.addWidget(warning)
             self.summary = label()
             root_layout.addWidget(self.summary)
             controls = QHBoxLayout()
@@ -674,7 +719,7 @@ def run_ui(session):
             root_layout.addWidget(splitter, 1)
 
             footer = QHBoxLayout()
-            for title, callback in (("下書き保存 (Ctrl+S)", self.save),
+            for title, callback in (("原本再照合", self.verify), ("下書き保存 (Ctrl+S)", self.save),
                                     ("承認結果を書き出す…", self.export),
                                     ("難易度別台帳…", self.show_ledger)):
                 b = QPushButton(title)
@@ -701,6 +746,10 @@ def run_ui(session):
                 shortcut = QShortcut(QKeySequence(key), self)
                 shortcut.activated.connect(callback)
                 self.shortcuts.append(shortcut)
+            self.autosave = QTimer(self)
+            self.autosave.setInterval(60_000)
+            self.autosave.timeout.connect(self.auto_save)
+            self.autosave.start()
             self.refresh()
 
         def query_changed(self, _):
@@ -1087,15 +1136,35 @@ def run_ui(session):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error(self, exc)
 
+        def verify(self):
+            try:
+                session.revalidate()
+                warning.setVisible(session.unverified)
+                self.refresh()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                error(self, exc)
+
+        def auto_save(self):
+            modal = QApplication.activeModalWidget()
+            if modal is self.overview_dialog:
+                self.overview_remember()
+            elif modal is not None:
+                return
+            if session.dirty():
+                self.save()
+
         def save(self):
             try:
                 session.save()
             except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.status.setText("保存失敗：未保存の変更があります。")
                 error(self, exc)
                 return False
-            self.changed = False
-            self.status.setText("下書き保存済み。登録ファイルは変更していません。")
-            return True
+            self.changed = session.dirty()
+            self.status.setText("未保存の変更があります。" if self.changed else
+                                "未検証の下書きを保存。要再確認。" if session.unverified else
+                                "下書き保存済み。登録ファイルは変更していません。")
+            return not self.changed
 
         def pick_new_output(self):
             parent = QFileDialog.getExistingDirectory(self, "新しい出力先の親ディレクトリを選択")
@@ -1111,7 +1180,7 @@ def run_ui(session):
             return Path(parent) / name
 
         def export(self):
-            if self.changed:
+            if session.dirty():
                 self.status.setText("先に下書きを保存してください。")
                 return
             out = self.pick_new_output()
@@ -1310,15 +1379,16 @@ def run_ui(session):
             dialog.exec()
 
         def closeEvent(self, event):
-            if not self.changed or confirmation(self, "未保存の判断",
+            if not session.dirty() or confirmation(self, "未保存の判断",
                                                 "未保存の変更があります。保存せず閉じますか？"):
                 event.accept()
             else:
                 event.ignore()
 
     app = QApplication.instance() or QApplication([])
+    warning = None
     window = Reviewer()
-    if warning := session.example_warning():
-        error(window, warning)
+    if example := session.example_warning():
+        error(window, example)
     window.show()
     return app.exec()

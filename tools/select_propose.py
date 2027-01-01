@@ -79,6 +79,8 @@ def read_bytes(path, limit):
                 "input changed while opening")
         payload = stream.read(limit + 1)
     require(len(payload) <= limit, "input too large")
+    from tools.select_snapshot import observe
+    observe(path, payload)
     return payload
 
 

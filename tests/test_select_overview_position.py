@@ -22,7 +22,8 @@ class PositionTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         rows = [dict(source=f"chart_{i:04d}", status="review", proposal_key=None,
                      slot="nov", levels=[5, 8, 14, 17], reasons=[]) for i in range(count)]
-        inputs = SimpleNamespace(rows=rows, identity={}, charts={}, addon=None, protected_paths=())
+        inputs = SimpleNamespace(rows=rows, identity={}, charts={}, addon=None, protected_paths=(),
+                                 problem="", changed=False, check_memory=Mock())
         return ReviewSession(inputs, Path(folder.name) / "work")
 
     def widgets(self, session):

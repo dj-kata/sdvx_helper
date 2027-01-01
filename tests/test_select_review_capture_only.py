@@ -199,10 +199,12 @@ class CaptureOnlyReviewTests(unittest.TestCase):
         demo.write_json(record/manual.META_NAME,meta)
         with self.assertRaises(ValueError):
             approval_images(s.inputs,s.rows[src])
-        with self.assertRaises(ValueError):
-            s.save()
+        # R8 preserves decisions only as an unverified draft, never an export.
+        s.save()
+        self.assertTrue(s.state["unverified"])
         with self.assertRaises(ValueError):
             s.export(self.base/"invalid")
+        self.assertFalse((self.base/"invalid").exists())
         self.assertNotEqual(register.scan_capture(record,s.inputs.root)["digest"],s.rows[src]["digest"])
         fresh, different, resumed=self.review()
         self.assertNotEqual(path,different)

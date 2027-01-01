@@ -120,7 +120,12 @@ class SampleCases(unittest.TestCase):
                         reasons=["known_exception", "batch_near_other_song"],
                         exception_matches=[{"name": "shared"}]):
             self.assertTrue(s._hard(SRC, KEY))
-            s.decide(SRC, KEY, "example", manual=True, reason="verified shared")
+            # Inject the synthetic fixture at the analysis boundary, not as
+            # an undetected edit to an already verified proposal.
+            with self.assertRaisesRegex(ValueError, "解析結果"):
+                s.decide(SRC, KEY, "example", manual=True, reason="verified shared")
+            with patch.object(s.inputs, "_memory", s.inputs._memory_hash()):
+                s.decide(SRC, KEY, "example", manual=True, reason="verified shared")
             self.assertTrue(s._manifest(s._export_decisions())["observations"][SRC]["blank_fourth"])
         s.decide("chart_A_nov", demo.chart_key("A", "nov"), "example", manual=True, reason="sample")
         self.assertNotIn("chart_A_nov", s.evidence("chart_A_adv"))
