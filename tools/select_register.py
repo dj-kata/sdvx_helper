@@ -25,7 +25,7 @@ from src.select_addon import (
 from src.select_ahash16 import ALGORITHM, registration_hash
 from tools.select_capture import capture_digest
 
-MASTER = Path("resources/musiclistv2.sdvxh")
+MASTER = (Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh")
 NEAR = 16
 
 

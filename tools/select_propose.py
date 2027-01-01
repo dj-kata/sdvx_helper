@@ -26,7 +26,7 @@ from tools.select_propose_match import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-MASTER = REPO / "resources/musiclistv2.sdvxh"
+MASTER = REPO / "resources/musiclistv3.sdvxh"
 SCHEMA = "select-jacket-proposals-v1"
 SIZES = {
     "jacket.png": (384, 384),

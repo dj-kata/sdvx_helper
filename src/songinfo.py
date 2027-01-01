@@ -1,6 +1,6 @@
-"""SDVX楽曲データベース。resources/musiclistv2.sdvxh をラップする。
+"""SDVX楽曲データベース。resources/musiclistv3.sdvxh をラップする。
 
-musiclistv2.sdvxhの構造:
+musiclistv3.sdvxhの構造:
   jacket[diff][title]  = hash_hex  # ジャケット画像のaverage_hashヘックス文字列
   info[diff][title]    = hash_hex  # 曲名表示部分のhash（補助照合用）
   titles[title]        = [title, artist, bpm, nov_lv, adv_lv, exh_lv, mxm_lv, title_v1?]
@@ -13,6 +13,7 @@ from __future__ import annotations
 import bz2
 import io
 import os
+import sys
 import pickle
 import traceback
 from pathlib import Path
@@ -36,12 +37,14 @@ from src.logger import get_logger
 
 logger = get_logger(__name__)
 
-_MUSICLIST_V2_PATH = Path('resources') / 'musiclistv2.sdvxh'
-_MUSICLIST_V2_URL = os.environ.get(
-    'SDVXH_MUSICLIST_V2_URL',
-    'https://raw.githubusercontent.com/dj-kata/sdvx_helper/main/resources/musiclistv2.sdvxh',
+# Source and frozen packages must never select a master from an unrelated cwd.
+_APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+_MUSICLIST_V3_PATH = _APP_ROOT / 'resources' / 'musiclistv3.sdvxh'
+_MUSICLIST_V3_URL = os.environ.get(
+    'SDVXH_MUSICLIST_V3_URL',
+    'https://raw.githubusercontent.com/dj-kata/sdvx_helper/main/resources/musiclistv3.sdvxh',
 )
-_MUSICLIST_V2_TIMEOUT = (3.05, 10)
+_MUSICLIST_V3_TIMEOUT = (3.05, 10)
 
 # ジャケット照合でこの距離以上なら「未登録曲」とみなす
 JACKET_MATCH_THRESHOLD = 10
@@ -53,53 +56,53 @@ def _load_musiclist_payload(payload: bytes) -> dict:
         data = pickle.load(f)
 
     if not isinstance(data, dict):
-        raise ValueError('musiclistv2.sdvxh のルートが dict ではありません')
+        raise ValueError('musiclistv3.sdvxh のルートが dict ではありません')
     titles = data.get('titles')
     if not isinstance(titles, dict) or not titles:
-        raise ValueError('musiclistv2.sdvxh に titles がありません')
+        raise ValueError('musiclistv3.sdvxh に titles がありません')
     if not isinstance(data.get('jacket'), dict):
-        raise ValueError('musiclistv2.sdvxh に jacket がありません')
+        raise ValueError('musiclistv3.sdvxh に jacket がありません')
 
     for title, row in titles.items():
         if not isinstance(title, str) or not isinstance(row, (list, tuple)) or len(row) < 7:
-            raise ValueError(f'musiclistv2.sdvxh の titles 形式が不正です: {title!r}')
+            raise ValueError(f'musiclistv3.sdvxh の titles 形式が不正です: {title!r}')
     return data
 
 
 def update_musiclist_from_remote() -> bool:
-    """GitHub 上の resources/musiclistv2.sdvxh を取得し、更新があれば置き換える。
+    """GitHub 上の resources/musiclistv3.sdvxh を取得し、更新があれば置き換える。
 
     壊れたDBで既存ファイルを上書きしないよう、ダウンロード内容は展開と構造確認を
     通過した場合だけ原子的に置き換える。
     """
     if not _REQUESTS_AVAILABLE:
-        logger.warning('requests ライブラリが未インストールのため musiclistv2.sdvxh 更新をスキップします')
+        logger.warning('requests ライブラリが未インストールのため musiclistv3.sdvxh 更新をスキップします')
         return False
 
     try:
-        logger.info(f'musiclistv2.sdvxh 更新確認: {_MUSICLIST_V2_URL}')
-        response = requests.get(_MUSICLIST_V2_URL, timeout=_MUSICLIST_V2_TIMEOUT)
+        logger.info(f'musiclistv3.sdvxh 更新確認: {_MUSICLIST_V3_URL}')
+        response = requests.get(_MUSICLIST_V3_URL, timeout=_MUSICLIST_V3_TIMEOUT)
         response.raise_for_status()
         payload = response.content
         _load_musiclist_payload(payload)
 
         try:
-            current_payload = _MUSICLIST_V2_PATH.read_bytes()
+            current_payload = _MUSICLIST_V3_PATH.read_bytes()
         except FileNotFoundError:
             current_payload = b''
 
         if payload == current_payload:
-            logger.info('musiclistv2.sdvxh は最新です')
+            logger.info('musiclistv3.sdvxh は最新です')
             return False
 
-        _MUSICLIST_V2_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = _MUSICLIST_V2_PATH.with_suffix(_MUSICLIST_V2_PATH.suffix + '.tmp')
+        _MUSICLIST_V3_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _MUSICLIST_V3_PATH.with_suffix(_MUSICLIST_V3_PATH.suffix + '.tmp')
         tmp_path.write_bytes(payload)
-        tmp_path.replace(_MUSICLIST_V2_PATH)
-        logger.info(f'musiclistv2.sdvxh 更新完了: {len(payload)} bytes')
+        tmp_path.replace(_MUSICLIST_V3_PATH)
+        logger.info(f'musiclistv3.sdvxh 更新完了: {len(payload)} bytes')
         return True
     except Exception:
-        logger.warning(f'musiclistv2.sdvxh 更新失敗:\n{traceback.format_exc()}')
+        logger.warning(f'musiclistv3.sdvxh 更新失敗:\n{traceback.format_exc()}')
         return False
 
 
@@ -177,14 +180,14 @@ class SongDatabase:
     def load(self):
         """Build the master and optional select index from the same bytes."""
         try:
-            payload = _MUSICLIST_V2_PATH.read_bytes()
+            payload = _MUSICLIST_V3_PATH.read_bytes()
             master = pickle.loads(bz2.decompress(payload))
             correct_titles(master["titles"])
             songs, aliases = self._build_song_cache(master)
             shadow = load_shadow(payload, master.get('titles', {}), self._snapshot.shadow)
             self._snapshot = _Snapshot(master, songs, aliases, shadow)
             self.revision += 1
-            logger.info(f"{_MUSICLIST_V2_PATH} 読み込み完了: {len(songs)} 曲")
+            logger.info(f"{_MUSICLIST_V3_PATH} 読み込み完了: {len(songs)} 曲")
         except Exception:
             logger.error(f"楽曲DBの読み込みに失敗しました:\n{traceback.format_exc()}")
 

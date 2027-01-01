@@ -17,7 +17,7 @@ from src.result import OneResult
 from src import summary_generator  # noqa: F401 - open logger before changing cwd
 from src.result_database import ResultDatabase
 
-MASTER = Path(__file__).resolve().parents[1] / "resources/musiclistv2.sdvxh"
+MASTER = Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh"
 
 
 def music(title, *charts, mid="7"):
@@ -86,20 +86,20 @@ class Master(unittest.TestCase):
             Path("resources").mkdir()
             manage_db._MUSICLIST_V1.write_bytes(pickle.dumps(v1))
             manage_db.run()
-            data = manage_db._load_sdvxh(manage_db._MUSICLIST_V2)
+            data = manage_db._load_sdvxh(manage_db._MUSICLIST_V3)
             self.assertEqual(data["titles"]["Verse IV"][5], 17)
             data["titles"]["v2 only"] = ["v2 only", "", "", 3, 7, 11, None, "old"]
             data["jacket"]["exh"] = {"Verse IV": "v2"}
-            manage_db._save_sdvxh(data, manage_db._MUSICLIST_V2)
+            manage_db._save_sdvxh(data, manage_db._MUSICLIST_V3)
             manage_db.run()
-            self.assertEqual(manage_db._load_sdvxh(manage_db._MUSICLIST_V2), data)
+            self.assertEqual(manage_db._load_sdvxh(manage_db._MUSICLIST_V3), data)
 
 
 class Scores(unittest.TestCase):
     def setUp(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         Path("log").mkdir()
-        self.enterContext(patch("src.songinfo._MUSICLIST_V2_PATH", MASTER))
+        self.enterContext(patch("src.songinfo._MUSICLIST_V3_PATH", MASTER))
         self.db = ResultDatabase(start_services=False)
         self.addCleanup(self.db.shutdown)
         self.portal = PortalManager()
@@ -115,6 +115,53 @@ class Scores(unittest.TestCase):
     def reload(self):
         self.db.db.commit()
         self.db.load()
+
+    def test_mobile_grv_history(self):
+        self.insert(EVERLASTING, D.maximum, 19)
+        self.insert(EVERLASTING, D.maximum, 20, 10000000)
+        self.insert(EVERLASTING, D.maximum, None, 9999999)
+        self.insert(EVERLASTING, D.exhaust, 18)
+        self.reload()
+        detail = self.db.get_mobile_chart_detail_data(self.db.results[0].chart_id)
+        self.assertEqual(detail["play_count"], 1)
+        self.assertEqual([r["score"] for r in detail["items"]], [9900000])
+        self.assertEqual(self.db.get_mobile_history_data()["total"], 4)
+        self.assertEqual(len(self.db.get_mobile_chart_detail_data(self.db.results[-1].chart_id)["items"]), 1)
+
+    def test_mobile_pending_only(self):
+        for lv in (20, None):
+            self.insert(EVERLASTING, D.maximum, lv)
+        self.reload()
+        detail = self.db.get_mobile_chart_detail_data(self.db.results[0].chart_id)
+        if detail is not None:
+            self.assertEqual((detail["play_count"], len(detail["items"])), (0, 0))
+        self.assertEqual(self.db.get_mobile_history_data()["total"], 2)
+        self.assertEqual([r.level for r in self.db.results], [20, None])
+
+    def test_mobile_revisions_and_csv(self):
+        for (title, diff), (old, new) in REVISIONS.items():
+            for lv in (old, new, None):
+                self.insert(title, diff, lv)
+        self.insert("Prayer", D.exhaust, 18)
+        self.insert(EVERLASTING, D.maximum, 19)
+        self.db.db.execute("UPDATE personal_results SET detect_mode=? WHERE title=?",
+                           (detect_mode.csv_best.value, EVERLASTING))
+        self.reload()
+        for result in self.db.results[::3]:
+            detail = self.db.get_mobile_chart_detail_data(result.chart_id)
+            count = 1 if result.title == "Prayer" else 3
+            self.assertEqual((len(detail["items"]), detail["play_count"]), (count, count))
+        csv = self.db.get_mobile_chart_detail_data(self.db.results[-1].chart_id)
+        self.assertEqual((csv["play_count"], csv["items"]), (0, []))
+
+    def test_distribution_vf(self):
+        self.insert("Verse IV", D.exhaust, 18)
+        for lv, score in ((19, 9900000), (20, 10000000), (None, 9999999)):
+            self.insert(EVERLASTING, D.maximum, lv, score)
+        self.reload()
+        self.assertEqual([r.vf for r in self.db.get_vf_ranking()], [395, 353])
+        self.assertEqual(self.db.get_total_vf(), 748)
+        self.assertEqual(len(self.db.db.get_all_personal_results()), 4)
 
     def test_read_only_report(self):
         from tools.check_konaste_scores import report

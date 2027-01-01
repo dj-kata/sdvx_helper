@@ -1886,7 +1886,7 @@ class ResultDatabase:
         results = [
             r
             for r in self.search(chart_id=chart_id)
-            if detect_mode.is_result(r.detect_mode)
+            if detect_mode.is_result(r.detect_mode) and not pending(r.title, r.difficulty, r.level)
         ]
         best = None
         for b in self.get_all_best_results(include_unlisted=True).values():

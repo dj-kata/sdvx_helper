@@ -14,7 +14,7 @@ from src.config import Config
 from src.result import OneResult
 from src.result_database import ResultDatabase
 
-MUSICLIST = Path("resources/musiclistv2.sdvxh").resolve()
+MUSICLIST = Path("resources/musiclistv3.sdvxh").resolve()
 
 
 class MultiAccountTest(unittest.TestCase):
@@ -160,7 +160,7 @@ class MultiAccountTest(unittest.TestCase):
 
     def test_bidirectional_score_groups_csv_vf_and_edits(self):
         # Use real public bundled master and isolated DBs, no external service.
-        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST):
+        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V3_PATH", MUSICLIST):
             db = self.session(DEFAULT_ID)
             title = next(t for t, info in db.song_database._songs.items() if info.get_level(difficulty.exhaust) == 17)
             self.assertTrue(db.add(self.result(title, 9000000, 101)))

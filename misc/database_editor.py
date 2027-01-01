@@ -1,6 +1,6 @@
 """SDVX musiclist editor.
 
-resources/musiclist.pkl と resources/musiclistv2.sdvxh を編集するための GUI ツール。
+resources/musiclist.pkl と resources/musiclistv3.sdvxh を編集するための GUI ツール。
 
 起動:
     uv run -m misc.database_editor
@@ -57,7 +57,7 @@ from src.screen_reader import ScreenReader
 
 
 MUSICLIST_V1 = Path("resources") / "musiclist.pkl"
-MUSICLIST_V2 = Path("resources") / "musiclistv2.sdvxh"
+MUSICLIST_V3 = Path("resources") / "musiclistv3.sdvxh"
 
 DIFFS = [
     ("nov", "NOV", 3),
@@ -209,7 +209,7 @@ class FilterPanel(QGroupBox):
         super().__init__("フィルタ", parent)
         layout = QVBoxLayout(self)
 
-        self.rb_v2 = QRadioButton("v2 (musiclistv2.sdvxh)")
+        self.rb_v2 = QRadioButton("v2形式 (配布: musiclistv3.sdvxh)")
         self.rb_v1 = QRadioButton("v1 (musiclist.pkl)")
         self.rb_v2.setChecked(True)
         layout.addWidget(self.rb_v2)
@@ -569,7 +569,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("SDVX musiclist editor")
         self.resize(1280, 820)
         self._db: dict[str, dict] = {}
-        self._paths = {"v1": MUSICLIST_V1, "v2": MUSICLIST_V2}
+        self._paths = {"v1": MUSICLIST_V1, "v2": MUSICLIST_V3}
         self._dirty = {"v1": False, "v2": False}
         self._dirty_revision = {"v1": 0, "v2": 0}
         self._save_worker: SaveWorker | None = None

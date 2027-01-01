@@ -19,7 +19,7 @@ from src.result_database import ResultDatabase
 from test_account_shutdown import load_close_method
 
 SOURCE = Path("sdvx_helper.pyw").resolve()
-MUSICLIST = Path("resources/musiclistv2.sdvxh").resolve()
+MUSICLIST = Path("resources/musiclistv3.sdvxh").resolve()
 
 
 def load_accept_method():
@@ -125,7 +125,7 @@ class AccountReviewR11Tests(unittest.TestCase):
         # The same decoder must be used even if the preflight is bypassed
         # (direct ResultDatabase startup). Some malformed optional fields
         # did not fail until they were used/displayed later.
-        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST):
+        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V3_PATH", MUSICLIST):
             for field in ("score", "exscore", "level", "timestamp", "bestscore", "bestexscore"):
                 with self.subTest(field=field):
                     self.write_rows(self.paths, **{field: "broken"})
@@ -145,7 +145,7 @@ class AccountReviewR11Tests(unittest.TestCase):
         for writable in (False, True):
             check_target(self.paths, writable=writable)
             self.assertEqual(path.read_bytes(), before)
-        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST):
+        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V3_PATH", MUSICLIST):
             db = ResultDatabase(account_paths=self.paths, start_services=False)
             try:
                 [row] = db.results
@@ -184,7 +184,7 @@ class AccountReviewR11Tests(unittest.TestCase):
             close(window, event)
             return event.accept.called
         window.close = Mock(side_effect=close_window)
-        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST):
+        with contextlib.chdir(self.root), patch("src.songinfo._MUSICLIST_V3_PATH", MUSICLIST):
             accept(window, choice)
             # Actual account-switch code must fail before old-session close.
             window.close.assert_not_called()

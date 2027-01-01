@@ -789,12 +789,20 @@ class ScoreViewer(QMainWindow):
         total_vf: int,
     ) -> tuple:
         """表示再構築が必要なデータ変更だけを判定するための軽量な指紋。"""
+        def level_key(key: tuple) -> tuple[str, int]:
+            # 通常譜面と未収録の数値・未設定を区別し、None と整数を比較しない。
+            if len(key) == 2:
+                return ("master", 0)
+            if key[2] is None:
+                return ("unset", 0)
+            return ("level", key[2])
+
         best_sig = tuple(
             sorted(
                 (
                     key[0],
                     key[1].value if len(key) > 1 and key[1] else None,
-                    key[2] if len(key) > 2 else -1,
+                    level_key(key),
                     best.level,
                     best.best_score,
                     best.best_exscore,

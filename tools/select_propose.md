@@ -23,7 +23,7 @@ Invoke-Item "$d/proposals/proposals.html"
 ```
 
 デモは合成パターンのみで、実登録には流用しません。通常の収集データでは `--synthetic-master`
-を指定しません。リポジトリに含まれる信頼済みマスタ `resources/musiclistv2.sdvxh` を読み、
+を指定しません。リポジトリに含まれる信頼済みマスタ `resources/musiclistv3.sdvxh` を読み、
 実際に読んだバイト列のSHA-256で版を識別します。任意のpickleを外部から入力する機能はありません。
 
 ```powershell

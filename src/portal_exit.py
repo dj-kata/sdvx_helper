@@ -19,6 +19,7 @@ class ExitScore:
     score: int
     exscore: int | None
     lamp: object
+    level: int | None
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,11 @@ def run_exit_portal_upload(manager, old_db, pending, *, player_name, volforce, t
     worker = None
     start_attempted = False
     try:
-        scores = tuple(ExitScore(r.title, r.difficulty, r.score, r.exscore, r.lamp) for r in pending)
+        # Preserve the recorded level, not a master-derived display level.
+        scores = tuple(
+            ExitScore(r.title, r.difficulty, r.score, r.exscore, r.lamp, getattr(r, "level", None))
+            for r in pending
+        )
         aliases = {
             r.title: old_db.song_database.convert_v1_title(r.title) for r in scores
         }

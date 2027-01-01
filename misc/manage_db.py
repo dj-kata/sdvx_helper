@@ -14,7 +14,7 @@ GUI実行:
     portal_master    list[dict]  ポータルマスタ（title/music_id/charts）
     portal_titles    set[str]    ポータル収録曲名セット
     musiclist        dict        musiclist.pkl の内容そのまま
-    musiclist_v2     dict        フィルタ済み（musiclistv2.sdvxh と同内容）
+    musiclist_v2     dict        フィルタ済み（musiclistv3.sdvxh と同内容）
     matched_titles   list[str]   両方にある曲名
     unmatched_titles list[str]   pklにあってポータルにない曲名
 """
@@ -37,7 +37,7 @@ from src.konaste import correct_titles, portal_charts
 from src.portal_manager import PortalManager
 
 _MUSICLIST_V1 = Path('resources') / 'musiclist.pkl'
-_MUSICLIST_V2 = Path('resources') / 'musiclistv2.sdvxh'
+_MUSICLIST_V3 = Path('resources') / 'musiclistv3.sdvxh'
 
 # CLI対話モード用モジュールレベル変数
 portal_master:    list = []
@@ -289,7 +289,7 @@ def run() -> None:
 
     if unmatched_titles:
         print('\n' + '=' * 60)
-        print('【ポータルマスタに存在しない曲（musiclistv2.sdvxh に未登録）】')
+        print('【ポータルマスタに存在しない曲（musiclistv3.sdvxh に未登録）】')
         print('=' * 60)
         for i, title in enumerate(sorted(unmatched_titles), 1):
             info   = musiclist.get('titles', {}).get(title, [])
@@ -298,8 +298,8 @@ def run() -> None:
         print('=' * 60)
 
     # Preserve v2-only songs, aliases, hashes and tier data on regeneration.
-    if _MUSICLIST_V2.exists():
-        dst = _load_sdvxh(_MUSICLIST_V2)
+    if _MUSICLIST_V3.exists():
+        dst = _load_sdvxh(_MUSICLIST_V3)
         known = set(dst['titles'])
         known.update(row[7] for row in dst['titles'].values() if len(row) > 7)
         for title in matched_titles:
@@ -317,9 +317,9 @@ def run() -> None:
                 dst[key] = _filter_by_title(val, mset)
 
     musiclist_v2 = dst
-    print(f'\nmusiclistv2.sdvxh を保存中... ({len(musiclist_v2["titles"])} 曲)')
-    _save_sdvxh(musiclist_v2, _MUSICLIST_V2)
-    print(f'  → 保存完了: {_MUSICLIST_V2}')
+    print(f'\nmusiclistv3.sdvxh を保存中... ({len(musiclist_v2["titles"])} 曲)')
+    _save_sdvxh(musiclist_v2, _MUSICLIST_V3)
+    print(f'  → 保存完了: {_MUSICLIST_V3}')
     print('完了。')
 
 
@@ -566,7 +566,7 @@ def launch_gui() -> None:
             filter_box = QGroupBox('表示対象')
             filter_layout = QVBoxLayout(filter_box)
             self._rb_v1        = QRadioButton('v1 (musiclist.pkl)')
-            self._rb_v2        = QRadioButton('v2 (musiclistv2.sdvxh)')
+            self._rb_v2        = QRadioButton('v2形式 (配布: musiclistv3.sdvxh)')
             self._rb_v2.setChecked(True)
             for rb in (self._rb_v1, self._rb_v2):
                 rb.toggled.connect(self._on_filter_changed)
@@ -692,9 +692,9 @@ def launch_gui() -> None:
             else:
                 self.statusBar().showMessage(f'{_MUSICLIST_V1} が見つかりません')
 
-            if _MUSICLIST_V2.exists():
+            if _MUSICLIST_V3.exists():
                 try:
-                    self._v2 = _load_sdvxh(_MUSICLIST_V2)
+                    self._v2 = _load_sdvxh(_MUSICLIST_V3)
                 except Exception:
                     self._v2 = {}
             else:
@@ -829,7 +829,7 @@ def launch_gui() -> None:
 
             add_song_to_v2(old_title, new_title, self._v1, self._v2)
             try:
-                _save_sdvxh(self._v2, _MUSICLIST_V2)
+                _save_sdvxh(self._v2, _MUSICLIST_V3)
                 self.statusBar().showMessage(f'追加・保存完了: {new_title}')
             except Exception as e:
                 QMessageBox.critical(self, 'エラー', f'保存失敗:\n{e}')
@@ -871,7 +871,7 @@ def launch_gui() -> None:
 
             try:
                 count, scope = update_jacket_hash(self._v2, title, diff_name, new_hash)
-                _save_sdvxh(self._v2, _MUSICLIST_V2)
+                _save_sdvxh(self._v2, _MUSICLIST_V3)
             except Exception as e:
                 QMessageBox.critical(self, 'エラー', f'hash保存失敗:\n{e}')
                 return
@@ -923,7 +923,7 @@ def launch_gui() -> None:
                 if not added:
                     QMessageBox.information(self, '情報', f'既にv2へ登録済みです:\n{added_title}')
                     return
-                _save_sdvxh(self._v2, _MUSICLIST_V2)
+                _save_sdvxh(self._v2, _MUSICLIST_V3)
             except Exception as e:
                 QMessageBox.critical(self, 'エラー', f'v2追加失敗:\n{e}')
                 return
