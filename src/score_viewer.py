@@ -1272,7 +1272,7 @@ class ScoreViewer(QMainWindow):
         target  = [r for r in results
                    if r.detect_mode not in (detect_mode.play, detect_mode.detect, detect_mode.init)]
         if level is not None:
-            target = [r for r in target if (r.level or 0) == level]
+            target = [r for r in target if (r.chart_level or 0) == level]
 
         self._hist_table.setSortingEnabled(False)
         self._hist_table.clearContents()
@@ -1878,7 +1878,7 @@ class ScoreViewer(QMainWindow):
                 title_to_restore    = self._selected_title
                 diff_to_restore     = self._selected_diff
                 level_to_restore    = self._selected_level
-                self._refresh_song_row(result.title, result.difficulty, result.level)
+                self._refresh_song_row(result.title, result.difficulty, result.chart_level)
                 if title_to_restore is not None:
                     self._reselect_song(title_to_restore, diff_to_restore, level_to_restore)
 
