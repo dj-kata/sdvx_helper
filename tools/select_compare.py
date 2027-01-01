@@ -16,6 +16,22 @@ from tools.select_review_inputs import load_inputs, MAX_REPORT_BYTES
 from tools.select_overview import overview
 
 BASE = "9a7836fc1254d191f93b0b64edf49b751fbdc42e"
+OLD_MASTER = "75ac319af635217ba3509738169b67b432d8561b168076a732624408888f6c78"
+NEW_MASTER = "fe1dd343892f43cf2c89e998251a88bba96528a0eb7326f0ace63f611a3dc072"
+
+
+def check_split(old):
+    from tools import select_capture, select_register
+    v2 = old / "resources/musiclistv2.sdvxh"
+    v3 = proposal.REPO / "resources/musiclistv3.sdvxh"
+    require(proposal.MASTER == select_capture.MASTER == select_register.MASTER == v3,
+            "integrate PR A first; all readers must use the checkout v3")
+    for path, expected in ((v2, OLD_MASTER), (proposal.REPO / "resources/musiclistv2.sdvxh", OLD_MASTER),
+                           (v3, NEW_MASTER)):
+        require(sha256(proposal.read_bytes(path, proposal.MAX_JSON_BYTES)).hexdigest() == expected,
+                "unexpected comparison master")
+
+
 # Execute the trusted baseline with its own imports, selecting only one of
 # the two repository masters. No pickle path is accepted from a label file.
 RUN = """
@@ -78,13 +94,15 @@ def review_stats(session):
                 manual_eligible=len(manual), manual_pending=len(session.state["imports"]))
 
 
-def compare(root, calibration, old, out, sheet=None):
+def compare(root, calibration, old, out, sheet=None, *, require_v3=False):
     root, calibration, old = map(proposal.safe_path, (root, calibration, old))
     out = proposal.safe_path(out, missing=True)
     proposal.check_output(root, out, [old, calibration] + ([proposal.safe_path(sheet)] if sheet else []))
     require(git(old, "rev-parse", "HEAD") == BASE and not git(old, "status", "--porcelain"),
             "use a clean baseline checkout")
     require(not git(proposal.REPO, "status", "--porcelain", "--untracked-files=no"), "commit changes first")
+    if require_v3:
+        check_split(old)
     stats = dict(old_commit=BASE, current_commit=git(proposal.REPO, "rev-parse", "HEAD"))
     out.mkdir()
     prev = None
@@ -96,6 +114,9 @@ def compare(root, calibration, old, out, sheet=None):
         elapsed = perf_counter()-start
         report = out/name/"proposals.json"
         rows, info = describe(report)
+        if require_v3:
+            require(info["master"] == (OLD_MASTER if name == "old" else NEW_MASTER),
+                    "comparison stage used the wrong master")
         stats[name] = info
         info["seconds"] = elapsed
         require(all(info[k] == stats["old"][k] for k in ("captures", "calibration")), "inputs changed")
@@ -111,6 +132,8 @@ def compare(root, calibration, old, out, sheet=None):
     if sheet:
         raw = proposal.read_bytes(sheet, proposal.MAX_JSON_BYTES)
         data = parse(raw)
+        if require_v3:
+            require(data["origin_master_sha256"] == OLD_MASTER, "unexpected candidate origin")
         stats["sheet"] = sha256(raw).hexdigest()
         results = select_candidates.preview(session, data)
         stats["origin_master"] = data["origin_master_sha256"]
@@ -139,4 +162,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("root", "calibration", "old", "out", "--sheet"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--require-v3", action="store_true",
+                        help="require pinned v2/v3 masters and v2 candidate origin for PR A integration")
     compare(**vars(parser.parse_args()))

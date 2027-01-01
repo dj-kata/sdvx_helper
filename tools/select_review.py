@@ -22,6 +22,7 @@ STATUSES = {"pending", "approved", "rejected", "example", "reshoot"}
 HARD_REASONS = {"transition", "invalid_meta", "flat_jacket", "jacket_unavailable",
                 "known_exception", "right_conflict", "title_song_conflict",
                 "batch_near_other_song", "addon_near_other_song"}
+EXAMPLE_HINT = "先に『曲・枠を訂正』で曲と譜面を指定してください"
 NORMAL = {"direct", "inferred"}
 
 
@@ -32,6 +33,12 @@ class ReviewSession:
         self.rows = {r["source"]: r for r in inputs.rows}
         self.state = load_state(inputs, self.work) if resume else create_work(inputs, self.work)
         self.decisions = self.state["decisions"]
+        # Keep a legacy unlinked sample verbatim, never as an exportable decision.
+        # Its original on-disk fingerprint still protects against concurrent edits.
+        self._unlinked = {
+            s: d.copy() for s, d in self.decisions.items()
+            if isinstance(d, dict) and d.get("status") == "example" and d.get("key") is None
+        }
         self.chart_keys = {(c["song"], c["slot"]): k for k, c in inputs.charts.items()}
         self.digest_counts = Counter(r.get("digest") for r in inputs.rows)
         self.undo = {}
@@ -80,7 +87,18 @@ class ReviewSession:
         d = self.decisions.get(source)
         return d["key"] if d is not None else self.rows[source].get("proposal_key")
 
+    def example_warning(self):
+        sources = [s for s, d in self.decisions.items() if d["status"] == "example" and d["key"] is None]
+        if sources:
+            return ("未紐付けの追加見本: " + "、".join(sources) + "。"
+                    + EXAMPLE_HINT + "。追加見本を再確認し、保存してから書き出してください。")
+        return ""
+
     def evidence(self, source):
+        return [s for s in self._original_roots(source)
+                if self.decisions.get(s, {}).get("status") != "example"]
+
+    def _original_roots(self, source):
         row = self.rows[source]
         roots = []
         slots, digests = set(), set()
@@ -103,7 +121,7 @@ class ReviewSession:
         # attribution is not a change of evidence. Explicit holds and
         # corrections are. Persist the basis even for manual re-confirmation.
         roots = []
-        for root in sorted(self.evidence(source)):
+        for root in sorted(self._original_roots(source)):
             original = self.rows[root]["proposal_key"]
             d = self.decisions.get(root)
             if d is None or (d["key"] == original and d["status"] == "approved"):
@@ -116,7 +134,7 @@ class ReviewSession:
         r = self.rows[source]
         if r["status"] != "inferred":
             return False
-        roots = self.evidence(source)
+        roots = self._original_roots(source)
         return not roots or any(
             s in self.decisions and
             (self.decisions[s]["key"] != self.rows[s]["proposal_key"] or
@@ -170,22 +188,25 @@ class ReviewSession:
                     return True
         return False
 
-    def _hard(self, source, key):
+    def _hard(self, source, key, *, example=False):
         r = self.rows[source]
         reasons = set(r.get("reasons", ()))
+        if example:
+            # A sample describes the conflict itself; it is not a normal approval.
+            reasons -= {"known_exception", "batch_near_other_song", "addon_near_other_song"}
         failures = sorted(reasons & HARD_REASONS)
         if r.get("invalid") or r["status"] == "invalid" or not valid_hash(r.get("hash16")):
             failures.append("無効・不安定な画像")
-        if r.get("exception_matches"):
+        if not example and r.get("exception_matches"):
             failures.append("既知例外（別経路）")
-        if self._shared_conflict(source,key):
+        if not example and self._shared_conflict(source,key):
             failures.append("異曲同一・近似ジャケットの未解決競合")
         chart = self.inputs.charts.get(key)
         if chart is None:
             failures.append("実在譜面を選択してください")
             return failures
         right = r.get("right_check") or {}
-        if right.get("matched_slot") not in (None, chart["slot"]):
+        if right.get("status") == "conflict" or right.get("matched_slot") not in (None, chart["slot"]):
             failures.append("右欄の難易度矛盾")
         if right.get("matched_level") not in (None, chart["level"]):
             failures.append("右欄のレベル矛盾")
@@ -370,6 +391,13 @@ class ReviewSession:
             if self.rows[source].get("capture_only"):
                 require(d["manual"] is True and d["status"] != "example",
                         "撮影のみ素材は個別紐付け・保留・却下・再撮影のみ")
+            if d["status"] == "example" and self._unlinked.get(source) != d:
+                require(d["key"] is not None, EXAMPLE_HINT)
+                require(d["manual"] and d["reason"].strip() and not d["recheck"]
+                        and valid_hash(self.rows[source].get("digest")),
+                        "追加見本には個別確認の根拠・撮影指紋が必要です")
+                failures = self._hard(source, d["key"], example=True)
+                require(not failures, "追加見本不可: " + " / ".join(failures))
             if d["status"] != "approved":
                 require(not d["stable_normal"] and d["basis"] is None, "unapproved stable_normal/basis flag")
         for source, d in self.decisions.items():
@@ -438,6 +466,11 @@ class ReviewSession:
         require(status == "approved" or not stable_normal, "未承認の通常フラグ")
         if status == "approved":
             require(not self._hard(source, key), "承認不可: " + ", ".join(self._hard(source, key)))
+        if status == "example":
+            require(key is not None, EXAMPLE_HINT)
+            require(not self.rows[source].get("capture_only"), "撮影のみ素材は追加見本にできません")
+            from tools.select_review_ui import approval_images
+            approval_images(self.inputs, self.rows[source])
         previous = dict(self.decisions)
         self._hash_songs_cache.clear()
         self._conflict_cache.clear()
@@ -480,13 +513,14 @@ class ReviewSession:
         alias = alias.strip()
         if alias == self.state["aliases"].get(source, ""):
             return
-        if self.decisions.get(source, {}).get("status") == "approved":
+        if self.decisions.get(source, {}).get("status") in {"approved", "example"}:
             self.decide(source, self.effective_key(source), "pending", manual=True,
                         reason="実機表示名変更・再確認")
         self.state["aliases"][source] = alias
 
     def save(self):
-        if self.state["imports"] or self.state["individual"]:
+        if (self.state["imports"] or self.state["individual"]
+                or any(d["status"] == "example" for d in self.decisions.values())):
             self.inputs.revalidate()
         self._validate()
         self.state = save_state(self.inputs, self.work, self.state, self.state["revision"],
@@ -496,6 +530,8 @@ class ReviewSession:
 
     def _export_decisions(self):
         self._validate()
+        warning = self.example_warning()
+        require(not warning, warning)
         result = {}
         for source, d in self.decisions.items():
             row = self.rows[source]
@@ -505,6 +541,8 @@ class ReviewSession:
             if row.get("digest") is None:
                 continue
             result[source] = dict(key=d["key"], digest=row["digest"], status=d["status"])
+            if d["status"] == "example":
+                result[source].update(reason=d["reason"], alias=self.state["aliases"].get(source))
             if d["status"] == "approved":
                 result[source]["stable_normal"] = True
                 if row.get("capture_only"):

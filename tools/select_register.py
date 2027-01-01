@@ -403,6 +403,9 @@ def run(root, work, inputs=(), assign=None):
     decision_file = work / "decisions.json"
     decisions = read(decision_file) if decision_file.exists() else {}
     manifest = work / "export.json"
+    require(manifest.exists() or not any(
+        d.get("status") == "example" and ("alias" in d or "reason" in d) for d in decisions.values()
+    ), "review examples require export.json")
     if manifest.exists():
         export = read(manifest)
         require(export["identity"]["master"]["master"] == header["master"]
@@ -418,6 +421,13 @@ def run(root, work, inputs=(), assign=None):
             if decision["status"] not in ("approved", "example"):
                 continue
             observed = export["observations"][source]
+            if decision["status"] == "example":
+                reason = observed.get("reason")
+                require(isinstance(reason, str) and reason.strip()
+                        and not decision.get("stable_normal")
+                        and decision.get("reason", reason) == reason
+                        and decision.get("alias", observed.get("alias")) == observed.get("alias"),
+                        "missing or inconsistent example confirmation")
             chart = charts[decision["key"]]
             blank = observed["blank_fourth"] is True
             require(not observed["invalid"] and observed["digest"] == decision["digest"] and observed["slot"] == chart["slot"]

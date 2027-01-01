@@ -62,7 +62,18 @@ def create_overview(parent, session, pixmap, confirmation, error):
                                    QTableView, QComboBox, QSpinBox, QLabel, QFileDialog, QAbstractItemView)
     from tools.select_review_ui import batch_preview_text, safe_tooltip
 
-    dialog = QDialog(parent)
+    class OverviewDialog(QDialog):
+        restoring = False
+
+        def showEvent(self, event):
+            super().showEvent(event)
+            # Until the viewport is laid out its scroll range can still be zero.
+            if self.restoring:
+                self.restoring = False
+                table.doItemsLayout()
+                restore_position()
+
+    dialog = OverviewDialog(parent)
     dialog.resize(1480, 850)
     dialog.setWindowTitle("複数曲の確認 • ダブルクリックで詳細 / 枠クリックで対象切替")
     layout = QVBoxLayout(dialog)
@@ -70,6 +81,9 @@ def create_overview(parent, session, pixmap, confirmation, error):
     layout.addLayout(bar)
     kind, query, speed = QComboBox(), QLineEdit(), QSpinBox()
     kind.addItems(FILTERS)
+    view = session.state.get("overview", {})
+    kind.setCurrentText(view.get("filter", FILTERS[0]))
+    query.setText(view.get("query", ""))
     query.setPlaceholderText("曲名・曲キー・アーティスト・撮影元")
     speed.setRange(1, 600)
     speed.setValue(45)
@@ -279,8 +293,29 @@ def create_overview(parent, session, pixmap, confirmation, error):
         except (ValueError, OSError, KeyError, TypeError) as exc:
             error(dialog, exc)
 
+    def remember():
+        row = table.rowAt(0)
+        view = dict(filter=kind.currentText(), query=query.text(),
+                    source=model.groups[row]["sources"][0] if row >= 0 else None,
+                    offset=max(0, -table.rowViewportPosition(row)) if row >= 0 else 0)
+        if session.state.get("overview") != view or session.state["position"] != scroll.value():
+            session.state.update(overview=view, position=scroll.value())
+            parent.changed = True
+
+    def restore_position():
+        view = session.state.get("overview", {})
+        source = view.get("source")
+        pos = session.state["position"]
+        if source is not None:
+            for row, group in enumerate(model.groups):
+                if source in group["sources"]:
+                    pos = table.verticalHeader().sectionPosition(row) + min(
+                        view["offset"], table.rowHeight(row) - 1)
+                    break
+        scroll.setValue(min(pos, scroll.maximum()))
+
     def save():
-        session.state["position"] = scroll.value()
+        remember()
         if parent.save():
             stats.setText("途中保存しました")
 
@@ -297,14 +332,12 @@ def create_overview(parent, session, pixmap, confirmation, error):
     def show():
         thumb.cache_clear()
         refresh()
-        scroll.setValue(session.state["position"])
         if dialog.resume_scroll:
             toggle_timer()
         dialog.resume_scroll = False
+        dialog.restoring = True
         dialog.exec()
         timer.stop()
-        if session.state["position"] != scroll.value():
-            session.state["position"] = scroll.value()
-            parent.changed = True
+        remember()
 
     return show

@@ -1,9 +1,11 @@
 # PR B の比較と Windows 実機確認
 
 旧版と確定マスタで同じ収集原本・校正を読みます。比較中は収集・差し替え・校正編集を止めます。
-PR A マージ後に最新 main を B へ取り込み、提案・登録双方が使う
-`resources/musiclistv2.sdvxh` と配布版の SHA256 を照合してください。
-配布先分離などで実ファイルが変わる場合は、先に tools/select_capture.py の MASTER と配布元を揃えます。
+PR A マージ後に最新 main を B へ取り込み、提案・GUI再検証・登録の参照先を
+同じチェックアウトの `tools/select_capture.py` の MASTER（`resources/musiclistv3.sdvxh`）へ統一してから実施します。
+統合前は B 単独での[合成デモとテスト](select_review.md)のみで、以下の `--require-v3` は停止します。
+このオプションなしの開発用比較では旧版同士でも動くため、統合確認の代用にはなりません。
+個人候補表の origin_master_sha256 は v2 のまま、提案・判断・addon は v3 で新規作成します。
 異なる場合は停止し、承認済みの旧提案・台帳・addon を保管します。指紋の付け替えは禁止です。
 比較では全段階で addon を指定しません。既存 addon との比較は同じマスタで別途行います。
 
@@ -29,8 +31,15 @@ function Invoke-SelectReviewPython {
   & $uv run --isolated --locked --python 3.12 python -B @args
   if ($LASTEXITCODE) { throw 'review command failed' }
 }
-Get-FileHash -Algorithm SHA256 .\resources\musiclistv2.sdvxh
-Invoke-SelectReviewPython -m tools.select_compare "$root" "$cal" "$old" "$run" --sheet "$sheet"
+$v2 = '75ac319af635217ba3509738169b67b432d8561b168076a732624408888f6c78'
+$v3 = 'fe1dd343892f43cf2c89e998251a88bba96528a0eb7326f0ace63f611a3dc072'
+function Assert-Master($path,$expected) {
+  if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) { throw "master mismatch: $path" }
+}
+Assert-Master (Join-Path $old 'resources/musiclistv2.sdvxh') $v2
+Assert-Master '.\resources\musiclistv2.sdvxh' $v2
+Assert-Master '.\resources\musiclistv3.sdvxh' $v3
+Invoke-SelectReviewPython -m tools.select_compare "$root" "$cal" "$old" "$run" --sheet "$sheet" --require-v3
 Get-Content -Encoding UTF8 (Join-Path $run 'summary.json')
 $report = Join-Path $run 'current\proposals.json'
 $work = Join-Path $run 'review'

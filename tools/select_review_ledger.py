@@ -63,6 +63,10 @@ def _decision_files(inputs, exported):
         require(source in rows and isinstance(d, dict), "unknown export source")
         r = rows[source]
         allowed = {"digest", "key", "status", "stable_normal"}
+        if d.get("status") == "example" and ("reason" in d or "alias" in d):
+            allowed |= {"reason", "alias"}
+            require(isinstance(d.get("reason"), str) and d["reason"].strip() and "alias" in d
+                    and (d["alias"] is None or isinstance(d["alias"], str)), "invalid sample evidence")
         if r.get("capture_only"):
             allowed |= {"capture_only", "manual", "reason"}
             require(d.get("status") == "approved" and d.get("capture_only") is True
@@ -325,6 +329,8 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
         for source, d in exported.items():
             current = decisions.get(source, {})
             require(current.get("key") == d["key"] and current.get("status") == d["status"]
+                    and (d["status"] != "example" or "reason" not in d or (
+                        current.get("manual") is True and current.get("reason") == d["reason"]))
                     and (d["status"] != "approved" or (current.get("stable_normal") is True
                          and not current.get("recheck")))
                     and (not source_rows[source].get("capture_only") or (

@@ -335,7 +335,7 @@ def _state_file(work):
 
 def _validate_state(inputs, state):
     proposal.require(isinstance(state, dict)
-                     and set(state) == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position", "individual"}
+                     and set(state) - {"overview"} == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position", "individual"}
                      and isinstance(state["individual"], dict)
                      and isinstance(state["imports"], dict) and isinstance(state["aliases"], dict)
                      and type(state["position"]) is int and state["position"] >= 0
@@ -344,6 +344,15 @@ def _validate_state(inputs, state):
                      and type(state["revision"]) is int and state["revision"] >= 0
                      and isinstance(state["decisions"], dict),
                      "state does not match these verified inputs")
+    # Old drafts only contain the pixel fallback. Do not migrate on read:
+    # the unchanged envelope is also used to detect concurrent edits.
+    if "overview" in state:
+        view = state["overview"]
+        proposal.require(isinstance(view, dict) and set(view) == {"filter", "query", "source", "offset"}
+                         and isinstance(view["filter"], str) and isinstance(view["query"], str)
+                         and (view["source"] is None or isinstance(view["source"], str))
+                         and type(view["offset"]) is int and view["offset"] >= 0,
+                         "invalid overview bookmark")
     # Row semantics/approval invariants are validated by the review model.
     return state
 

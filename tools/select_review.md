@@ -227,3 +227,26 @@ Invoke-ReviewPython -m tools.benchmark_select_review
 開発用の合成 session/ledger/登録連携の回帰:
 `Invoke-ReviewPython -m unittest tests.test_select_review_capture_only`。
 Windows実機・実GUI操作の確認とは別扱いです。
+
+## 追加見本と一覧再開の確認（PowerShell 5.1 / Windows版 uv.exe）
+
+上の `Invoke-ReviewPython` を定義して、テストだけを先に実行できます。
+
+```powershell
+Invoke-ReviewPython -m unittest -v tests.test_select_review_examples tests.test_select_overview_position
+```
+
+1. 合成デモの未提案行（例: chart_C_adv）で「追加見本…」を押し、曲・枠の指定案内だけ出ることを確認。
+   旧下書きで未紐付けの見本があれば、作業先をバックアップし、再開時に案内された撮影IDを検索します。
+   未訂正のまま書き出すことはできません。
+2. 「曲・枠を訂正」で曲と実測枠を選び、いったん保留。別名がある場合は「実機表示名」で記録。
+   「追加見本…」のキャンセルでは判断を維持し、再度開いて区分と個別の根拠を記入します。
+   見本登録後の別名変更は保留に戻るので再確認します。
+3. 「複数曲一覧・候補取込」で絞り込みと検索を併用し、途中保存。詳細との往復や再開後も
+   条件と上端の撮影を確認します。以前の選択を新たに承認する操作ではありません。
+   検索条件と位置はローカル下書きだけに記録します。
+4. 保存・終了・再開・新規先へ書き出し。見本の撮影ID、譜面キー、画像digest、根拠、別名を
+   判断JSONと export.json で突き合わせます。デモ出力はここで終了し、登録には使いません。
+5. 本人が実画像を確認した場合のみ[隔離登録](select_register.md)へ進みます。
+   通常の追加見本と、例外定義の approved_sources に明示するものを区別します。
+   共通絵は図柄単位で所属曲を確認し、無効絵を曲の判定根拠には使いません。

@@ -1028,6 +1028,10 @@ def run_ui(session):
             source = self.row["source"]
             key = session.effective_key(source)
             if status == "example":
+                if key is None:
+                    from tools.select_review import EXAMPLE_HINT
+                    self.status.setText(source + ": " + EXAMPLE_HINT)
+                    return
                 from PySide6.QtWidgets import QInputDialog
                 reason, ok = QInputDialog.getText(self, "通常承認にはしません", "追加見本・例外区分と確認根拠")
                 if ok and reason.strip():
@@ -1299,5 +1303,7 @@ def run_ui(session):
 
     app = QApplication.instance() or QApplication([])
     window = Reviewer()
+    if warning := session.example_warning():
+        error(window, warning)
     window.show()
     return app.exec()
