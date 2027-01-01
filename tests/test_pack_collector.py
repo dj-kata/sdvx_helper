@@ -16,11 +16,13 @@ from tools.select_collection_simulate import frame
 class CollectorSafety(unittest.TestCase):
     def test_missing_profile_never_opens_input_or_capture(self):
         with TemporaryDirectory() as tmp, patch.object(pack, "__file__", str(Path(tmp)/"entry.py")), \
-                patch.object(pack, "live") as live, patch("builtins.input", return_value=""), \
+                patch.dict(pack.os.environ, {"LOCALAPPDATA": tmp}), patch.object(pack, "live") as live, patch("builtins.input", return_value=""), \
                 redirect_stdout(StringIO()):
             self.assertEqual(pack.main([]), 1)
             self.assertEqual(pack.main(["--check-calibration"]), 1)
             live.assert_not_called()
+            diag, = Path(tmp).rglob("diagnostics.txt")
+            self.assertIn("reason: calibration", diag.read_text(encoding="utf-8-sig"))
 
     def test_separate_attempts(self):
         with TemporaryDirectory() as tmp:
@@ -58,8 +60,11 @@ class CollectorSafety(unittest.TestCase):
             self.assertIs(feed.poll(), sample)
             sample.sequence += 1
             sample.image = Image.new("RGB", image.size)
-            with self.assertRaisesRegex(pack.Halt, "screen lost"):
-                feed.poll()
+            # The acquisition gate must not terminate before All can check
+            # freshness, skip_before and its deadline. No black frame is valid.
+            self.assertIs(feed.poll(), sample)
+            self.assertFalse(pack.cap._ui_gate(pack.cap.normalized_rgb(sample.image, detector.geometry)))
+            sample.sequence += 1
             sample.image = Image.new("RGB", (300, 500))
             with self.assertRaisesRegex(pack.Halt, "geometry"):
                 feed.poll()

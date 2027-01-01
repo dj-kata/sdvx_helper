@@ -264,7 +264,7 @@ MAX_COUNT = 10_000
 
 
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
-             clock=time.monotonic, sleep=time.sleep, log=log):
+             clock=time.monotonic, sleep=time.sleep, log=log, monitor=None):
     """One input in flight. Times are receiver acquisition times, never poll counts."""
     guard(mode in ("down", "all") and 1 <= count <= MAX_COUNT, "invalid route")
     guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= QUALITY_LIMIT_MS <= TIMEOUT_MS, "invalid quality wait")
@@ -299,11 +299,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         image = apply_region(sample.image, region)
         guard(image.size == geometry[0], "capture geometry changed")
         norm = cap.normalized_rgb(cap.oriented_pixels(image, geometry[2]), geometry)
-        if cap._ui_gate(norm):
-            return View(norm)
-        return None
+        view = View(norm) if cap._ui_gate(norm) else None
+        if monitor is not None:
+            monitor.observe(last.at, view is not None)
+        return view
 
     def acquire(origin, key=None, before=None, target=None, crossing=False):
+        if monitor is not None:
+            monitor.begin(key, origin)
         detected = key is None
         down = key == "DOWN"
         deadline = origin + TIMEOUT_MS / 1000
@@ -316,8 +319,20 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if view is None or not origin < last.at <= deadline:
                 continue
             elapsed_ms = round((last.at - origin) * 1000, 6)
-            if down and view.slot is None and cap.blank_panel(view.panel):
-                return None, None
+            if down:
+                blank = view.slot is None and cap.blank_panel(view.panel)
+                if monitor is not None:
+                    # Pack-only evidence. No cached, out-of-window or invalid UI
+                    # sample reaches this point. Never restart the DOWN clock.
+                    if monitor.boundary(last.at, elapsed_ms, blank):
+                        win.check()
+                        guard(clock() <= deadline, "timeout: DOWN boundary")
+                        monitor.confirmed = True
+                        return None, None
+                    if blank:
+                        continue
+                elif blank:
+                    return None, None
             if not detected:
                 field = before.change(view, down)
                 if not field:
@@ -354,6 +369,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     def after_write(view):
         # Refresh the baseline after disk I/O. A cached publication alone
         # cannot authorize another input.
+        if monitor is not None:
+            monitor.stage = "pre_input"
         deadline = clock() + .35
         while True:
             current = read()
@@ -373,6 +390,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
     def move(current, key, target=None, crossing=False):
         win.check()
         origin = clock()
+        if monitor is not None:
+            monitor.stage = "send"
         win.tap(key)
         stats["keys"] += 1
         receipt = getattr(win, "last_tap_receipt", None)
@@ -391,6 +410,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         elapsed = round((last.at-origin)*1000, 3)
         begin = clock()
         win.check()
+        if monitor is not None:
+            monitor.stage = "save"
         status, path = recorder.record(ob, song_number=stats["songs"] + int(new_song), timing={
             "quality_origin": event, "elapsed_ms": elapsed, "quality_ms": QUALITY_MS})
         if new_song:

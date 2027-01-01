@@ -11,7 +11,7 @@ from PIL import Image
 from tools import demo_select_propose as demo
 from tools import pack_archive, select_collection as collection, select_propose
 from tools.select_collection_route import Halt
-from tools.select_collection_simulate import Simulation
+from tools.select_collection_simulate import Simulation, frame
 
 
 def _expect(ok, stage):
@@ -24,6 +24,11 @@ class _Sender(Simulation):
     def __init__(self, case):
         super().__init__(slot=1, pack=True, shaded=True)
         self.case = case
+        self.sent_at = None
+        if case == "mismatch":
+            image = frame(1, 1, pack=True, shaded=True)
+            image.paste(demo.levels_image((3, 8, 17, None), "adv"), (24, 1040))
+            self.cache[1, 1] = image
         if case == "boundary":
             # Persistent high-frequency edges in both axes, not mocked scores.
             # Include the matching thumbnail and keep the UI borders intact.
@@ -56,45 +61,64 @@ class _Sender(Simulation):
         if self.pressed(self.F9):
             raise Halt("F9 stop")
 
+    def tap(self, key):
+        super().tap(key)
+        self.sent_at = self.now
+
     def poll(self):
         if self.case == "lost" and self.keys:
             return None
-        return super().poll()
+        sample = super().poll()
+        if self.case == "boundary" and self.keys:
+            elapsed = round(sample.at - self.sent_at, 6)
+            if len(self.keys) == 1 and 0 < elapsed < .08:
+                return collection.Sample(Image.new("RGB", sample.image.size), 1,
+                                         sample.sequence, sample.at, True)
+            if self.song == 1 and self.keys[-1] == "DOWN" and elapsed == .4:
+                return collection.Sample(frame(folder=True), 1, sample.sequence, sample.at, True)
+        return sample
 
 
 def _exercise(root, assets, case):
-    from tools.pack_collector import GuardedFeed, PackRecorder, ReadyDetector, collect
+    from tools.pack_collector import GuardedFeed, Monitor, PackRecorder, ReadyDetector, collect
 
     root.mkdir()
     calibration = assets / "calibration.json"
     detector = ReadyDetector(collection.load_calibration(calibration), log=lambda _: None)
     game = _Sender(case)
+    monitor = Monitor("1"*40)
     with collection.Catalog(root / "originals") as catalog:
         recorder = PackRecorder(catalog, log=lambda _: None)
         # Never display the real F8 prompt for simulated input.
         with redirect_stdout(StringIO()):
             result = collect(GuardedFeed(game, detector, game), detector, recorder, game,
-                             clock=lambda: game.now, sleep=game.sleep)
-        _expect(result == case, "collector stop code")
+                             clock=lambda: game.now, sleep=game.sleep, monitor=monitor)
+        _expect(result == ("disconnect" if case == "lost" else case), "collector stop code")
         _expect(not game.armed, "disarm")
         if case == "boundary":
             _expect(game.keys == ["LEFT", "RIGHT", "RIGHT", "RIGHT", "DOWN", "LEFT", "LEFT", "DOWN"],
                     "reacquire after 4 to 3 slots")
+            _expect(monitor.recoveries and monitor.confirmed, "UI recovery and stable boundary")
             low = recorder.low_quality_captures
             _expect(len(low) == 1 and low[0]["frame_ms"] == 900 and low[0]["slot"] == 2,
                     "retake at quality limit")
+        elif case == "mismatch":
+            _expect(len(recorder.paths) == 6 and recorder.excluded_count == 2
+                    and len(game.keys) == 6, "mismatch quarantine")
         else:
             _expect(game.keys == ["LEFT"], "no extra input")
 
     # Include an unrelated local file as a leak sentinel.
     (root / "local-only.txt").write_text("not for submission", encoding="utf-8")
+    monitor.write(root)
+    _expect((root / "diagnostics.txt").read_bytes().startswith(b"\xef\xbb\xbf"), "local BOM")
     archive = pack_archive.build(
-        root, recorder.paths, case, "1" * 40, detector.calibration["identity"]["json_sha256"],
-        simulated=True, songs=recorder.songs, suspects=recorder.suspects)
+        root, recorder.submission_paths, result, "1" * 40, detector.calibration["identity"]["json_sha256"],
+        simulated=True, songs=recorder.submission_songs, suspects=recorder.submission_suspects)
     manifest = pack_archive.verify(archive)
     full = case == "boundary"
-    count = 7 if full else 1
-    _expect(manifest["simulated"] is True and manifest["reason"] == case
+    count = 7 if full else 4 if case == "mismatch" else 1
+    _expect(manifest["simulated"] is True and manifest["reason"] == result
             and manifest["complete"] is full and manifest["charts"] == count
             and manifest["songs"] == (2 if full else 1)
             and manifest["low_quality"] == ([1] if full else []), "manifest")
@@ -140,5 +164,5 @@ def run() -> None:
             raise RuntimeError("pack self-test accepted missing calibration")
         assets = base / "synthetic"
         demo.generate(assets)
-        for case in ("boundary", "f9", "lost"):
+        for case in ("boundary", "f9", "lost", "mismatch"):
             _exercise(base / case, assets, case)

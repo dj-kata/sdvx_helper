@@ -37,19 +37,50 @@ class PackRecorder(all_mode.Recorder):
         super().__init__(catalog, "all", "spout", force=True, log=log)
         self.songs = []
         self.reason = None
+        self.excluded_song = None
+        self._song_start = 0
+        self._levels = None
 
     @property
     def paths(self):
         return self.catalog.paths
 
+    @property
+    def excluded_count(self):
+        return 0 if self.excluded_song is None else len(self.paths) - self._song_start
+
+    @property
+    def submission_paths(self):
+        return self.paths[:self._song_start] if self.excluded_song is not None else self.paths
+
+    @property
+    def submission_songs(self):
+        return self.songs[:self._song_start] if self.excluded_song is not None else self.songs
+
+    @property
+    def submission_suspects(self):
+        return [s for s in self.suspects
+                if self.excluded_song is None or s["song"] < self.excluded_song]
+
     def record(self, ob, **kwargs):
+        guard(self.excluded_song is None, "level mismatch")
+        number = kwargs["song_number"]
         before = len(self.paths)
+        if number != self.song_number:
+            self._song_start = before
+            self._levels = tuple(ob.levels)
+        elif tuple(ob.levels) != self._levels:
+            # Quarantine the entire song before I/O. Save the conflicting
+            # original unchanged; never send a retry or relax ZIP validation.
+            self.excluded_song = number
         try:
-            return super().record(ob, **kwargs)
+            result = super().record(ob, **kwargs)
         finally:
             # A progress-write failure need not discard an already committed chart.
             if len(self.paths) > before:
-                self.songs.append(kwargs["song_number"])
+                self.songs.append(number)
+        guard(self.excluded_song is None, "level mismatch")
+        return result
 
     def finish(self, reason, **kwargs):
         super().finish(reason, **kwargs)
@@ -77,7 +108,7 @@ class ReadyDetector(cap.Detector):
 
 
 class GuardedFeed:
-    """Once armed, do not silently wait through a black or non-selection frame."""
+    """Check raw geometry even on skipped frames. All owns freshness and UI."""
     def __init__(self, source, detector, win):
         self.source, self.detector, self.win = source, detector, win
         self.last = None
@@ -97,8 +128,6 @@ class GuardedFeed:
             if self.last != key:
                 geometry = self.detector.geometry
                 guard(geometry and sample.image.size == geometry[0], "capture geometry changed")
-                norm = cap.normalized_rgb(cap.oriented_pixels(sample.image, geometry[2]), geometry)
-                guard(cap._ui_gate(norm), "selection screen lost")
                 self.last = key
         return sample
 
@@ -131,6 +160,140 @@ class PackWin(Win):
         super().check()
 
 
+STAGES = {
+    "calibration": "校正の確認", "connect": "映像接続", "ready": "開始待ち",
+    "initial": "最初の譜面の確認", "horizontal": "難易度変更後の画面確認",
+    "down": "曲移動後の画面確認", "pre_input": "入力前の再確認",
+    "send": "キー送信", "save": "譜面保存",
+}
+
+
+class Monitor:
+    """Pack-only state. Keep counters, not images, arbitrary logs or paths."""
+    def __init__(self, commit=None):
+        self.commit = commit
+        self.stage = "calibration"
+        self.key = self.key_at = self.stop_at = self.last_at = None
+        self.keys = self.failures = self.recoveries = self.max_ms = 0
+        self.loss = self.first_blank = self.last_blank = None
+        self.blank_count = self.candidates = 0
+        self.pending = self.confirmed = self.ready_shown = False
+        self.field = self.before = self.after = self.distance = None
+        self.zip_status = self.verify_status = "not_attempted"
+        self.reason = "error"
+        self.recorder = self.detector = None
+        self.sent_songs = self.sent_charts = 0
+
+    def begin(self, key, origin):
+        self.stage = "initial" if not key else "down" if key == "DOWN" else "horizontal"
+        self.last_at = None
+        if key:
+            self.keys += 1
+            self.key, self.key_at = key, origin
+        self.reset_blank()
+        self.pending = False
+
+    def reset_blank(self):
+        self.first_blank = self.last_blank = None
+        self.blank_count = 0
+
+    def observe(self, at, valid):
+        self.last_at = at
+        if not valid:
+            self.reset_blank()
+            self.failures += 1
+            if self.loss is None:
+                self.loss = at
+        if self.loss is not None:
+            self.max_ms = max(self.max_ms, round((at - self.loss) * 1000))
+            if valid:
+                self.recoveries += 1
+                self.loss = None
+
+    def boundary(self, at, elapsed_ms, blank):
+        if not blank:
+            self.pending = False
+            self.reset_blank()
+            return False
+        self.pending = True
+        self.candidates += 1
+        if elapsed_ms < all_mode.QUALITY_MS:
+            return False
+        # Wait past the normal 400 ms settling window, then cover at least
+        # 100 ms with >=3 distinct frames. A gap >150 ms breaks continuity.
+        if self.last_blank is None or at - self.last_blank > .15:
+            self.reset_blank()
+            self.first_blank = at
+        self.last_blank = at
+        self.blank_count += 1
+        return self.blank_count >= 3 and round(at - self.first_blank, 9) >= .1
+
+    def log(self, line):
+        if line.startswith("[READY]"):
+            if self.ready_shown and line == "[READY] F8":
+                return
+            self.ready_shown = True
+        if line.startswith("[DIAG]"):
+            match = re.fullmatch(
+                r"\[DIAG\] slot_base=1 before=([1-4]) after=([1-4]|UNKNOWN) "
+                r"field=(none|lamp|level[0-3]|bpm|jacket|best_score|ex_score|clear_rate) "
+                r"jacket_distance=([0-9]{1,3})", line)
+            if match:
+                self.before, self.after, self.field, self.distance = match.groups()
+        progress(line)
+
+    def failure(self, exc):
+        code = stop_code(exc)
+        if code == "timeout" or str(exc) == "no fresh pre-input frame":
+            if self.pending:
+                return "boundary_uncertain"
+            if self.last_at is None or self.stop_at - self.last_at >= .35:
+                return "fresh"
+            if self.loss is not None:
+                return {"down": "down_ui", "horizontal": "slot_ui"}.get(self.stage, "screen")
+        return code
+
+    def elapsed(self):
+        return None if self.key_at is None else round((self.stop_at - self.key_at) * 1000)
+
+    def last_chart(self):
+        rec = self.recorder
+        if rec and rec.last:
+            ob = rec.last[0]
+            return f"{rec.song_number}曲目 {cap.SLOTS[ob.slot].upper()}（Lv{ob.levels[ob.slot]}）"
+        return "なし"
+
+    def write(self, root):
+        from tools.pack_archive import VERSION
+        rec, det = self.recorder, self.detector
+        geometry = det.geometry if det else None
+        fields = {
+            "version": VERSION, "commit": self.commit, "resolution": det.size if det else None,
+            "normalized": cap.SIZE if geometry else None, "crop": geometry[1] if geometry else None,
+            "rotation": geometry[3] if geometry else None, "flip_y": geometry[2] if geometry else None,
+            "reason": self.reason, "stage": self.stage, "停止箇所": STAGES[self.stage],
+            "last_saved": self.last_chart(), "key": self.key, "elapsed_ms": self.elapsed(),
+            "keys": self.keys, "saved_songs": len(set(rec.songs)) if rec else 0,
+            "saved_charts": len(rec.paths) if rec else 0,
+            "ui_failures": self.failures, "ui_max_consecutive_ms": self.max_ms,
+            "ui_recoveries": self.recoveries, "boundary_candidates": self.candidates,
+            "boundary_confirmed": self.confirmed, "field": self.field, "before": self.before,
+            "after": self.after, "jacket_distance": self.distance,
+            "low_quality": len(rec.low_quality_captures) if rec else 0,
+            "possible_double": len(rec.suspects) if rec else 0,
+            "level_mismatch": int(bool(rec and rec.excluded_song)),
+            "excluded_song": rec.excluded_song if rec else None,
+            "excluded_charts": rec.excluded_count if rec else 0,
+            "zip_error": ("zip_failed" if self.zip_status == "failed" else
+                          "verify_failed" if self.verify_status == "failed" else None),
+            "zip": self.zip_status, "verification": self.verify_status,
+            "included_songs": self.sent_songs, "included_charts": self.sent_charts,
+        }
+        with (root / "diagnostics.txt").open("x", encoding="utf-8-sig") as out:
+            for name, value in fields.items():
+                print(f"{name}: {value}", file=out)
+
+
 def progress(line):
     if line.startswith("[READY]"):
         print("READY：選曲を認識。ゲーム前面で F8 を約0.5秒押して離す（停止 F9）", flush=True)
@@ -139,6 +302,12 @@ def progress(line):
 
 
 REASONS = {
+    "slot_ui": "難易度変更後に選曲画面が復帰しませんでした",
+    "down_ui": "曲移動後に選曲画面が復帰しませんでした",
+    "boundary_uncertain": "フォルダ境界を確認できませんでした",
+    "disconnect": "Spout接続が切れました",
+    "fresh": "新しい映像を取得できませんでした",
+    "mismatch": "同じ曲のレベルまたは枠数が一致しませんでした",
     "boundary": "フォルダ境界で終了（全曲の網羅は曲数と照合してください）",
     "limit": "安全上限に達しました。フォルダの終端は未確認です",
     "f9": "F9による手動停止",
@@ -159,7 +328,8 @@ def stop_code(exc):
     if not isinstance(exc, Halt):
         return "error"
     message = str(exc)
-    for key, code in (("selection screen lost", "screen"), ("F9", "f9"), ("focus", "focus"), ("foreground", "focus"),
+    for key, code in (("level mismatch", "mismatch"), ("Spout disconnected", "disconnect"),
+                      ("no fresh", "fresh"), ("unconfirmed, stale", "fresh"), ("F9", "f9"), ("focus", "focus"), ("foreground", "focus"),
                       ("sender", "lost"), ("Spout", "lost"), ("frame", "lost"),
                       ("geometry", "lost"), ("acquisition", "lost"),
                       ("timeout", "timeout"), ("selection changed", "selection")):
@@ -168,19 +338,32 @@ def stop_code(exc):
     return "input"
 
 
-def collect(source, detector, recorder, win, **options):
+def collect(source, detector, recorder, win, *, monitor=None, **options):
+    monitor = monitor or Monitor()
+    monitor.stage = "ready"
+    monitor.recorder, monitor.detector = recorder, detector
+    clock = options.get("clock", time.monotonic)
     done = threading.Event()
     watcher = threading.Thread(target=win.watch, args=(done,), daemon=True)
     watcher.start()
     try:
         all_mode.run_auto(source, detector, recorder, win, mode="all",
-                          count=all_mode.MAX_COUNT, log=progress, **options)
-        return {"folder_boundary": "boundary", "count_limit": "limit"}[recorder.reason]
+                          count=all_mode.MAX_COUNT, log=monitor.log, monitor=monitor, **options)
+        monitor.reason = {"folder_boundary": "boundary", "count_limit": "limit"}[recorder.reason]
     except (Exception, KeyboardInterrupt) as exc:
-        return stop_code(exc)
+        monitor.stop_at = clock()
+        # The OS may have accepted key-down before F9/focus loss interrupted
+        # key-up. Count that press but never infer the actual game movement.
+        receipt = getattr(win, "last_tap_receipt", None)
+        if monitor.stage == "send" and receipt and receipt["press"]["status"] == "accepted":
+            monitor.keys += 1
+            monitor.key, monitor.key_at = receipt["key"], receipt["press"]["at"]
+        monitor.reason = monitor.failure(exc)
     finally:
+        monitor.stop_at = clock()
         done.set()
         watcher.join()
+    return monitor.reason
 
 
 def new_root(parent):
@@ -189,31 +372,42 @@ def new_root(parent):
     return Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=base))
 
 
-def live(root, cal, commit):
+def live(root, cal, commit, monitor):
     from tools import pack_archive
     detector = ReadyDetector(cal, print)
     identity = cal["identity"]["json_sha256"]
-    print("保存先：", root)
     print("OBS の Spout_OBS_Filter を確認中。ゲームのパック先頭に戻ってください。F9で停止。")
+    monitor.detector, monitor.stage = detector, "connect"
     win = PackWin()
     with win.exclusive(), cap.Catalog(root / "originals") as catalog:
         recorder = PackRecorder(catalog, log=lambda msg: None)
         source = all_mode.SpoutSource("Spout_OBS_Filter", catalog.root / "receiver-logs")
         try:
-            reason = collect(GuardedFeed(source, detector, win), detector, recorder, win)
+            reason = collect(GuardedFeed(source, detector, win), detector, recorder, win, monitor=monitor)
         finally:
             try:
                 source.close()
             except Exception:
                 print("映像の切断に失敗しました。終了後に接続を確認してください。")
         print(REASONS[reason])
-        if not recorder.paths:
-            print("確定した撮影がないため提出ZIPはありません。0曲・0譜面")
+        if reason != "boundary":
+            print(f"停止箇所：{STAGES[monitor.stage]}　最終入力：{monitor.key or 'なし'}")
+            print(f"最終保存：{monitor.last_chart()}")
+            if monitor.field:
+                print("変化箇所：", monitor.field)
+        if recorder.excluded_song:
+            print(f"{recorder.excluded_song}曲目の{recorder.excluded_count}譜面を提出から除外。原本は保存済みです。")
+        if not recorder.submission_paths:
+            print("提出できる譜面がないためZIPはありません。提出対象 0曲・0譜面")
             return 1
         try:
-            path = pack_archive.build(root, recorder.paths, reason, commit, identity,
-                                      songs=recorder.songs, suspects=recorder.suspects)
+            monitor.zip_status = "failed"
+            path = pack_archive.build(root, recorder.submission_paths, reason, commit, identity,
+                                      songs=recorder.submission_songs, suspects=recorder.submission_suspects)
+            monitor.zip_status, monitor.verify_status = "ok", "failed"
             report = pack_archive.verify(path)
+            monitor.verify_status = "ok"
+            monitor.sent_songs, monitor.sent_charts = report["songs"], report["charts"]
         except Exception:
             print("ZIPの作成・確認に失敗しました。提出せず、原本を残して依頼者にご相談ください。")
             return 1
@@ -245,22 +439,32 @@ def main(argv=None):
         return 0
     home = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
     root = None
+    monitor = Monitor()
     try:
+        if not args.check_calibration:
+            root = new_root(Path(os.environ["LOCALAPPDATA"]))
+            print("保存先：", root)
         try:
+            monitor.commit = version(home)
             cal = check_calibration(home)
-            commit = version(home)
         except Exception:
+            monitor.reason = "calibration"
             print("校正セットまたは版情報が不足・不正です。入力せず停止しました。依頼者にご連絡ください。")
             return 1
         if args.check_calibration:
-            print("校正セット確認済み", commit)
+            print("校正セット確認済み", monitor.commit)
             return 0
-        root = new_root(Path(os.environ["LOCALAPPDATA"]))
-        return live(root, cal, commit)
+        return live(root, cal, monitor.commit, monitor)
     except (Exception, KeyboardInterrupt):
         print("中止しました。多重起動・OBS接続・保存先を確認してください。原本は削除しません。")
         return 1
     finally:
+        if root:
+            try:
+                monitor.write(root)
+                print("診断情報：diagnostics.txt（提出ZIPの外）")
+            except OSError:
+                print("診断情報を保存できませんでした。")
         if not args.check_calibration:
             try:
                 if root and input("O + Enter：保存先を開く ／ Enter：閉じる > ").strip().lower() == "o":
