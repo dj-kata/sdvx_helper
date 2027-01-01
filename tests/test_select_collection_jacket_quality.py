@@ -1,0 +1,202 @@
+"""Virtual receiver and timing tests with scripted score results."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+from tests.select_collection_test_support import generated_calibration
+from tools import select_collection_capture as cap
+from tools.select_collection import Recorder, Sample, run_auto
+from tools.select_collection_route import Halt
+from tools.select_collection_simulate import Simulation, frame
+
+
+class Scores(unittest.TestCase):
+    def test_threshold(self):
+        self.assertTrue(cap.JacketQuality(0.15, 0.15, 0).low)
+        for pair in ((0.149999, 0.3), (0.3, 0.149999)):
+            self.assertFalse(cap.JacketQuality(*pair, 0).low)
+
+
+class Sequence(Simulation):
+    """Override the first arrow's publications without changing the game clock."""
+
+    def __init__(self, recovery=1001, gap_until=0, failure=None):
+        super().__init__()
+        self.recovery, self.gap_until, self.failure = recovery, gap_until, failure
+        self.low = frame(1)
+        self.low.putpixel(cap.BOXES["jacket"][:2], (1, 2, 3))
+        self.low.paste("red", cap.BOXES["title"])
+        self.low.paste("red", cap.BOXES["title_right"])
+        self.low.paste("red", cap.BOXES["difficulty"])
+        self.low.putpixel(cap.BOXES["levels"][:2], (1, 2, 3))
+        self.wrong = frame(1, 1)
+        self.folder = frame(folder=True)
+
+    def tap(self, key):
+        super().tap(key)
+        self.origin = self.now
+
+    def check(self):
+        super().check()
+        if (
+            self.keys
+            and self.failure in ("F9 stop", "game lost focus")
+            and self.now - self.origin > 0.45
+        ):
+            raise Halt(self.failure)
+
+    def poll(self):
+        sample = super().poll()
+        if len(self.keys) != 1:
+            return sample
+        ms = round(1000 * (sample.at - self.origin))
+        if ms >= 450:
+            if self.failure == "disconnect":
+                return None
+            if self.failure == "folder":
+                return Sample(self.folder, 1, sample.sequence, sample.at, True)
+            if self.failure == "wrong":
+                return Sample(self.wrong, 1, sample.sequence, sample.at, True)
+        if ms >= 790 and ms < self.gap_until:
+            return self.cached
+        if ms < self.recovery:
+            sample = Sample(self.low, 1, sample.sequence, sample.at, True)
+        self.cached = sample
+        return sample
+
+
+class QualityWait(unittest.TestCase):
+    def setUp(self):
+        # Score doubles exercise wait logic independently of real-image validation.
+        self.scores = self.enterContext(
+            patch.object(
+                cap,
+                "quality_scores",
+                side_effect=lambda jacket: (
+                    (0.3, 0.3) if jacket.getpixel((0, 0)) == (1, 2, 3) else (0.0, 0.0)
+                ),
+            )
+        )
+
+    def test_399_not_evaluated(self):
+        game = Simulation()
+        poll = game.poll
+
+        def read():
+            s = poll()
+            at = {0.55: 0.549, 0.555: 0.55}.get(game.now, game.now)
+            return Sample(s.image, 1, round(game.now * 1000), at, True)
+
+        game.poll = read
+        self.drive(game, count=1)
+        self.assertEqual(game.now, 0.555)
+        self.assertEqual(self.scores.call_count, 1)
+
+    def drive(self, game, mode="down", count=2):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.logs = []
+        self.root = root
+        with cap.Catalog(root) as cat:
+            self.paths = cat.paths
+            recorder = Recorder(cat, mode, "spout", log=self.logs.append)
+            run_auto(
+                game,
+                cap.Detector(generated_calibration()),
+                recorder,
+                game,
+                mode=mode,
+                count=count,
+                clock=lambda: game.now,
+                sleep=game.sleep,
+                log=self.logs.append,
+            )
+        stats = json.loads((root / cap.PROGRESS).read_text())["metrics"]
+        self.assertEqual(stats, json.loads(self.logs[-1].removeprefix("[SUMMARY] ")))
+        return stats
+
+    def test_recovery_originals_and_800_normal(self):
+        for ms in (400, 520, 800):
+            game = Sequence(recovery=ms)
+            with patch.object(cap, "quality_scores", wraps=cap.quality_scores) as scores:
+                stats = self.drive(game)
+            skipped = (ms - 400) // 10
+            self.assertEqual(scores.call_count, 2 + skipped)
+            self.assertEqual(stats["quality_retries"], int(ms > 400))
+            self.assertEqual(stats["quality_skipped_frames"], skipped)
+            self.assertEqual(stats["low_quality_accepted"], 0)
+            self.assertFalse(any(s.startswith("[WARN]") for s in self.logs))
+            self.assertEqual(cap.read_parts(self.paths[1]), cap.crops(frame(1)))
+            source = json.loads((self.paths[1] / "meta.json").read_text())["source"]
+            self.assertEqual((source["quality_ms"], source["elapsed_ms"]), (400, ms))
+            self.assertEqual(game.keys, ["DOWN"])
+
+    def test_limit_and_missing_publications(self):
+        for gap, elapsed, skips in ((0, 800, 40), (840, 840, 39)):
+            game = Sequence(gap_until=gap)
+            stats = self.drive(game, count=3)
+            self.assertEqual((stats["songs"], stats["saved"], stats["duplicates"]), (2, 2, 0))
+            self.assertEqual((stats["quality_retries"], stats["low_quality_accepted"]), (1, 1))
+            self.assertEqual(stats["quality_skipped_frames"], skips)
+            self.assertEqual(game.keys, ["DOWN", "DOWN"])
+            self.assertEqual(stats["reason"], "folder_boundary")
+            self.assertEqual(cap.read_parts(self.paths[1]), cap.crops(game.low))
+            meta = json.loads((self.paths[1] / "meta.json").read_text())
+            self.assertFalse(meta["source"]["forced"])
+            self.assertEqual(meta["stability"], "input_wait")
+            (warning,) = [s for s in self.logs if s.startswith("[WARN]")]
+            for token in ("song=2", "slot=1", f"frame_ms={elapsed}", "sx=", "sy=", self.paths[1].name):
+                self.assertIn(token, warning)
+            captures = [s for s in self.logs if s.startswith("[CAPTURE]")]
+            self.assertEqual(len(captures), 2)
+            self.assertIn(f"quality_skipped={skips} low_quality_accepted=1", captures[-1])
+
+    def test_timeout_and_protections(self):
+        for failure in ("F9 stop", "game lost focus", "disconnect", "wrong", "cached"):
+            game = Sequence(failure=failure, gap_until=1100 if failure == "cached" else 0)
+            with self.subTest(failure=failure), self.assertRaises(Halt):
+                self.drive(game)
+            self.assertEqual(len(self.paths), 1)
+            self.assertEqual(game.keys, ["DOWN"])
+            if failure in ("cached", "wrong"):
+                self.assertAlmostEqual(game.now - game.origin, 1.0)
+        game = Sequence(failure="folder")
+        stats = self.drive(game)
+        self.assertEqual((stats["reason"], stats["saved"]), ("folder_boundary", 1))
+        self.assertEqual(game.keys, ["DOWN"])
+
+    def test_f8_and_crossings(self):
+        game = Simulation(slot=1)
+        with patch.object(cap, "quality_scores", side_effect=[(0.2, 0.2)] + [(0.0, 0.0)] * 4) as scores:
+            stats = self.drive(game, "all", 1)
+        self.assertEqual(scores.call_count, 5)
+        self.assertEqual((stats["crossings"], stats["quality_retries"]), (1, 1))
+        self.assertEqual(
+            json.loads((self.paths[0] / "meta.json").read_text())["source"]["elapsed_ms"], 410
+        )
+
+    def test_diag_only_on_post_write_change(self):
+        for lost in (False, True):
+            game = Simulation()
+            poll = game.poll
+            changed = frame()
+            if lost:
+                changed.paste("black", cap.BOXES["levels"])
+            else:
+                changed.paste("white", (16, 821, 310, 865))
+
+            def read():
+                s = poll()
+                return Sample(changed, 1, s.sequence, s.at, True) if s.at > 0.55 else s
+
+            game.poll = read
+            with self.assertRaisesRegex(Halt, "selection changed before input"):
+                self.drive(game)
+            (diag,) = [s for s in self.logs if s.startswith("[DIAG]")]
+            self.assertIn("slot_base=1 before=1", diag)
+            self.assertIn("after=UNKNOWN field=level0" if lost else "after=1 field=best_score", diag)
+            self.assertIn("jacket_distance=0", diag)
+            self.assertEqual(game.keys, [])

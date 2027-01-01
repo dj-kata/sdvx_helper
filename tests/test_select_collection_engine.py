@@ -135,9 +135,9 @@ class Engine(unittest.TestCase):
 
     def test_down_transient_score_then_late_arrival(self):
         game = ScoreFlash()
-        game.delay = 0.38
+        game.delay = 0.58
         self.assertEqual(self.drive(game)["saved"], 2)
-        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 380)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 580)
         self.assertEqual(cap.read_parts(self.cat.paths[1]), cap.crops(frame(1)))
 
     def test_down_score_then_jacket_only_at_first_eligible_frame(self):
@@ -148,7 +148,7 @@ class Engine(unittest.TestCase):
         game.delay = 0.20
         self.assertEqual(self.drive(game)["saved"], 2)
         self.assertTrue(any("field=best_score" in line for line in self.log))
-        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 250)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 400)
         self.assertEqual(cap.read_parts(self.cat.paths[1]), cap.crops(destination))
 
     def test_T17_no_retry(self):
@@ -161,7 +161,7 @@ class Engine(unittest.TestCase):
         self.assertEqual(len(self.cat.paths), 1)
 
     def test_configured_wait_saved_by_recorder(self):
-        for ms in (200, 250, 300):
+        for ms in (200, 250, 300, 400):
             with self.subTest(ms=ms), patch("tools.select_collection.QUALITY_MS", ms):
                 with cap.Catalog(Path(self.enterContext(TemporaryDirectory()))) as catalog:
                     game = Game()
@@ -179,21 +179,21 @@ class Engine(unittest.TestCase):
         game = Game()
         game.stale = True
         self.drive(game)
-        self.assertGreaterEqual(game.now - game.times[0], 0.299)
-        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 250)
+        self.assertGreaterEqual(game.now - game.times[0], 0.449)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 400)
         self.assertNotIn("stable_ms", self.meta()[1]["source"])
         self.assertEqual(self.meta()[1]["stability"], "input_wait")
 
     def test_T19_no_second_wait(self):
         game = Game()
-        game.delay = 0.38
+        game.delay = 0.58
         self.drive(game)
-        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 380)
+        self.assertEqual(self.meta()[1]["source"]["elapsed_ms"], 580)
 
     def test_score_before_tab(self):
         game = Game()
         game.song = 1
-        game.delay = 0.32
+        game.delay = 0.52
         game.score_first = True
         self.drive(game, "all", 1)
         self.assertIn("field=best_score", next(s for s in self.log if "[CHANGE]" in s))

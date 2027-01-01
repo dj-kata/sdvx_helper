@@ -247,7 +247,8 @@ def run_manual(source, detector, recorder, *, once=False, region=None, stop=lamb
         recorder.finish(reason)
 
 
-QUALITY_MS = 250
+QUALITY_MS = 400
+QUALITY_LIMIT_MS = 800
 MAX_COUNT = 10_000
 
 
@@ -255,9 +256,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
              clock=time.monotonic, sleep=time.sleep, log=log):
     """One input in flight. Times are receiver acquisition times, never poll counts."""
     guard(mode in ("down", "all") and 1 <= count <= MAX_COUNT, "invalid route")
-    guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= TIMEOUT_MS, "invalid quality wait")
+    guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= QUALITY_LIMIT_MS <= TIMEOUT_MS, "invalid quality wait")
     guard(set(detector.calibration["digits"]) == set(range(10)), "incomplete digit calibration")
-    stats = dict(songs=0, crossings=0, keys=0, timeouts=0, possible_double=0)
+    stats = dict(songs=0, crossings=0, keys=0, timeouts=0, possible_double=0,
+                 quality_retries=0, quality_skipped_frames=0, low_quality_accepted=0)
     reason = "interrupted"
     started = clock()
     last = geometry = None
@@ -279,7 +281,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             return None
         guard(sample.sequence > last.sequence and sample.at > last.at, "acquisition order lost")
         last = sample
-        if skip_before is not None and sample.at < skip_before:
+        if skip_before is not None and round(sample.at - skip_before, 9) < 0:
             return None
         image = apply_region(sample.image, region)
         guard(image.size == geometry[0], "capture geometry changed")
@@ -293,12 +295,14 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         down = key == "DOWN"
         deadline = origin + TIMEOUT_MS / 1000
         earliest = origin + QUALITY_MS / 1000
+        skipped = 0
         while clock() < deadline:
             sleep(.005)
             # After a horizontal change only the save frame needs decoding.
             view = read(skip_before=earliest if detected and not down and not crossing else None)
             if view is None or not origin < last.at <= deadline:
                 continue
+            elapsed_ms = round((last.at - origin) * 1000, 6)
             if down and view.slot is None and cap.blank_panel(view.panel):
                 return None, None
             if not detected:
@@ -307,7 +311,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     continue
                 detected = True
                 log(f"[CHANGE] key={key} field={field} ms={(last.at-origin)*1000:.1f}")
-            elif down and last.at >= earliest and not before.change(view, True):
+            elif down and elapsed_ms >= QUALITY_MS and not before.change(view, True):
                 # An earlier change may have disappeared. Keep the original deadline.
                 continue
             if view.slot is None or target is not None and view.slot != target:
@@ -315,12 +319,22 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if crossing:
                 stats["crossings"] += 1
                 return view, None
-            if last.at < earliest:
+            if elapsed_ms < QUALITY_MS:
                 continue
             ob = cap.classify(view.image, detector.calibration, geometry, automatic=True)
-            if ob.kind == "song":
-                win.check()
-                return view, ob
+            if ob.kind != "song":
+                continue
+            quality = cap.JacketQuality(*cap.quality_scores(ob.parts["jacket"]), skipped)
+            win.check()
+            if quality.low and elapsed_ms < QUALITY_LIMIT_MS:
+                if not skipped:
+                    target = ob.slot
+                    stats["quality_retries"] += 1
+                skipped += 1
+                stats["quality_skipped_frames"] += 1
+                continue
+            ob.quality = quality
+            return view, ob
         stats["timeouts"] += 1
         raise Halt(f"timeout: {key or 'start'} {'selection' if detected else 'transition'}")
 
@@ -334,8 +348,13 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 break
             guard(clock() < deadline, "no fresh pre-input frame")
             sleep(.005)
-        guard(current.slot == view.slot and not view.change(current, True),
-              "selection changed before input")
+        distance = view.jacket - current.jacket
+        field = view.change(current, True, jacket_distance=distance)
+        if current.slot != view.slot or field:
+            log(f"[DIAG] slot_base=1 before={view.slot + 1} "
+                f"after={current.slot + 1 if current.slot is not None else 'UNKNOWN'} "
+                f"field={field or 'none'} jacket_distance={distance}")
+            raise Halt("selection changed before input")
         return current
 
     def move(current, key, target=None, crossing=False):
@@ -363,8 +382,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             "quality_origin": event, "elapsed_ms": elapsed, "quality_ms": QUALITY_MS})
         if new_song:
             stats["songs"] += 1
-        log(f"[CAPTURE] song={stats['songs']} slot={ob.slot+1} origin={event} "
-            f"frame_ms={elapsed} save_ms={(clock()-begin)*1000:.1f} path={path.name}")
+        save_ms = (clock() - begin) * 1000
+        quality = ob.quality
+        details = (f"song={stats['songs']} slot={ob.slot+1} difficulty={SLOTS[ob.slot]} "
+                   f"frame_ms={elapsed} sx={quality.sx:.6f} sy={quality.sy:.6f} path={path.name}")
+        if quality.low:
+            stats["low_quality_accepted"] += 1
+            log(f"[WARN] low quality at wait limit {details}")
+        log(f"[CAPTURE] {details} origin={event} save_ms={save_ms:.1f} "
+            f"quality_skipped={quality.skipped} low_quality_accepted={int(quality.low)}")
 
     try:
         log("[WAIT] 楽曲を選択し、READY後にゲーム前面でF8を押して離す。F9停止")

@@ -499,6 +499,30 @@ class Signature:
         return self.same_song(other)
 
 
+def quality_scores(jacket):
+    """Periodic edge energy inside the jacket, excluding BEST and the outer frame."""
+    def component(values, index):
+        total = values.sum()
+        return float(abs(np.fft.rfft(values)[index]) / total) if total else 0.0
+
+    pixels = np.asarray(jacket.crop(INNER).convert("L"), dtype=np.int16)
+    dx = np.abs(np.diff(pixels, axis=1)).sum(axis=0, dtype=np.int32)
+    dy = np.abs(np.diff(pixels, axis=0)).sum(axis=1, dtype=np.int32)
+    # round(length * 128 / 352) for the unpadded 319 and 285 samples.
+    return component(dx, 116), component(dy, 104)
+
+
+@dataclass(frozen=True)
+class JacketQuality:
+    sx: float
+    sy: float
+    skipped: int
+
+    @property
+    def low(self):
+        return min(self.sx, self.sy) >= 0.15
+
+
 @dataclass(eq=False)
 class Observation:
     kind: str
@@ -508,6 +532,7 @@ class Observation:
     sig: Signature | CaptureKey | None = None
     slot: int | None = None
     levels: tuple | None = None
+    quality: JacketQuality | None = None
 
     def stable_with(self, other):
         return (self.kind in ("song", "folder") and self.kind == other.kind

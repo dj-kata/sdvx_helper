@@ -56,9 +56,12 @@ class View:
             self.regions[name] = np.asarray(self.image.crop(box), dtype=np.int16)
         return self.regions[name]
 
-    def change(self, after, down):
-        if down and self.jacket - after.jacket >= HASH_DISTANCE:
-            return "jacket"
+    def change(self, after, down, *, jacket_distance=None):
+        if down:
+            if jacket_distance is None:
+                jacket_distance = self.jacket - after.jacket
+            if jacket_distance >= HASH_DISTANCE:
+                return "jacket"
         if not down and after.slot is not None and self.slot != after.slot:
             return "slot"
         for regions in (COMMON, SONG) if down else (COMMON,):
