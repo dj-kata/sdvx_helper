@@ -364,6 +364,10 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         if monitor is not None:
             monitor.trace.frames.fresh(now)
         if skip_before is not None and round(sample.at - skip_before, 9) < 0:
+            # Only count a real skipped publication before the first target
+            # observation. Neither cached polls nor initial F8 are samples.
+            if monitor is not None:
+                monitor.trace.skipped_decode()
             return None
         image = apply_region(sample.image, region)
         guard(image.size == geometry[0], "capture geometry changed")
@@ -424,7 +428,7 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             if view.slot is None or target is not None and view.slot != target:
                 continue
             if trace and not down:
-                trace.fields.setdefault("expected_ms", elapsed_ms)
+                trace.horizontal_observation(elapsed_ms)
             if crossing:
                 if trace:
                     trace.close("crossing")

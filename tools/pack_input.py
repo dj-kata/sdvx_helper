@@ -173,7 +173,8 @@ class Trace:
         self.fields = {}
         self.history = []
         self.frames = Frames()
-        self.counts = {key: dict(requests=0, accepted=0, released=0, saved=0, timeout=0, unexpected=0)
+        self.counts = {key: dict(requests=0, accepted=0, released=0, saved=0, timeout=0, unexpected=0,
+                                 expected_with_skips=0)
                        for key in ("LEFT", "RIGHT", "DOWN")}
         self.times = {key: {field: Times() for field in (
             "requested_hold_ms", "actual_hold_ms", "first_change_ms", "expected_ms", "capture_ms")}
@@ -194,6 +195,8 @@ class Trace:
         counters["saved"] += int(result == "saved")
         counters["timeout"] += int(bool(f.get("deadline_expired")))
         counters["unexpected"] += int(f["unexpected_slot_frames"] > 0)
+        counters["expected_with_skips"] += int(
+            f.get("expected_ms") is not None and f.get("expected_observation_skipped", False))
         for name, timer in self.times[key].items():
             if f.get(name) is not None:
                 timer.add(f[name])
@@ -210,11 +213,24 @@ class Trace:
             self.history = (self.history + [self.fields])[-19:]
         self.before, self.latest = before, None
         self.fields = dict(number=self.serial, last_key=key, before_slot=slot(before.slot),
+                           expected_observation_skipped=False, expected_observation_gap_ms=None,
                            expected_slot=slot(target) if target is not None else "any",
                            last_observed_slot=None, first_change_field=None, first_change_ms=None,
                            fresh_frames=0, same_slot_frames=0, expected_slot_frames=0,
                            unexpected_slot_frames=0, unknown_slot_frames=0,
                            classification_failures=0, quality_rejected_frames=0)
+
+    def skipped_decode(self):
+        f = self.fields
+        if f and f["last_key"] in ("LEFT", "RIGHT") and "expected_ms" not in f:
+            f["expected_observation_skipped"] = True
+
+    def horizontal_observation(self, elapsed_ms):
+        f = self.fields
+        if "expected_ms" not in f:
+            f["expected_ms"] = elapsed_ms
+            if f["first_change_ms"] is not None:
+                f["expected_observation_gap_ms"] = round(elapsed_ms - f["first_change_ms"], 6)
 
     def receipt(self, receipt):
         if receipt:
