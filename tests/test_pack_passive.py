@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from PIL import Image
+import numpy as np
 
 from tools import pack_archive as arc, pack_collector as pack, pack_input, pack_manual
 from tools import select_collection as route, select_collection_capture as cap
@@ -31,8 +32,8 @@ class Passive(TestCase):
         self.auto.assert_not_called()
         self.send.assert_not_called()
 
-    def play(self, frames, error=None):
-        game = ManualSender(frames)
+    def play(self, frames, error=None, sender=ManualSender):
+        game = sender(frames)
         detector = pack.ReadyDetector(self.cal, lambda _: None)
         monitor = pack.Monitor("a"*40, pack_input.Settings(mode="manual"))
         poll = game.poll
@@ -150,8 +151,12 @@ class Passive(TestCase):
         first = detector.observe(frame(0, 0, pack=True))
         second = detector.observe(frame(1, 0, pack=True))
         session = pack_manual.Session(False)
+        session.begin(0)
         session.group(first)
         session.seen = dict.fromkeys(range(4), first.sig)
+        session.groups[-1][1].append(first.sig)
+        session.state = "WAIT_NEXT"
+        session.begin(0)
         other = replace(second, levels=first.levels, sig=replace(second.sig, jacket=first.sig.jacket))
         session.group(other)
         self.assertEqual(len(session.anchors), 2)
@@ -165,23 +170,138 @@ class Passive(TestCase):
         # the actual stability, grouping and notices with an in-memory sink.
         detector = cap.Detector(self.cal)
         states = [[detector.observe(frame(j, i, pack=True)) for i in range(4-j)] for j in (0, 1)]
-        for count in (8, 60):
+        for count in (5, 8, 60):
             session = pack_manual.Session(False)
             rec = Mock(saved=0)
             t = 0
             for song in range(count):
+                session.begin(t*.25)
                 title, right = demo.title_images(423 + song)
                 title.paste("black", (175, 0, title.width, title.height))
                 right.paste("black", (190, 0, right.width, right.height))
-                for state in states[int(song in (1, 3))]:
+                for state in states[int(count != 5 and song in (1, 3))]:
                     parts = dict(state.parts, title=title, title_right=right)
                     ob = replace(state, parts=parts, sig=cap.Signature.make(parts))
                     for _ in range(5):
                         t += 1
                         sample = route.Sample(None, 1, t, t*.25, True)
                         session.accept(ob, sample, rec, Mock(), lambda: sample.at)
-            self.assertEqual((len(session.anchors), session.saved), (count, count*4-2))
+            self.assertEqual((len(session.anchors), session.saved), (count, count*4-(0 if count == 5 else 2)))
             self.assertEqual(rec.catalog.save.call_count, session.saved)
+
+    def test_explicit_scroll_evidence_and_non_evidence(self):
+        det = cap.Detector(self.cal)
+        a = det.observe(frame(0, 0, pack=True))
+        b = det.observe(frame(1, 0, pack=True))
+        for panes in ((0,), (2,), (0, 2)):
+            signatures = []
+            for ob in (a, b):
+                masks = [x.copy() for x in ob.sig.titles]
+                for i in panes:
+                    masks[i][:, -1] = 255  # right overlay or clipped text
+                    if i == 0:
+                        masks[i][:, 0] = 255
+                signatures.append(replace(ob.sig, titles=tuple(masks)))
+            first, second = signatures
+            self.assertFalse(pack_manual.different(first, second))
+            group = [(a.levels, [first])]
+            self.assertIn(pack_manual.explicit_boundary(group, second, b.levels),
+                          pack_manual.ACCEPTED_BOUNDARIES)
+            # Shared jacket is not an identity. Even equal levels and artist
+            # can pass with two corroborating title panes, one non-clipped.
+            shared = replace(second, jacket=first.jacket,
+                             titles=(second.titles[0], first.titles[1], second.titles[2]))
+            code = pack_manual.explicit_boundary(group, shared, a.levels)
+            self.assertEqual(code, "ambiguous" if len(panes) == 2 else "title_and_corroboration")
+            # Same song, same artist, shifted view. A broad retained overlap
+            # is not positive evidence of another song.
+            shifted = replace(first, exact_key=b"shift", titles=(
+                np.roll(first.titles[0], 70, axis=1), first.titles[1],
+                np.roll(first.titles[2], 70, axis=1)))
+            self.assertNotIn(pack_manual.explicit_boundary(group, shifted, a.levels),
+                             pack_manual.ACCEPTED_BOUNDARIES)
+        different_slot = det.observe(frame(0, 2, pack=True))
+        self.assertEqual(pack_manual.explicit_boundary([(a.levels, [a.sig])],
+                         different_slot.sig, a.levels), "same")
+
+    def test_wait_next_only_f8_and_same_again(self):
+        first = [(0, i, 1.1) for i in range(4)]
+        # Next selection without F8 remains untouched, including the same
+        # difficulty selected on the next song.
+        result, session, songs = self.play(first + [(1, 3-1, 1.6, False)])
+        self.assertEqual((result, songs, session.f9_state), ("manual_partial", [1]*4, "WAIT_NEXT"))
+        # Same-song F8 (other slot) cannot begin another group; a subsequent
+        # valid explicit start on an ADV succeeds.
+        result, session, songs = self.play(first + [(0, 1, 1.3, True)]
+                                           + [(1, i, 1.1) for i in (1, 2, 0)])
+        self.assertEqual((result, songs), ("manual_observed", [1]*4+[2]*3))
+        self.assertEqual((session.requests, session.accepted, session.same_rejected), (3, 2, 1))
+
+    def test_f8_collecting_and_f9_after_pending_start(self):
+        first = [(0, i, 1.1, i == 1) for i in range(4)]
+        result, session, songs = self.play(first)
+        self.assertEqual((result, songs, session.requests, session.accepted),
+                         ("manual_observed", [1]*4, 2, 1))
+        # F9 before F8's release/stability has produced a capture.
+        result, session, songs = self.play(first + [(1, 1, .05, True)])
+        self.assertEqual((result, songs), ("manual_partial", [1]*4))
+        self.assertEqual(session.f9_state, "STARTING")
+
+    def test_held_f8_through_completion_does_not_start_next(self):
+        class Held(ManualSender):
+            def pressed(self, key):
+                if key == self.F8 and self.index in (3, 4):
+                    return True
+                return super().pressed(key)
+        first = [(0, i, 1.1) for i in range(4)]
+        result, session, songs = self.play(first + [(1, 2, 2, False)], sender=Held)
+        self.assertEqual((result, songs, session.accepted), ("manual_partial", [1]*4, 1))
+
+    def test_pre_release_frames_and_warning_rate(self):
+        detector = cap.Detector(self.cal)
+        ob = detector.observe(frame(0, 0, pack=True))
+        session = pack_manual.Session(True)
+        rec = Mock(saved=0)
+        win = Mock()
+        session.begin()
+        for n in range(1, 6):
+            sample = route.Sample(None, 1, n, n*.22, True)
+            session.accept(ob, sample, rec, win, lambda: sample.at)
+        session.release(1.1)
+        rec.catalog.save.assert_not_called()
+        for n in range(6, 11):
+            sample = route.Sample(None, 1, n, n*.22, True)
+            session.accept(ob, sample, rec, win, lambda: sample.at)
+        self.assertEqual(session.saved, 1)
+        self.notes.reset_mock()
+        with patch.object(pack_manual.time, "monotonic", return_value=10):
+            for _ in range(10):
+                session.begin()
+        self.assertEqual(self.notes.call_count, 1)
+        self.assertEqual(session.accepted, 1)
+
+    def test_v1_and_v2_boundary_markers(self):
+        archive = exercise_manual(self.root / "manual", self.assets)
+        manifest = arc.verify(archive)
+        self.assertEqual(manifest["schema"], arc.MANUAL_SCHEMA)
+        self.assertEqual([row["manual_start"] for row in manifest["captures"]],
+                         ["F8"] + ["continuation"]*3 + ["F8"] + ["continuation"]*2)
+        source = self.root / "manual" / "originals"
+        # Originals are retained and ordered by actual acquisition sequence.
+        paths = sorted(source.glob("chart_*"))
+        marker = paths[0]/"meta.json"
+        data = json.loads(marker.read_bytes())
+        data["source"]["manual_start"] = "continuation"
+        marker.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            arc.build(self.root, paths, "manual_observed", "f"*40, "c"*64, True, manual=True)
+        for path in paths:
+            meta = path/"meta.json"
+            data = json.loads(meta.read_bytes())
+            data["source"].pop("manual_start")
+            meta.write_text(json.dumps(data))
+        legacy = arc.build(self.root, paths, "manual_observed", "f"*40, "c"*64, True, manual=True)
+        self.assertEqual(arc.verify(legacy)["schema"], arc.MANUAL_SCHEMA_V1)
 
     def test_live_export_and_zip_failure(self):
         for bad in (False, True):

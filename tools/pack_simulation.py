@@ -252,6 +252,8 @@ class ManualSender(_Sender):
         self.song = steps[0][0]
         self.due = .6 + steps[0][2]
         self.attempts = 0
+        self.entered = 0
+        self.next_f8 = False
 
     def verify_manual_target(self):
         _expect(self.armed, "manual target")
@@ -264,11 +266,19 @@ class ManualSender(_Sender):
         self.now = round(self.now + (max(.21, duration) if self.now >= .6 else duration), 6)
         if self.now >= self.due and self.index+1 < len(self.steps):
             self.index += 1
-            self.song, self.slot, delta = self.steps[self.index]
-            self.due += delta
+            previous = self.song
+            step = self.steps[self.index]
+            self.song, self.slot, delta = step[:3]
+            self.entered = self.now
+            self.next_f8 = step[3] if len(step) > 3 else self.song != previous
+            self.due += delta + (.6 if self.next_f8 else 0)
 
     def pressed(self, key):
-        return self.now >= self.due if key == self.F9 else super().pressed(key)
+        if key == self.F9:
+            return self.now >= self.due
+        return (key == self.F8 and
+                ((self.index == 0 and .1 <= self.now < .6)
+                 or (self.next_f8 and self.now < self.entered + .3)))
 
 
 def exercise_manual(root, assets):

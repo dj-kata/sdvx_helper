@@ -55,18 +55,70 @@ def different(a, b):
     return all(cap._different_text(a.titles[i], b.titles[i]) for i in (0, 2))
 
 
+# Existing implicit boundary rule is frozen for legacy manual-v1 archives.
+ACCEPTED_BOUNDARIES = frozenset(("first", "title_pair", "title_and_corroboration",
+                                 "scroll_and_levels", "scroll_and_artist"))
+
+
+def explicit_boundary(previous_groups, sig, levels):
+    """Conservative F8 boundary; also used by the receiver on original crops.
+
+    Caller supplies explicit start evidence separately. A boundary marker is
+    not proof of real key events. A positive identity match wins over all
+    other evidence (including a difficulty-specific jacket change).
+    """
+    if not previous_groups:
+        return "first"
+    levels = tuple(levels)
+    prior_levels, previous = previous_groups[-1]
+    if any(old.same_song(sig) for old in previous):
+        return "same"
+    if any(old.same_song(sig) for _, group in previous_groups[:-1] for old in group):
+        return "return"
+    evidence = []
+    for old in previous:
+        # A stable overlap may belong to one scrolling title. Do not treat
+        # a changed viewport as a changed title.
+        matches = [cap.text_matches(old.titles[i], sig.titles[i]) for i in (0, 2)]
+        if all(matches):
+            return "ambiguous"
+        strict = [cap._different_text(old.titles[i], sig.titles[i]) for i in (0, 2)]
+        if all(strict):
+            evidence.append("title_pair")
+            continue
+        # The adjacent-title predicate checks broad shifted overlaps, not
+        # merely a different pixel arrangement or a fixed right-edge mask.
+        contrasts = [strong or cap._adjacent_title_differs(old.titles[i], sig.titles[i])
+                     for i, strong in zip((0, 2), strict)]
+        if all(contrasts) and any(strict):
+            evidence.append("title_and_corroboration")
+        elif any(contrasts) and tuple(prior_levels) != levels:
+            evidence.append("scroll_and_levels")
+        elif any(contrasts) and cap._different_text(old.titles[1], sig.titles[1]):
+            evidence.append("scroll_and_artist")
+        else:
+            return "ambiguous"
+    return evidence[0] if evidence else "ambiguous"
+
+
 class Session:
     def __init__(self, enabled):
         self.sound = Sound(enabled)
         self.stable = cap.Stable(.6)
         self.anchors = []
+        self.groups = []
         self.seen = {}
         self.levels = ()
         self.saved = self.duplicates = self.waits = self.retries = self.uncertain = 0
+        self.requests = self.accepted = self.same_rejected = 0
+        self.state = "WAIT_FIRST"
+        self.f9_state = None
+        self.fresh_after = None
         self.pending = True
         self.boundary = "initial"
         self.last = None
         self.low = 0
+        self.last_warning_at = float("-inf")
 
     @property
     def missing(self):
@@ -79,7 +131,16 @@ class Session:
                     manual_waits=self.waits, manual_retries=self.retries, manual_low=self.low,
                     manual_boundary=self.boundary, manual_uncertain=self.uncertain,
                     manual_pending=self.pending, manual_last_slot=self.last,
+                    manual_state=self.state, manual_f8_requests=self.requests,
+                    manual_f8_accepted=self.accepted, manual_f8_same_rejected=self.same_rejected,
+                    manual_f9_state=self.f9_state,
                     sound_failures=self.sound.failures, sound_dropped=self.sound.dropped)
+
+    def warning_sound(self):
+        now = time.monotonic()
+        if now-self.last_warning_at >= 1.0:
+            self.last_warning_at = now
+            self.sound.play("warning")
 
     def warn(self, code):
         self.boundary = code
@@ -87,56 +148,92 @@ class Session:
             self.uncertain += 1
         print("注意：曲の境界または未撮影の譜面を確認してください。未撮影：",
               "、".join(self.missing) or "不明", flush=True)
-        self.sound.play("warning")
-        raise Halt("manual boundary")
+        self.warning_sound()
+
+    def begin(self, release_at=None):
+        """Accepted new press; the caller supplies the subsequently observed release."""
+        self.requests += 1
+        if self.state not in ("WAIT_FIRST", "WAIT_NEXT"):
+            print("収集中です。未撮影：", "、".join(self.missing) or "未確定", flush=True)
+            self.warning_sound()
+            return False
+        self.state = "STARTING"
+        self.pending = True
+        self.fresh_after = release_at
+        self.stable.reset()
+        return True
+
+    def release(self, at):
+        self.fresh_after = at
+        self.stable.reset()
 
     def group(self, ob):
-        if self.anchors:
-            anchor = self.anchors[-1]
-            if anchor.same_song(ob.sig):
-                if ob.levels != self.levels or not all(sig.same_song(ob.sig) for sig in self.seen.values()):
-                    self.warn("ambiguous")
-                return
-            if not different(anchor, ob.sig):
-                self.warn("ambiguous")
-            if self.missing:
-                self.warn("incomplete")
-            # Never join a return to an earlier song, even non-consecutive.
-            if any(prev.same_song(ob.sig) for prev in self.anchors[:-1]):
-                self.warn("return")
-        guard(len(self.anchors) < LIMIT, "manual limit")
-        self.anchors.append(ob.sig)
-        self.boundary = "new_song" if len(self.anchors) > 1 else "first"
-        self.seen = {}
-        self.levels = ob.levels
+        if self.state == "STARTING":
+            guard(not self.missing, "manual boundary")
+            code = explicit_boundary(self.groups, ob.sig, ob.levels)
+            self.boundary = code
+            if code == "same":
+                self.same_rejected += 1
+                self.state = "WAIT_NEXT"
+                self.pending = False
+                self.stable.reset()
+                print("直前と同じ楽曲です。次の曲へ移動してF8を押してください。", flush=True)
+                self.warning_sound()
+                return False
+            if code not in ACCEPTED_BOUNDARIES:
+                self.warn(code)
+                raise Halt("manual boundary")
+            guard(len(self.anchors) < LIMIT, "manual limit")
+            self.anchors.append(ob.sig)
+            self.accepted += 1
+            self.seen = {}
+            self.levels = ob.levels
+            self.groups.append((tuple(ob.levels), []))
+            self.state = "COLLECTING"
+            return True
+        if self.state != "COLLECTING":
+            return False
+        if (ob.levels != self.levels
+                or not self.anchors[-1].same_song(ob.sig)
+                or not all(sig.same_song(ob.sig) for sig in self.seen.values())):
+            self.warn("incomplete" if different(self.anchors[-1], ob.sig) else "ambiguous")
+            raise Halt("manual boundary")
+        return True
 
     def accept(self, ob, sample, recorder, win, clock):
+        if self.state == "STARTING" and (self.fresh_after is None or sample.at <= self.fresh_after):
+            return
         stable = self.stable
         ready = stable.push(ob, generation=sample.generation, sequence=sample.sequence, at=sample.at)
-        if stable.emitted:
+        if self.state == "WAIT_NEXT":
+            return
+        if not self.state in ("STARTING", "COLLECTING") or stable.emitted:
             return
         self.pending = True
         if not ready:
             self.waits += 1
-            return
-        self.group(ob)
-        if ob.slot in self.seen:
-            if not self.seen[ob.slot].same(ob.sig, settling=True):
-                self.warn("ambiguous")
-            self.duplicates += 1
-            stable.emitted = True
-            self.pending = False
-            print("撮影済みの枠です。未撮影：", "、".join(self.missing) or "なし", flush=True)
             return
         elapsed = int((sample.at-stable.start)*1000)
         quality = cap.JacketQuality(*cap.quality_scores(ob.parts["jacket"]), 0)
         if quality.low and elapsed < collection.QUALITY_LIMIT_MS:
             self.retries += 1
             return
+        if not self.group(ob):
+            return
+        if ob.slot in self.seen:
+            if not self.seen[ob.slot].same(ob.sig, settling=True):
+                self.warn("ambiguous")
+                raise Halt("manual boundary")
+            self.duplicates += 1
+            stable.emitted = True
+            self.pending = False
+            print("撮影済みの枠です。未撮影：", "、".join(self.missing) or "なし", flush=True)
+            return
         win.check()
         guard(collection._fresh(sample, clock()), "no fresh manual frame")
         number = len(self.anchors)
         info = dict(method="spout", collection_mode="manual", manual_song=number,
+                    manual_start="continuation" if self.seen else "F8",
                     stable_ms=elapsed, stable_frames=stable.count)
         path = recorder.catalog.save(ob.parts, ob.sig, info, force=True,
                                      slot=cap.SLOTS[ob.slot], levels=ob.levels)
@@ -146,6 +243,7 @@ class Session:
         recorder.saved += 1
         self.saved += 1
         self.seen[ob.slot] = ob.sig
+        self.groups[-1][1].append(ob.sig)
         self.last = cap.SLOTS[ob.slot].upper()
         self.low += int(quality.low)
         stable.emitted = True
@@ -157,7 +255,9 @@ class Session:
                 label = cap.SLOTS[i].upper()
                 print(f"{label} Lv{level:02d} " + ("撮影済み" if i in self.seen else "未撮影"))
         if not self.missing:
-            print(f"全{len(self.seen)}譜面を撮影しました。次の曲へ。最後ならF9で終了。", flush=True)
+            self.state = "WAIT_NEXT"
+            print(f"{number}曲目の全{len(self.seen)}譜面を撮影しました。"
+                  "次の曲へ移動してF8。最後の曲ならF9で終了。", flush=True)
         else:
             print("次の未撮影譜面を選択してください。", flush=True)
 
@@ -191,6 +291,8 @@ def run(source, detector, recorder, win, monitor, *, clock=time.monotonic, sleep
     session = monitor.manual
     try:
         start = _start(source, detector, win, monitor, clock, sleep)
+        session.begin(start)
+        held = False
         geometry = detector.geometry
         monitor.trace.frames.start = start
         monitor.stage = "manual"
@@ -198,6 +300,12 @@ def run(source, detector, recorder, win, monitor, *, clock=time.monotonic, sleep
         while True:
             sleep(.045)
             win.check()
+            pressed = win.pressed(win.F8)
+            if pressed and not held:
+                session.begin()
+            elif not pressed and held and session.state == "STARTING" and session.fresh_after is None:
+                session.release(clock())
+            held = pressed
             sample = source.poll()
             now = clock()
             win.check()
@@ -217,16 +325,26 @@ def run(source, detector, recorder, win, monitor, *, clock=time.monotonic, sleep
             valid = ob.kind == "song"
             monitor.observe(sample.at, valid)
             if not valid:
-                session.pending = True
                 session.stable.reset()
                 guard(sample.at-monitor.loss < 1, "manual screen lost")
                 continue
+            before = session.state
             session.accept(ob, sample, recorder, win, clock)
+            if before != "WAIT_NEXT" and session.state == "WAIT_NEXT":
+                # A key already down when the final disk write completes
+                # never becomes a new request at the next polling tick.
+                held = win.pressed(win.F8)
     except Halt as exc:
         if str(exc) != "F9 stop" or not session.saved:
             raise
+        session.f9_state = session.state
         # F9 is not evidence of a folder boundary.
-        if not session.pending and not session.missing and 0 <= clock()-monitor.last_at <= .35:
+        if (session.state == "WAIT_NEXT" and not win.pressed(win.F8)
+                and session.stable.previous is not None
+                and session.stable.count >= session.stable.min_frames
+                and session.stable.last-session.stable.start >= session.stable.seconds
+                and not session.pending and not session.missing
+                and 0 <= clock()-monitor.last_at <= .35):
             # The F9 latch precedes the normal focus check. Certify the
             # target and current picture independently before submission.
             deadline = monitor.last_at + .35
@@ -242,13 +360,17 @@ def run(source, detector, recorder, win, monitor, *, clock=time.monotonic, sleep
                     break
                 sleep(.01)
             ob = detector.observe(sample.image)
-            if not session.stable.previous.stable_with(ob):
+            if (not session.stable.previous.stable_with(ob)
+                    or ob.levels != session.levels or not all(sig.same_song(ob.sig) for sig in session.seen.values())):
                 return "manual_partial"
             win.verify_manual_target()
             guard(collection._fresh(sample, clock()), "no fresh manual frame")
+            session.state = "FINISHED"
             return "manual_observed"
         return "manual_partial"
     finally:
+        if session.state != "FINISHED":
+            session.state = "STOPPED"
         win.disarm()
         if session.boundary not in ("ambiguous", "incomplete", "return"):
             session.sound.play("end")

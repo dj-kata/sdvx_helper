@@ -86,13 +86,17 @@ def _capture(data, simulated, manual=False):
         require(not low or source["stable_ms"] >= 900, "premature low-quality capture")
         fields = {k: source[k] for k in ("method", "collection_mode", "manual_song",
                                          "stable_ms", "stable_frames")}
+        if "manual_start" in source:
+            require(source["manual_start"] in ("F8", "continuation"), "invalid manual start")
+            fields["manual_start"] = source["manual_start"]
         data["meta.json"] = _encode(dict(schema=1, transition=False, stability="live_stable",
                                          stable=True, source=fields, observed_slot=slot,
                                          observed_levels=levels, png_digest=digest, simulated=simulated))
         signature = cap.Signature.make({k[:-4]: v for k, v in imgs.items()})
         require(all(cap._ink(pane) for pane in signature.titles), "missing manual identity")
+        boundary = {"manual_start": fields["manual_start"]} if "manual_start" in fields else {}
         return dict(slot=cap.SLOTS.index(slot)+1, difficulty=slot, levels=levels,
-                    song=source["manual_song"], stable_ms=source["stable_ms"],
+                    **boundary, song=source["manual_song"], stable_ms=source["stable_ms"],
                     stable_frames=source["stable_frames"], signature=signature,
                     low_quality=low, png_digest=digest,
                     sha256={n: sha256(data[n]).hexdigest() for n in _NAMES})
@@ -108,25 +112,36 @@ def _capture(data, simulated, manual=False):
                 sha256={n: sha256(data[n]).hexdigest() for n in _NAMES})
 
 
-MANUAL_SCHEMA = "sdvx-pack-manual-v1"
+MANUAL_SCHEMA_V1 = "sdvx-pack-manual-v1"
+MANUAL_SCHEMA = "sdvx-pack-manual-v2"
 
 
 def _manual_manifest(rows, reason, commit, calibration, simulated, doubles):
     allowed = {"manual_observed", "manual_partial", "manual_boundary", "disconnect",
                "fresh", "lost", "screen", "focus", "interrupt", "input", "error", "limit", "f9"}
     require(reason in allowed and rows and doubles == [], "invalid manual stop")
+    explicit = any("manual_start" in row for row in rows)
+    require(not explicit or all("manual_start" in row for row in rows), "mixed manual schema")
     anchors, group, low = [], [], []
+    groups = []
     slots = set()
     for i, row in enumerate(rows, 1):
         sig = row.pop("signature")
-        if row["song"] == len(anchors)+1:
+        new = row["song"] == len(anchors)+1
+        if explicit:
+            require(row["manual_start"] == ("F8" if new else "continuation"), "manual start mismatch")
+        if new:
             require(not slots, "incomplete prior song")
-            if anchors:
+            if explicit:
+                require(pack_manual.explicit_boundary(groups, sig, row["levels"])
+                        in pack_manual.ACCEPTED_BOUNDARIES, "manual boundary")
+            elif anchors:
                 require(pack_manual.different(anchors[-1], sig)
                         and not any(old.same_song(sig) for old in anchors[:-1]), "manual boundary")
             anchors.append(sig)
             group = []
             levels = row["levels"]
+            groups.append((levels, group))
             slots = {j for j, level in enumerate(levels, 1) if level is not None}
         require(row["song"] == len(anchors) and row["levels"] == levels
                 and row["slot"] in slots and all(prev.same_song(sig) for prev in group),
@@ -138,7 +153,7 @@ def _manual_manifest(rows, reason, commit, calibration, simulated, doubles):
             low.append(i)
     observed = reason == "manual_observed"
     require(not observed or not slots, "incomplete observed song")
-    return dict(schema=MANUAL_SCHEMA, version=VERSION, commit=commit, calibration=calibration,
+    return dict(schema=MANUAL_SCHEMA if explicit else MANUAL_SCHEMA_V1, version=VERSION, commit=commit, calibration=calibration,
                 simulated=simulated, complete=False, observed_complete=observed, reason=reason,
                 songs=len(anchors), charts=len(rows), captures=rows, low_quality=low,
                 last_missing_slots=sorted(slots), possible_double_moves=[], review_count=len(low))
@@ -224,7 +239,7 @@ def _read(path, output=None, simulated=None):
         m = parse(raw)
         require(isinstance(m, dict) and type(m.get("simulated")) is bool and (simulated is None or m["simulated"] is simulated),
                 "simulation flag mismatch")
-        manual = m.get("schema") == MANUAL_SCHEMA
+        manual = m.get("schema") in (MANUAL_SCHEMA, MANUAL_SCHEMA_V1)
         require(not manual or count <= pack_manual.LIMIT * 4, "too many manual charts")
         rows = []
         for i in range(1, count+1):

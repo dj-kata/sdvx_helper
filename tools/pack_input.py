@@ -59,8 +59,8 @@ class Settings:
     def show(self):
         if self.mode == "manual":
             print("動作モード：手動収集。ゲームへのキー送信なし。通知音：", "あり" if self.sound_enabled else "なし")
-            print("先頭曲のNOV等を選択し、READY後にF8。撮影後に自分で難易度を切替。"
-                  "全枠が揃ったら次の曲へ。最後はF9。")
+            print("先頭曲の任意の難易度を選択し、READY後にF8を押して離す。撮影後に自分で難易度を切替。"
+                  "全枠が揃ったら次の曲へ移動して再度F8を押して離す。1曲につき1回。最後はF9。")
             print("通知音：1回＝1譜面、2回＝曲の全枠、低い3音＝要確認、下降2音＝終了")
             return
         print("動作モード：自動収集")
