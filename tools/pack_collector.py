@@ -112,7 +112,7 @@ class GuardedFeed:
     """Check raw geometry even on skipped frames. All owns freshness and UI."""
     def __init__(self, source, detector, win):
         self.source, self.detector, self.win = source, detector, win
-        self.last = None
+        self.monitor = None
 
     @property
     def poll_reason(self):
@@ -125,11 +125,12 @@ class GuardedFeed:
     def poll(self):
         sample = self.source.poll()
         if sample is not None and self.win.target is not None:
-            key = sample.generation, sample.sequence
-            if self.last != key:
-                geometry = self.detector.geometry
-                guard(geometry and sample.image.size == geometry[0], "capture geometry changed")
-                self.last = key
+            geometry = self.detector.geometry
+            if not geometry or sample.image.size != geometry[0]:
+                if self.monitor and self.monitor.order:
+                    self.monitor.order.note(sample)
+                    self.monitor.order.reject("frame_size_changed", "capture geometry changed")
+                raise Halt("capture geometry changed")
         return sample
 
 
@@ -169,10 +170,18 @@ STAGES = {
 }
 
 
+def clock_info():
+    clock = time.get_clock_info("monotonic")
+    return dict(python_version=sys.version.split()[0], clock_name="monotonic",
+                clock_implementation=clock.implementation,
+                clock_resolution_ms=clock.resolution * 1000)
+
+
 class Monitor:
     """Pack-only state. Keep counters, not images, arbitrary logs or paths."""
     def __init__(self, commit=None):
         self.commit = commit
+        self.order = None
         self.stage = "calibration"
         self.key = self.key_at = self.stop_at = self.last_at = None
         self.keys = self.failures = self.recoveries = self.max_ms = 0
@@ -257,6 +266,27 @@ class Monitor:
                 return {"down": "down_ui", "horizontal": "slot_ui"}.get(self.stage, "screen")
         return code
 
+    def detail(self):
+        order = self.order
+        if order and order.failure:
+            return order.failure
+        if self.reason in ("timeout", "fresh", "boundary_uncertain", "screen", "down_ui", "slot_ui"):
+            if order and order.waiting_sender:
+                return "sender_new_missing"
+            if order and order.streak:
+                return "equal_timestamp_stalled"
+            if self.loss is not None:
+                return "ui_not_recognized"
+            if self.reason == "fresh":
+                return "fresh_frame_missing"
+            if self.reason == "boundary_uncertain":
+                return "boundary_unconfirmed"
+            return "transition_timeout"
+        return {"disconnect": "spout_disconnected", "lost": "acquisition_invalid",
+                "selection": "selection_changed", "f9": "f9", "focus": "focus_lost",
+                "mismatch": "level_mismatch", "limit": "count_limit", "boundary": "folder_boundary",
+                "input": "input", "calibration": "calibration"}.get(self.reason, "other")
+
     def elapsed(self):
         return None if self.key_at is None else round((self.stop_at - self.key_at) * 1000)
 
@@ -275,6 +305,8 @@ class Monitor:
             "version": VERSION, "commit": self.commit, "resolution": det.size if det else None,
             "normalized": cap.SIZE if geometry else None, "crop": geometry[1] if geometry else None,
             "rotation": geometry[3] if geometry else None, "flip_y": geometry[2] if geometry else None,
+            **clock_info(), **(self.order.diagnostics() if self.order else {}),
+            "reason_detail": self.detail(),
             "reason": self.reason, "stage": self.stage, "停止箇所": STAGES[self.stage],
             "last_saved": self.last_chart(), "key": self.key, "elapsed_ms": self.elapsed(),
             "keys": self.keys, "saved_songs": len(set(rec.songs)) if rec else 0,
@@ -348,6 +380,8 @@ def stop_code(exc):
 
 def collect(source, detector, recorder, win, *, monitor=None, **options):
     monitor = monitor or Monitor()
+    if isinstance(source, GuardedFeed):
+        source.monitor = monitor
     monitor.stage = "ready"
     monitor.recorder, monitor.detector = recorder, detector
     clock = options.get("clock", time.monotonic)
@@ -488,6 +522,8 @@ def main(argv=None):
             import SpoutGL
             from PySide6.QtGui import QGuiApplication
             version(Path(sys.executable).parent)
+        print("CLOCK", clock_info(), "perf_counter", time.get_clock_info("perf_counter"),
+              "monotonic_ns shares monotonic clock")
         from tools.pack_simulation import run
         run()
         print("SELF-TEST OK")

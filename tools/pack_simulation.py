@@ -1,6 +1,7 @@
 """Offline acceptance test for the frozen pack collector. No live adapters."""
 from contextlib import redirect_stdout
 from io import StringIO
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
@@ -79,13 +80,58 @@ class _Sender(Simulation):
         return sample
 
 
+class _TiedSender(_Sender):
+    """200 Hz counter on 10 ms ticks. Tied frames have deliberately invalid pixels."""
+    def __init__(self, case):
+        self.last_at = self.publication = None
+        self.last_tied = False
+        self.tied_keys = set()
+        self.tie_count = 0
+        self.post_arm = 0
+        super().__init__(case)
+
+    def pressed(self, key):
+        if self.case == "order":
+            return key == self.F8 and .1 <= self.now < .15
+        return super().pressed(key)
+
+    def poll(self):
+        current = super().poll()
+        if self.case == "order":
+            if not self.armed:
+                self.base = current
+                return current
+            self.post_arm += 1
+            if self.post_arm == 1:
+                return replace(self.base, sequence=self.base.sequence + 2)
+            return replace(current, sequence=self.base.sequence + 1)
+
+        sequence = round(self.now * 200)
+        if self.publication is not None and self.publication.sequence == sequence:
+            return self.publication
+        self.last_tied = self.armed and self.last_at == current.at
+        self.last_at = current.at
+        if self.last_tied:
+            self.tie_count += 1
+            self.tied_keys.add(self.keys[-1] if self.keys else "initial")
+            if not hasattr(self, "black"):
+                self.black = Image.new("RGB", current.image.size)
+            current = replace(current, image=self.black)
+        self.publication = replace(current, sequence=sequence)
+        return self.publication
+
+    def tap(self, key):
+        _expect(not self.last_tied, "tap from tied frame")
+        super().tap(key)
+
+
 def _exercise(root, assets, case):
     from tools.pack_collector import GuardedFeed, Monitor, PackRecorder, ReadyDetector, collect
 
     root.mkdir()
     calibration = assets / "calibration.json"
     detector = ReadyDetector(collection.load_calibration(calibration), log=lambda _: None)
-    game = _Sender(case)
+    game = _TiedSender(case) if case in ("boundary", "order") else _Sender(case)
     monitor = Monitor("1"*40)
     with collection.Catalog(root / "originals") as catalog:
         recorder = PackRecorder(catalog, log=lambda _: None)
@@ -93,12 +139,19 @@ def _exercise(root, assets, case):
         with redirect_stdout(StringIO()):
             result = collect(GuardedFeed(game, detector, game), detector, recorder, game,
                              clock=lambda: game.now, sleep=game.sleep, monitor=monitor)
+        if case == "order":
+            _expect(result == "lost" and monitor.detail() == "acquisition_sequence_backward"
+                    and monitor.order.skipped == 1 and not recorder.saved and not game.keys
+                    and not game.armed, "sequence rollback after tie")
+            return
         _expect(result == ("disconnect" if case == "lost" else case), "collector stop code")
         _expect(not game.armed, "disarm")
         if case == "boundary":
             _expect(game.keys == ["LEFT", "RIGHT", "RIGHT", "RIGHT", "DOWN", "LEFT", "LEFT", "DOWN"],
                     "reacquire after 4 to 3 slots")
             _expect(monitor.recoveries and monitor.confirmed, "UI recovery and stable boundary")
+            _expect(game.tie_count == monitor.order.skipped > 0
+                    and game.tied_keys == {"initial", "LEFT", "RIGHT", "DOWN"}, "ties")
             low = recorder.low_quality_captures
             _expect(len(low) == 1 and low[0]["frame_ms"] == 900 and low[0]["slot"] == 2,
                     "retake at quality limit")
@@ -179,5 +232,5 @@ def run() -> None:
             raise RuntimeError("pack self-test accepted missing calibration")
         assets = base / "synthetic"
         demo.generate(assets)
-        for case in ("boundary", "f9", "lost", "mismatch"):
+        for case in ("boundary", "order", "f9", "lost", "mismatch"):
             _exercise(base / case, assets, case)

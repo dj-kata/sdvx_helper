@@ -58,3 +58,13 @@ manifest の low_quality は撮影順（1始まり）、possible_double_moves �
 - 原本・進捗・ログ・diagnostics.txt・検証済み控えは従来の %LOCALAPPDATA% 配下の SDVX-Pack に保持。exe側で作成できなければ控えを再照合し、画面でその場所を案内。通常は「提出用」のみ、代替時も案内された正常ZIPだけを渡す。Dで診断、OでZIPの場所を開く。
 - コピーは出力側の非ZIP一時名に書き、同期・ハッシュ照合後、既存名を置換しない操作で確定し、再読込で同一性とSHA-256を確認。リンクやジャンクションを拒否。出力不可時に権限変更しない。異常終了時にexe横に残った .pack- で始まる tmp は提出しない。旧版の結果や既存ZIPは消さない。
 - 再試験は旧版から分離した新規フォルダで実施。前回の既知パックをNOVと第4枠開始で各1回。8曲30譜面・境界・警告・受領を比較。作業フォルダが異なるショートカット、ローカル領域と別ドライブ、F9で部分停止、専用の空の試験配置で「提出用」と同名ファイルを置いた代替保存も確認する。診断項目の export と zip は別段階。explorer_open は自動起動要求の結果で、ウィンドウの視認を保証しない。
+
+## R6：取得順序の再試験
+
+操作やOBS設定は変更不要。停止した場合は D＋Enter で原本側の diagnostics.txt を確認します。通常の提出ZIPには含めません。次の診断値だけで切り分けられる場合は原本やスクリーンショットを渡さないでください。
+
+- 自動収集の開始後は、観測した連番と取得時刻の両方が進んだ場合だけ評価します。両方同一はキャッシュ。連番だけ進む場合は観測した連番を更新して待ち、保存・遷移・UI復帰・境界判定・入力の根拠にしません。既存の鮮度、1秒期限、保存後350 ms、画質400/900 msは更新・延長しません。
+- reason は大分類、reason_detail は固定の詳細コードです。acquisition_sequence_backward / acquisition_timestamp_backward は逆行、acquisition_sequence_time_conflict は同じ連番の時刻変化。previous_sequence / current_sequence / sequence_delta / timestamp_delta_ms は最後の比較値です。equal_timestamp_skipped と equal_timestamp_max_consecutive は同一時刻の別連番を見送った総数・最長連続数（キャッシュ再読は別計数）。これらが正でも、後続の新しい時刻で正常完走すれば異常停止ではありません。
+- equal_timestamp_stalled は同時刻継続、frame_stale は鮮度超過、sender_new_missing は新規証拠不足、generation_changed は送信元世代変化、spout_disconnected は切断、frame_size_changed は寸法変化。ui_not_recognized と transition_timeout は画面認識と遷移待ちの区別です。参照するのは評価窓内の観測だけです。
+- clock_resolution_ms はPythonの get_clock_info が報告する時計の分解能であり、実際のフレーム間隔やOBSのFPSではありません。Windowsの [CPython 3.12](https://github.com/python/cpython/blob/3.12/Python/pytime.c) では monotonic は [GetTickCount64](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-gettickcount64)、perf_counter は QueryPerformanceCounter。受信側だけ時計を変更すると通常アプリやキー時刻との比較が壊れるため、単一の monotonic を維持します。perf_counter_ns は同じ時計内のキー保持時間差にのみ使用します。
+- 再試験は元のFPSで、初回F8解放後の最初の保存、左右とDOWN、3/4枠混在、境界、F9部分保存を確認します。停止時は reason_detail と stage、連番・時刻差、キー数、保存数を記録。F8解放直後の経過時間だけから時計やFPSを原因と断定しません。

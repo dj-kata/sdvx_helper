@@ -94,7 +94,7 @@ class SpoutSource:
             self.poll_reason = "sender_new_unconfirmed"
             return None
         if (self.cached is None or self.cached.generation != self.poll_generation
-                or self.cached.sequence != token[1]
+                or self.cached.sequence != token[1] or self.cached.at != at
                 or self.cached.sender_new != confirmed):
             self.cached = Sample(Image.fromarray(frame), self.poll_generation,
                                  token[1], at, sender_new=confirmed)
@@ -263,6 +263,70 @@ QUALITY_LIMIT_MS = 900
 MAX_COUNT = 10_000
 
 
+class AcquisitionOrder:
+    """High-water mark for *observations*, separate from the route's last image."""
+
+    def __init__(self, first):
+        self.generation = first.generation
+        self.sequence, self.at = first.sequence, first.at
+        self.previous = self.delta_ms = self.failure = None
+        self.skipped = self.streak = self.longest = self.cached = 0
+        self.seq_back = self.time_back = 0
+        self.waiting_sender = False
+
+    def reject(self, code, message):
+        self.failure = code
+        raise Halt(message)
+
+    def note(self, sample):
+        guard(type(sample.sequence) is int and sample.sequence >= 0, "invalid acquisition sequence")
+        self.waiting_sender = False
+        self.previous, self.sequence = self.sequence, sample.sequence
+        previous_at, self.at = self.at, sample.at
+        self.delta_ms = round((self.at - previous_at) * 1000, 9)
+        return previous_at
+
+    def advance(self, sample, now):
+        previous_at = self.note(sample)
+        if self.generation != sample.generation:
+            self.reject("generation_changed", "sender changed")
+        if getattr(sample, "sender_new", False) is not True:
+            self.reject("sender_new_missing", "unconfirmed, stale or changed sender")
+        self.seq_back += int(self.sequence < self.previous)
+        self.time_back += int(self.at < previous_at)
+        if self.seq_back:
+            self.reject("acquisition_sequence_backward", "acquisition order lost")
+        if self.time_back:
+            self.reject("acquisition_timestamp_backward", "acquisition order lost")
+        if self.sequence == self.previous and self.at != previous_at:
+            self.reject("acquisition_sequence_time_conflict", "acquisition order lost")
+        # A cached or tied publication never gets a fresh lease.
+        if not _fresh(sample, now):
+            code = "frame_stale"
+            if self.at > now:
+                code = "frame_future"
+            elif self.streak and self.at == previous_at and self.sequence > self.previous:
+                code = "equal_timestamp_stalled"
+            self.reject(code, "unconfirmed, stale or changed sender")
+        if self.sequence == self.previous:
+            self.cached += 1
+            return False
+        if self.at == previous_at:
+            self.skipped += 1
+            self.streak += 1
+            self.longest = max(self.longest, self.streak)
+            return False
+        self.streak = 0
+        return True
+
+    def diagnostics(self):
+        return dict(previous_sequence=self.previous, current_sequence=self.sequence,
+                    sequence_delta=None if self.previous is None else self.sequence - self.previous,
+                    timestamp_delta_ms=self.delta_ms, equal_timestamp_skipped=self.skipped,
+                    equal_timestamp_max_consecutive=self.longest, cached_frames=self.cached,
+                    sequence_backward_count=self.seq_back, timestamp_backward_count=self.time_back)
+
+
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
              clock=time.monotonic, sleep=time.sleep, log=log, monitor=None):
     """One input in flight. Times are receiver acquisition times, never poll counts."""
@@ -284,15 +348,18 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         now = clock()
         win.check()
         if sample is None:
-            guard(getattr(source, "poll_reason", None) == "sender_new_unconfirmed",
-                  "Spout disconnected or unavailable")
-            guard(getattr(source, "poll_generation", None) == last.generation, "sender changed")
+            if getattr(source, "poll_reason", None) != "sender_new_unconfirmed":
+                order.reject("spout_disconnected", "Spout disconnected or unavailable")
+            if getattr(source, "poll_generation", None) != order.generation:
+                order.reject("generation_changed", "sender changed")
+            order.waiting_sender = True
             return None
-        guard(_sender_fresh(sample, now) and sample.generation == last.generation,
-              "unconfirmed, stale or changed sender")
-        if sample.sequence == last.sequence and sample.at == last.at:
+        # Check geometry even for ties and publications before the quality window.
+        if sample.image.size != last.image.size:
+            order.note(sample)
+            order.reject("frame_size_changed", "capture geometry changed")
+        if not order.advance(sample, now):
             return None
-        guard(sample.sequence > last.sequence and sample.at > last.at, "acquisition order lost")
         last = sample
         if skip_before is not None and round(sample.at - skip_before, 9) < 0:
             return None
@@ -446,6 +513,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     log("[READY] F8 released before arming; press again")
                 else:
                     last = sample
+                    order = AcquisitionOrder(sample)
+                    if monitor is not None:
+                        monitor.order = order
                     break
             if valid and not ready:
                 log("[READY] F8")
