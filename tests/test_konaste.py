@@ -13,6 +13,8 @@ from misc import manage_db
 from src.classes import clear_lamp as Lamp, detect_mode, difficulty as D
 from src.konaste import ARTISTS, EVERLASTING, REVISIONS, correct_titles
 from src.portal_manager import PortalManager
+from src.result import OneResult
+from src import summary_generator  # noqa: F401 - open logger before changing cwd
 from src.result_database import ResultDatabase
 
 MASTER = Path(__file__).resolve().parents[1] / "resources/musiclistv2.sdvxh"
@@ -97,7 +99,7 @@ class Scores(unittest.TestCase):
     def setUp(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         Path("log").mkdir()
-        self.path = self.enterContext(patch("src.songinfo._MUSICLIST_V2_PATH", MASTER))
+        self.enterContext(patch("src.songinfo._MUSICLIST_V2_PATH", MASTER))
         self.db = ResultDatabase(start_services=False)
         self.addCleanup(self.db.shutdown)
         self.portal = PortalManager()
@@ -113,6 +115,22 @@ class Scores(unittest.TestCase):
     def reload(self):
         self.db.db.commit()
         self.db.load()
+
+    def test_read_only_report(self):
+        from tools.check_konaste_scores import report
+
+        self.insert(EVERLASTING, D.maximum, None)
+        self.insert(EVERLASTING, D.maximum, 20)
+        self.insert("Verse IV", D.exhaust, 18)
+        self.reload()
+        path = Path("sdvx_helper.db")
+        before = path.read_bytes()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            report(path)
+        self.assertEqual(before, path.read_bytes())
+        self.assertIn("pending_20 1 pending_unset 1", output.getvalue())
+        self.assertIn("Verse IV EXH {18: 1} -> 17", output.getvalue())
 
     def test_mixed_history_and_cache(self):
         for (title, diff), (old, new) in REVISIONS.items():
@@ -171,6 +189,55 @@ class Scores(unittest.TestCase):
         self.assertEqual(self.db.get_cursong_data(titles[2], D.exhaust)["S_tier"], "")
         self.assertIsNone(self.db._get_append_cdiff(titles[2], D.maximum, 17))
         self.assertEqual(self.db.song_database.convert_v1_title("Prayer "), "Prayer ")
+
+    def test_unset_is_not_grv_and_top_50(self):
+        for lv in (None, 20):
+            r = OneResult(
+                EVERLASTING,
+                D.maximum,
+                Lamp.clear,
+                9900000,
+                level=lv,
+                timestamp=1700000000 + (lv or 0),
+                detect_mode=detect_mode.result,
+            )
+            self.assertTrue(self.db.add(r))
+            self.assertIsNone(self.db.get_best(title=EVERLASTING, diff=D.maximum)[0])
+        self.assertEqual([r["level"] for r in self.db.db.get_all_personal_results()], [None, 20])
+        self.insert("Verse IV", D.exhaust, 18)
+        for title in [
+            t for t, x in self.db.song_database._songs.items() if x.get_level(D.exhaust) == 15
+        ][:50]:
+            self.insert(title, D.exhaust, 15)
+        self.reload()
+        ranking = self.db.get_vf_ranking()
+        self.assertEqual(len(ranking), 50)
+        self.assertEqual(ranking[0].vf, 353)
+        self.assertEqual(self.db.get_total_vf(), 353 + 49 * 311)
+
+    def test_csv_identity_and_rival_ult(self):
+        from src.official_csv_import import read_score_csv
+        from src.rival_data import RivalFetchWorker
+
+        csv = Path("old.csv")
+        csv.write_text(
+            "title,difficulty,lamp,score,lv,exscore\nPrayer ,EXH,CLEAR,9900000,18,10\n", encoding="utf8"
+        )
+        self.assertEqual(read_score_csv(str(csv))[0][0].title, "Prayer ")
+        for charts in (("GRV", "ULT"), ("ULT", "GRV")):
+            (rival,) = RivalFetchWorker._parse_portal_rivals(
+                {
+                    "test": [
+                        {
+                            "title": EVERLASTING,
+                            "difficulty": name,
+                            "score": 9900000 if name == "GRV" else 10000000,
+                        }
+                        for name in charts
+                    ]
+                }
+            )
+            self.assertEqual(rival.scores[EVERLASTING, "MXM"].score, 9900000)
 
     def test_portal_payload_and_ambiguity(self):
         title = "Chant du Cygne"
