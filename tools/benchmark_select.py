@@ -21,7 +21,7 @@ from src.songinfo import SongDatabase
 
 
 def benchmark():
-    payload = Path("resources/musiclistv2.sdvxh").read_bytes()
+    payload = (Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh").read_bytes()
     charts = catalog(pickle.loads(bz2.decompress(payload))["titles"])
     normal = {
         key: sha256(key.encode()).hexdigest()

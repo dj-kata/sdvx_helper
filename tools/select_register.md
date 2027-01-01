@@ -1,7 +1,7 @@
 # 選曲ジャケットのローカル登録（PR 1）
 
 リポジトリ直下から実行する。収集元と作業先はリポジトリ外の別フォルダーに置く。
-作業先は一人ずつ分け、同時に書き込まない。信頼済みの同じ resources/musiclistv2.sdvxh を全員が使う。
+作業先は一人ずつ分け、同時に書き込まない。信頼済みの同じ resources/musiclistv3.sdvxh を全員が使う。
 通常版の出力は[shadowモード](select_shadow.md)で明示的に指定した場合に本体が読み込む。自動配布は行わない。
 
 ## Windows PowerShell での合成デモ

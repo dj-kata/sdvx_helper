@@ -3,7 +3,7 @@ from hashlib import sha256
 from pathlib import Path
 
 # Both readers must use the same trusted checkout, irrespective of cwd.
-MASTER = Path(__file__).resolve().parents[1] / "resources/musiclistv2.sdvxh"
+MASTER = Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh"
 
 
 def capture_digest(named_bytes):

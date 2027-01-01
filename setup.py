@@ -86,7 +86,10 @@ except ImportError:
     print("Warning: PySide6 not found. Build may not work correctly.")
 
 
-add_if_exists(include_files, "resources", "resources")
+# v2 stays on main for pre-migration clients, never in a new upgrade ZIP.
+for resource in sorted(Path("resources").iterdir()):
+    if resource.name.casefold() != "musiclistv2.sdvxh":
+        include_files.append((str(resource), resource.as_posix()))
 add_if_exists(include_files, "template", "template")
 add_if_exists(include_files, "version.txt", "version.txt")
 add_if_exists(include_files, "LICENSE", "LICENSE")
@@ -223,6 +226,9 @@ class build_exe(cx_build_exe):
         super().run()
         assert_private_files_absent(src)
         verify_bundled_profile(src / BUNDLED_PROFILE_NAME)
+        master = Path("resources/musiclistv3.sdvxh")
+        if (src / "resources/musiclistv2.sdvxh").exists() or (src / master).read_bytes() != master.read_bytes():
+            raise RuntimeError("Unexpected bundled music master")
         if spout_package:
             package = src / "lib" / "SpoutGL"
             if not (package / "Spout.dll").is_file() or not any(package.glob("_spoutgl*.pyd")):

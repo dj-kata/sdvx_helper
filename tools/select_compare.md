@@ -1,53 +1,77 @@
 # PR B の比較と Windows 実機確認
 
-旧版と確定マスタで同じ収集原本・校正を読みます。比較中は収集・差し替え・校正編集を止めます。
-PR A マージ後に最新 main を B へ取り込み、提案・GUI再検証・登録の参照先を
-同じチェックアウトの `tools/select_capture.py` の MASTER（`resources/musiclistv3.sdvxh`）へ統一してから実施します。
-統合前は B 単独での[合成デモとテスト](select_review.md)のみで、以下の `--require-v3` は停止します。
-このオプションなしの開発用比較では旧版同士でも動くため、統合確認の代用にはなりません。
-個人候補表の origin_master_sha256 は v2 のまま、提案・判断・addon は v3 で新規作成します。
-異なる場合は停止し、承認済みの旧提案・台帳・addon を保管します。指紋の付け替えは禁止です。
-比較では全段階で addon を指定しません。既存 addon との比較は同じマスタで別途行います。
+PR A (#98) を含む main `808c8ca2f8c12f25d7afbf520943b745c0ba7be2` を取り込み済み。
+提案・GUI再検証・登録は同じチェックアウトの `tools/select_capture.py` の MASTER（`resources/musiclistv3.sdvxh`）を使います。
+旧処理は9a7836fのまま固定します。実比較は **必ず --require-v3 付き**。旧版の提案・承認台帳・addon は保管し、指紋の付け替えや上書きはしません。候補表の origin_master_sha256 は調査元のv2のまま、現v3で再照合します。全段階でaddonは指定しません。
 
-## PowerShell 5.1
+## Windows PowerShell 5.1：まず比較だけ
 
-B のリポジトリ直下、未変更の信頼済みチェックアウトで実行します。
-下の4つの入力パスを実際の絶対パスに変更してください。作業親はリポジトリ、原本、校正の外に用意します。
-WUV は Windows 版 uv.exe を指定し、WSL のパスは使いません。毎回新規の作業先を使います。
+GitとWindows版uv.exeを使用。元のリポジトリ直下で実行し、PR報告にあるレビュー対象の **HEAD（40桁）** を入力します。元の作業ツリーは切り替えません。旧版と新版を別の新規worktreeに置きます。入力は差替済みの撮影ルート（chart_*の親）、更新済み右欄校正JSON、61曲候補表、既存の作業親フォルダの順です。作業親はリポジトリ・撮影・校正の外に置きます。比較中は入力を変更しないでください。出力先を再利用せず、失敗した場合も新規実行します。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$uv = ((Get-Content -Encoding UTF8 .env | Where-Object { $_ -match '^WUV=' }) -split '=',2)[1].Trim().Trim('"').Trim("'")
-if ($uv -match '^/mnt/' -or !(Test-Path -LiteralPath $uv -PathType Leaf)) { throw 'Windows uv.exe required' }
-$root = 'D:\選曲 収集\差し替え済み\captures'
-$cal = 'D:\選曲 校正\calibration.json'
-$sheet = 'D:\私用\候補表.json'
-$parent = 'D:\選曲 検証'
-$run = Join-Path $parent ([guid]::NewGuid().ToString())
-$old = Join-Path $parent ([guid]::NewGuid().ToString())
-git worktree add --detach "$old" 9a7836fc1254d191f93b0b64edf49b751fbdc42e
-if ($LASTEXITCODE) { throw 'baseline checkout failed' }
-function Invoke-SelectReviewPython {
-  & $uv run --isolated --locked --python 3.12 python -B @args
-  if ($LASTEXITCODE) { throw 'review command failed' }
+& {
+  $ErrorActionPreference = 'Stop'
+  $expected = (Read-Host 'PR B HEAD (40桁)').Trim()
+  if ($expected -notmatch '^[a-fA-F0-9]{40}$') { throw 'HEAD required' }
+  $line = @(Get-Content -LiteralPath '.env' -Encoding UTF8 | Where-Object { $_ -match '^WUV=' })
+  if ($line.Count -ne 1) { throw 'Check WUV' }
+  $uv = $line[0].Substring(4).Trim().Trim('"').Trim("'")
+  if ($uv -match '^/mnt/([a-zA-Z])/(.+)$') { $uv = $Matches[1] + ':\' + $Matches[2].Replace('/','\') }
+  if ($uv -notmatch '^[A-Za-z]:\\.*uv\.exe$' -or !(Test-Path -LiteralPath $uv -PathType Leaf)) { throw 'Windows uv.exe required' }
+  function Read-ExistingPath($prompt) {
+    (Resolve-Path -LiteralPath ((Read-Host $prompt).Trim().Trim('"'))).Path
+  }
+  $root = Read-ExistingPath '撮影ルート'
+  $cal = Read-ExistingPath '右欄校正JSON'
+  $sheet = Read-ExistingPath '61曲候補表JSON'
+  $parent = Read-ExistingPath '作業親フォルダ'
+  if (!(Test-Path -LiteralPath $parent -PathType Container)) { throw 'Directory required' }
+  $base = Join-Path $parent ('PR B 比較 ' + [guid]::NewGuid().ToString('N'))
+  $old = Join-Path $base '旧版'
+  $new = Join-Path $base '新版'
+  $run = Join-Path $base '比較結果'
+  git fetch --no-tags https://github.com/dj-kata/sdvx_helper.git refs/heads/codex/select-review-b
+  if ($LASTEXITCODE) { throw 'fetch failed' }
+  $head = git rev-parse FETCH_HEAD
+  if ($LASTEXITCODE -or $head -ne $expected) { throw 'review HEAD mismatch' }
+  git merge-base --is-ancestor 808c8ca2f8c12f25d7afbf520943b745c0ba7be2 $head
+  if ($LASTEXITCODE) { throw 'main not integrated' }
+  New-Item -ItemType Directory -Path $base | Out-Null
+  git worktree add --detach "$old" 9a7836fc1254d191f93b0b64edf49b751fbdc42e
+  if ($LASTEXITCODE) { throw 'baseline checkout failed' }
+  git worktree add --detach "$new" $head
+  if ($LASTEXITCODE) { throw 'current checkout failed' }
+  $v2 = '75ac319af635217ba3509738169b67b432d8561b168076a732624408888f6c78'
+  $v3 = 'fe1dd343892f43cf2c89e998251a88bba96528a0eb7326f0ace63f611a3dc072'
+  function Assert-Master($path,$hash) {
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) { throw "master mismatch: $path" }
+  }
+  Assert-Master (Join-Path $old 'resources/musiclistv2.sdvxh') $v2
+  Assert-Master (Join-Path $new 'resources/musiclistv2.sdvxh') $v2
+  Assert-Master (Join-Path $new 'resources/musiclistv3.sdvxh') $v3
+  if ((Get-Content -LiteralPath $sheet -Encoding UTF8 -Raw | ConvertFrom-Json).origin_master_sha256 -ne $v2) { throw 'candidate origin mismatch' }
+  Push-Location -LiteralPath $new
+  try {
+    & $uv run --isolated --locked --no-env-file --python 3.12 python -B -m tools.select_compare "$root" "$cal" "$old" "$run" --sheet "$sheet" --require-v3
+    if ($LASTEXITCODE) { throw 'comparison failed' }
+    Write-Host "比較結果: $run"
+    Get-Content -LiteralPath (Join-Path $run 'summary.json') -Encoding UTF8
+  } finally { Pop-Location }
 }
-$v2 = '75ac319af635217ba3509738169b67b432d8561b168076a732624408888f6c78'
-$v3 = 'fe1dd343892f43cf2c89e998251a88bba96528a0eb7326f0ace63f611a3dc072'
-function Assert-Master($path,$expected) {
-  if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) { throw "master mismatch: $path" }
-}
-Assert-Master (Join-Path $old 'resources/musiclistv2.sdvxh') $v2
-Assert-Master '.\resources\musiclistv2.sdvxh' $v2
-Assert-Master '.\resources\musiclistv3.sdvxh' $v3
-Invoke-SelectReviewPython -m tools.select_compare "$root" "$cal" "$old" "$run" --sheet "$sheet" --require-v3
-Get-Content -Encoding UTF8 (Join-Path $run 'summary.json')
-$report = Join-Path $run 'current\proposals.json'
-$work = Join-Path $run 'review'
-$common = @($root,$report,$work,'--calibration',$cal)
-Invoke-SelectReviewPython -m tools.select_review @common
-# 保存後に再開する場合
-Invoke-SelectReviewPython -m tools.select_review @common --resume
 ```
+
+## 結果の確認（ここで一旦停止）
+
+表示された「比較結果」直下を確認します。CSVは直前の段階との差分です。
+
+|段階|内容|確認先|
+|---|---|---|
+|1|旧処理＋旧v2|old/proposals.json|
+|2|旧処理＋現v3|master.csv、master/proposals.json|
+|3|B＋現v3|current.csv、current/proposals.json|
+|4|候補表を未承認で仮取込|manual.csv、summary.json の import / after_import|
+
+想定は1,895曲、7,017撮影、重複を除く7,015曲枠。右欄未照合0と無効撮影の有無を別々に確認します。部分評価の件数は全件の固定目標ではありません。比較だけではGUI台帳を作成しません。本人の比較確認が済むまでGUI承認・登録に進みません。確認後は同じ新版worktree・同じ入力・current/proposals.jsonと新規のreview先で[レビュー手順](select_review.md)へ進みます。
 
 - `old` は旧処理と旧マスタ、`master` は旧処理と現マスタ、`current` は B と現マスタです。
   毎回撮影元・5画像ダイジェスト・metaの集合、校正の指紋一致を検査します。

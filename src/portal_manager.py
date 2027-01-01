@@ -22,6 +22,7 @@ except ImportError:
     _REQUESTS_AVAILABLE = False
 
 from src.classes import difficulty, clear_lamp
+from src.konaste import effective_level, pending, portal_charts
 from src.logger import get_logger
 from src.portal_distribution import (read_runtime_client, runtime_resource_lock,
                                      runtime_resource_required)
@@ -332,11 +333,14 @@ class PortalManager:
             title = music.get('title', '')
             if not title:
                 continue
-            for chart in music.get('charts', []):
+            for chart in portal_charts(music):
                 cdiff = chart.get('difficulty', '')
-                lv    = chart.get('level', 0)
+                try:
+                    lv = int(chart.get('level') or 0)
+                except (TypeError, ValueError):
+                    continue
                 if cdiff not in ('NOV', 'ADV', 'EXH') and lv > 0:
-                    result[(title, lv)] = cdiff
+                    result[(title, effective_level(title, difficulty.maximum, lv))] = cdiff
         return result
 
     def get_tier_map(self) -> dict:
@@ -350,7 +354,7 @@ class PortalManager:
             title = music.get('title', '')
             if not title:
                 continue
-            for chart in music.get('charts', []):
+            for chart in portal_charts(music):
                 cdiff   = chart.get('difficulty', '')
                 s_tier  = str(chart.get('s_tier') or '').removeprefix('Tier ').strip()
                 p_tier  = str(chart.get('p_tier') or '').removeprefix('Tier ').strip()
@@ -371,18 +375,23 @@ class PortalManager:
         Returns:
             (music dict, chart dict) or (None, None)
         """
+        matches = []
         for music in self.master_db:
-            if music.get('title') == title:
-                for chart in music.get('charts', []):
-                    cdiff = chart.get('difficulty', '')
-                    # maximum (MXM枠) は NOV/ADV/EXH 以外の最初の譜面にマッチ
-                    if diff == difficulty.maximum:
-                        if cdiff not in ('NOV', 'ADV', 'EXH'):
-                            return music, chart
-                    else:
-                        if cdiff == str(diff):  # 'NOV', 'ADV', 'EXH'
-                            return music, chart
-        return None, None
+            if music.get('title') != title:
+                continue
+            for chart in portal_charts(music):
+                name = chart.get('difficulty')
+                if not name or name == 'ULT':
+                    continue
+                if diff == difficulty.maximum:
+                    if name in ('NOV', 'ADV', 'EXH'):
+                        continue
+                elif name != str(diff):
+                    continue
+                matches.append((music, chart))
+        if len(matches) != 1 or not matches[0][0].get('music_id'):
+            return None, None
+        return matches[0]
 
     def upload_scores(
         self,
@@ -420,7 +429,7 @@ class PortalManager:
         if upload_all:
             bests = result_database.get_all_best_results()
             candidates = [
-                (b.title, b.difficulty, b.best_score, b.best_exscore, b.best_lamp)
+                (b.title, b.difficulty, b.best_score, b.best_exscore, b.best_lamp, getattr(b, "level", None))
                 for b in bests.values()
                 if b.best_score > 0
             ]
@@ -430,7 +439,7 @@ class PortalManager:
                 logger.info('Portal送信対象の更新リザルトなし、送信スキップ')
                 return None
             candidates = [
-                (r.title, r.difficulty, r.score, r.exscore, r.lamp)
+                (r.title, r.difficulty, r.score, r.exscore, r.lamp, getattr(r, "level", None))
                 for r in results
                 if r.score is not None and r.lamp is not None
             ]
@@ -445,7 +454,7 @@ class PortalManager:
                 logger.info('今日のリザルトなし、送信スキップ')
                 return None
             candidates = [
-                (r.title, r.difficulty, r.score, r.exscore, r.lamp)
+                (r.title, r.difficulty, r.score, r.exscore, r.lamp, getattr(r, "level", None))
                 for r in today
                 if r.score is not None and r.lamp is not None
             ]
@@ -467,13 +476,23 @@ class PortalManager:
         cnt_ok = 0
         cnt_ng = 0
         song_database = getattr(result_database, 'song_database', None)
-        for title, diff, score, exscore, lamp in candidates:
+        for title, diff, score, exscore, lamp, level in candidates:
             canonical_title = title
             if song_database is not None and hasattr(song_database, 'convert_v1_title'):
                 canonical_title = song_database.convert_v1_title(title)
 
             music, chart = self._find_chart(canonical_title, diff)
-            if chart is None:
+            # Do not infer GRV from an unknown legacy observation. Allow a
+            # known revision on either side of the local/Portal comparison.
+            local_level = effective_level(canonical_title, diff, level)
+            try:
+                remote_level = int(chart.get('level') or 0) if chart else None
+            except (TypeError, ValueError):
+                cnt_ng += 1
+                continue
+            if (chart is None or pending(canonical_title, diff, level)
+                    or (local_level and remote_level and local_level !=
+                        effective_level(canonical_title, diff, remote_level))):
                 cnt_ng += 1
                 logger.debug(f'portal DBで未発見: {title} / {diff}')
                 continue

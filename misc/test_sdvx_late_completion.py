@@ -255,7 +255,7 @@ def save_via_app(e, *, enabled):
     mode=row.detect_mode
     with (TemporaryDirectory() as tmp, chdir(tmp),
           patch("src.result_database.datetime",NS(datetime=FixedDatetime)),
-          patch("src.songinfo._MUSICLIST_V2_PATH",ROOT/"resources/musiclistv2.sdvxh")):
+          patch("src.songinfo._MUSICLIST_V3_PATH",ROOT/"resources/musiclistv3.sdvxh")):
         db=ResultDatabase()
         try:
             db.ws_server=Mock()

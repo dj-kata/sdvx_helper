@@ -28,6 +28,7 @@ from src.funcs import (
     convert_lamp,
     convert_difficulty,
 )
+from src.konaste import EVERLASTING, GRV, ULT, ambiguous_append, pending
 from src.result import OneResult, OneBestData, personal_result_from_row
 from src.volforce import calc_total_vf, calc_vf, VF_TOP_N
 from src.songinfo import SongDatabase
@@ -50,8 +51,8 @@ _LOCAL_APPEND_DIFF_OVERRIDES = {
     # musiclistv2 は4th枠を1つしか持てないため、Everlasting Message は
     # ULT(Lv20)で上書きされた状態になりうる。portalマスタ取得前でも
     # PC版のGRVだけを自己べ/VF集計に残す。
-    ("Everlasting Message", 19): "GRV",
-    ("Everlasting Message", 20): "ULT",
+    (EVERLASTING, GRV): "GRV",
+    (EVERLASTING, ULT): "ULT",
 }
 
 
@@ -99,7 +100,6 @@ class ResultDatabase:
         self._display_bests_cache_signature = None
         self._append_diff_map_cache_signature = None
         self._append_diff_map_cache: dict[tuple[str, int], str] = {}
-        self._append_diff_norm_map_cache: dict[tuple[str, int], str] = {}
         self._results_revision = 0
         self._results_by_chart: Dict[str, List[OneResult]] = {}
 
@@ -600,7 +600,7 @@ class ResultDatabase:
                 return False
 
         # レベル情報が欠損している場合はSongDatabaseから補完
-        if result.level is None:
+        if result.level is None and not pending(result.title, result.difficulty, result.level):
             info = self.song_database.get_song_info(result.title)
             if info:
                 result.level = info.get_level(result.difficulty)
@@ -885,26 +885,22 @@ class ResultDatabase:
             return False
         info = self.song_database.get_song_info(result.title)
         master_level = info.get_level(result.difficulty) if info else None
-        cdiff = self._get_append_cdiff(result.title, result.level)
+        if pending(result.title, result.difficulty, result.level):
+            return False
+        cdiff = self._get_append_cdiff(result.title, result.difficulty, result.chart_level)
         if cdiff:
             if cdiff in _NON_PC_APPEND_DIFFS:
                 return False
             return True
-        if master_level and (result.level is None or result.level == master_level):
+        if master_level and result.chart_level in (None, master_level):
             return True
         return False
 
-    def _get_append_cdiff(self, title: str, level: int | None) -> str | None:
-        """portalマスタから4th枠の実難易度名を返す。"""
-        if not title or not level or self.portal_manager is None:
-            return _LOCAL_APPEND_DIFF_OVERRIDES.get((title, level))
-        diff_map = self._get_append_diff_map()
-        cdiff = diff_map.get((title, level))
-        if cdiff is not None:
-            return cdiff
-        return self._append_diff_norm_map_cache.get(
-            (title.strip().lower(), level)
-        ) or _LOCAL_APPEND_DIFF_OVERRIDES.get((title, level))
+    def _get_append_cdiff(self, title, diff, level):
+        if diff != difficulty.maximum or not title or not level:
+            return None
+        return (_LOCAL_APPEND_DIFF_OVERRIDES.get((title, level))
+                or self._get_append_diff_map().get((title, level)))
 
     def _get_append_diff_map(self) -> dict[tuple[str, int], str]:
         """portalの4th難易度マップをマスタ更新単位でキャッシュして返す。"""
@@ -918,10 +914,6 @@ class ResultDatabase:
                 self._append_diff_map_cache = self.portal_manager.get_4th_diff_map()
             except Exception:
                 self._append_diff_map_cache = {}
-        self._append_diff_norm_map_cache = {
-            (title.strip().lower(), level): cdiff
-            for (title, level), cdiff in self._append_diff_map_cache.items()
-        }
         self._append_diff_map_cache_signature = signature
         return self._append_diff_map_cache
 
@@ -935,7 +927,8 @@ class ResultDatabase:
         return id(master_db), len(master_db)
 
     def _best_cache_signature(self, include_unlisted: bool) -> tuple:
-        return (self._results_revision, self._portal_signature(), include_unlisted)
+        return (self._results_revision, self._portal_signature(), include_unlisted,
+                getattr(self.song_database, "revision", None))
 
     def save(self):
         """全リザルトを保存（SQLite化後は逐次保存のため、互換性のために維持）。"""
@@ -1037,14 +1030,14 @@ class ResultDatabase:
         results = []
         for row in reader:
             if is_arcade:
-                title = row.get("楽曲名", "").strip()
+                title = row.get("楽曲名", "")
                 diff_str = row.get("難易度", "").strip()
                 lv_str = row.get("楽曲レベル", "").strip()
                 score_str = row.get("ハイスコア", "").strip()
                 lamp_str = row.get("クリアランク", "").strip()
                 exscore_str = row.get("EXスコア", "").strip()
             else:
-                title = row.get("title", "").strip()
+                title = row.get("title", "")
                 diff_str = row.get("difficulty", "").strip()
                 lv_str = row.get("Lv", "").strip()
                 score_str = row.get("score", "").strip()
@@ -1069,6 +1062,8 @@ class ResultDatabase:
                 lv = int(float(lv_str)) if lv_str else None
             except ValueError:
                 lv = None
+            if ambiguous_append(title, diff_str.upper(), lv):
+                continue
             if lv is None:
                 info = self.song_database.get_song_info(title)
                 if info:
@@ -1278,19 +1273,16 @@ class ResultDatabase:
             if key not in bests:
                 bests[key] = OneBestData()
 
-                # level を musiclist から補完（result に level がない場合）
-                if result.level is None and is_master_chart:
-                    info = self.song_database.get_song_info(result.title)
-                    if info:
-                        result.level = info.get_level(result.difficulty)
-
             bests[key].is_unlisted_chart = (
                 bests[key].is_unlisted_chart or not is_master_chart
             )
-            cdiff = self._get_append_cdiff(result.title, result.level)
-            if cdiff:
-                bests[key].display_difficulty = cdiff
-            bests[key].update(result)
+            best = bests[key]
+            best.update(result)
+            if not best.level and is_master_chart:
+                info = self.song_database.get_song_info(result.title)
+                if info:
+                    best.level = info.get_level(result.difficulty) or 0
+            best.display_difficulty = self._get_append_cdiff(result.title, result.difficulty, best.level)
 
         return bests
 
@@ -1318,7 +1310,8 @@ class ResultDatabase:
     def get_cursong_data(self, title: str, diff: difficulty) -> dict:
         """現在の曲のプレー履歴をWebSocket送信用の辞書で返す。"""
         results = self.search(title=title, diff=diff)
-        target = [r for r in results if detect_mode.is_result(r.detect_mode)]
+        target = [r for r in results if detect_mode.is_result(r.detect_mode)
+                  and not pending(r.title, r.difficulty, r.level)]
 
         best_score, best_ex, best_lamp = self.get_best(title=title, diff=diff)
         info = self.song_database.get_song_info(title)
@@ -1327,34 +1320,13 @@ class ResultDatabase:
         level = (
             info.get_level(diff) if info else (best_data.level if best_data else None)
         )
-        display_diff_name = diff_name
+        display_diff_name = self._get_append_cdiff(title, diff, level) or diff_name
         grade_s_tier = ""
         puc_tier = ""
         if self.portal_manager:
             try:
-                if diff == difficulty.maximum and level:
-                    normalized_title = title.strip().lower()
-                    for (
-                        map_title,
-                        map_lv,
-                    ), cdiff in self.portal_manager.get_4th_diff_map().items():
-                        if (
-                            map_lv == level
-                            and map_title.strip().lower() == normalized_title
-                        ):
-                            display_diff_name = cdiff
-                            break
                 tier_map = self.portal_manager.get_tier_map()
                 grade_s_tier, puc_tier = tier_map.get((title, diff), ("", ""))
-                if not grade_s_tier and not puc_tier:
-                    normalized_title = title.strip().lower()
-                    for (map_title, map_diff), tiers in tier_map.items():
-                        if (
-                            map_diff == diff
-                            and map_title.strip().lower() == normalized_title
-                        ):
-                            grade_s_tier, puc_tier = tiers
-                            break
             except Exception:
                 logger.debug(f"tier map取得失敗:\n{traceback.format_exc()}")
         best_vf = best_data.vf if best_data else 0
@@ -1551,14 +1523,16 @@ class ResultDatabase:
 
     def _serialize_mobile_result(self, result: OneResult) -> dict:
         info = self.song_database.get_song_info(result.title)
-        level = info.get_level(result.difficulty) if info else result.level
+        level = result.chart_level
+        if level is None and info and not pending(result.title, result.difficulty, level):
+            level = info.get_level(result.difficulty)
         chart_id = result.chart_id
         return {
             "id": getattr(result, "id", None),
             "chart_id": chart_id,
             "title": result.title,
             "difficulty": get_chart_name(result.difficulty),
-            "display_difficulty": self._get_append_cdiff(result.title, result.level)
+            "display_difficulty": self._get_append_cdiff(result.title, result.difficulty, level)
             or get_chart_name(result.difficulty),
             "lv": level or result.level or "",
             "score": result.score,
@@ -1912,11 +1886,11 @@ class ResultDatabase:
         results = [
             r
             for r in self.search(chart_id=chart_id)
-            if detect_mode.is_result(r.detect_mode)
+            if detect_mode.is_result(r.detect_mode) and not pending(r.title, r.difficulty, r.level)
         ]
         best = None
         for b in self.get_all_best_results(include_unlisted=True).values():
-            if b.chart_id == chart_id:
+            if b.chart_id == chart_id and not pending(b.title, b.difficulty, b.level):
                 best = b
                 break
         if best is None and not results:
@@ -2006,7 +1980,9 @@ class ResultDatabase:
         items = []
         for r in today:
             info = self.song_database.get_song_info(r.title)
-            lv = info.get_level(r.difficulty) if info else r.level
+            lv = r.chart_level
+            if lv is None and info and not pending(r.title, r.difficulty, lv):
+                lv = info.get_level(r.difficulty)
             jacket_path = self._jacket_path(r.chart_id)
             jacket_version = self._jacket_version(jacket_path)
             max_exscore = self._get_max_exscore(r.title, r.difficulty)
@@ -2056,12 +2032,6 @@ class ResultDatabase:
         ranking = self.get_vf_ranking()
         total_vf = calc_total_vf([b.vf for b in self.get_all_best_results().values()])
 
-        # 難易度名 (INF/GRV/...) 解決用 (正規化タイトル -> Lv -> cdiff)
-        norm_diff_map = {}
-        if self.portal_manager:
-            for (title, lv), cdiff in self.portal_manager.get_4th_diff_map().items():
-                norm_diff_map[(title.strip().lower(), lv)] = cdiff
-
         from src.summary_generator import _LAMP_FILE
 
         items = []
@@ -2069,7 +2039,7 @@ class ResultDatabase:
             # difficulty.maximum の場合のみ、マスタから個別名称を引く
             cdiff = None
             if b.difficulty == difficulty.maximum:
-                cdiff = norm_diff_map.get((b.title.strip().lower(), b.level))
+                cdiff = self._get_append_cdiff(b.title, b.difficulty, b.level)
 
             items.append(
                 {

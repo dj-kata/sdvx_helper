@@ -27,7 +27,7 @@ class SelectComparison(unittest.TestCase):
         self.master = base / "master"
         self.addon = base / "addon.json"
         self.log = base / "log"
-        self.enterContext(patch.object(songinfo, "_MUSICLIST_V2_PATH", self.master))
+        self.enterContext(patch.object(songinfo, "_MUSICLIST_V3_PATH", self.master))
         self.enterContext(
             patch.dict(
                 os.environ,
