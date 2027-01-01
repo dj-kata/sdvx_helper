@@ -20,7 +20,7 @@ from tools import select_collection_capture as cap
 from tools.select_collection_capture import (
     Catalog, Detector, Stable, TIMEOUT_MS, apply_region, load_calibration,
 )
-from tools.select_collection_route import Halt, SLOTS, guard, scan
+from tools.select_collection_route import Halt, SLOTS, StartReleased, guard, scan
 from tools.select_collection_transition import View, movement
 
 
@@ -399,23 +399,24 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         while True:
             guard(not win.pressed(win.F9), "F9 stop")
             sample = source.poll()
-            pressed = win.pressed(win.F8)
+            valid = False
             if _sender_fresh(sample, clock()) and sample.generation is not None:
                 norm, geometry = detector.normalize(apply_region(sample.image, region))
-                if norm is not None and View(norm).slot is not None:
-                    if ready and pressed and not held:
-                        win.arm()
-                        last = sample
-                        break
-                    if not ready:
-                        log("[READY] F8")
-                    ready = True
+                valid = norm is not None and View(norm).slot is not None
+            # Sample after decoding so a short press need not span normalization.
+            pressed = win.pressed(win.F8)
+            if valid and ready and pressed and not held:
+                try:
+                    win.arm()
+                except StartReleased:
+                    log("[READY] F8 released before arming; press again")
                 else:
-                    ready = False
-            else:
-                ready = False
-            held = pressed
-            sleep(.05)
+                    last = sample
+                    break
+            if valid and not ready:
+                log("[READY] F8")
+            ready, held = valid, pressed
+            sleep(.005 if ready else .05)
         while win.pressed(win.F8):
             win.check()
             sleep(.01)

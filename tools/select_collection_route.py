@@ -21,6 +21,10 @@ class Halt(RuntimeError):
     """A stopped traversal; manual inspection/repositioning is required."""
 
 
+class StartReleased(Halt):
+    """F8 was released before arming could begin."""
+
+
 def guard(condition, reason):
     if not condition:
         raise Halt(reason)
@@ -126,7 +130,8 @@ class Win:
 
     def arm(self):
         guard(self.target is None, "already armed; restart explicitly")
-        guard(self.pressed(self.F8), "explicit F8 press required")
+        if not self.pressed(self.F8):
+            raise StartReleased("explicit F8 press required")
         pair = self.foreground()
         guard(pair is not None, "no foreground game window")
         image_path = self.process_path(pair)

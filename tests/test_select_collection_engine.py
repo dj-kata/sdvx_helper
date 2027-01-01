@@ -89,6 +89,45 @@ class Engine(unittest.TestCase):
     def meta(self):
         return [json.loads((path / "meta.json").read_text()) for path in self.cat.paths]
 
+    def short_start(self, retry=False, race=False):
+        from tests.test_select_collection_route import WindowsKeyContract
+
+        win = WindowsKeyContract.fake()
+        win.disarm()
+        game = Game()
+        first = True
+
+        def pressed(key):
+            nonlocal first
+            if key == win.F9:
+                return game.now >= 1.0
+            if key != win.F8:
+                return False
+            if race and game.now == .1 and first:
+                first = False
+                return True  # Released before Win.arm checks again.
+            return (not race or retry) and .213 <= game.now < .243
+
+        win.pressed = pressed
+        recorder = Recorder(self.cat, "down", "spout", log=self.log.append)
+        run_auto(game, self.detector, recorder, win, mode="down", count=1,
+                 clock=lambda: game.now, sleep=game.sleep, log=self.log.append)
+        win.u.SendInput.assert_not_called()
+        self.assertGreaterEqual(game.now, .643)
+        self.assertEqual(len(self.cat.paths), 1)
+
+    def test_30ms_f8_between_old_polls_starts_once(self):
+        self.short_start()
+
+    def test_f8_release_race_returns_to_ready(self):
+        self.short_start(race=True, retry=True)
+        self.assertEqual(sum(line.startswith("[READY]") for line in self.log), 2)
+
+    def test_release_race_alone_cannot_arm(self):
+        with self.assertRaisesRegex(Halt, "F9 stop"):
+            self.short_start(race=True)
+        self.assertFalse(self.cat.paths)
+
     def test_shortest_paths(self):
         for size, routes in [(3, ["012", "1012", "210"]), (4, ["0123", "10123", "23210", "3210"])]:
             for slot, route in enumerate(routes):
