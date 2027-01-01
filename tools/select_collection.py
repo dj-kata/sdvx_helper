@@ -456,11 +456,17 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             monitor.stage = "pre_input"
         deadline = clock() + .35
         while True:
+            previous = last
             current = read()
-            if current is not None and (newer_than is None or last.at > newer_than):
+            if newer_than is not None:
+                guard(clock() < deadline, "no fresh pre-input frame")
+                if last is not previous:
+                    guard(current is not None, "selection changed before input")
+                    unchanged(view, current)
+                    if last.at > newer_than:
+                        return current
+            elif current is not None:
                 break
-            if newer_than is not None and last.at > newer_than:
-                raise Halt("selection changed before input")
             guard(clock() < deadline, "no fresh pre-input frame")
             sleep(.005)
         return unchanged(view, current)

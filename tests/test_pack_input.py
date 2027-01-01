@@ -40,7 +40,7 @@ class InputTests(unittest.TestCase):
             self.path.write_bytes(body)
             with patch.object(pack.sys, "frozen", True, create=True), patch.object(
                     pack.sys, "executable", str(self.home / "PackCollector.exe")), patch.object(
-                    pack, "live") as live, redirect_stdout(StringIO()) as out:
+                    pack, "live") as live, patch("builtins.input", return_value=""), redirect_stdout(StringIO()) as out:
                 self.assertEqual(pack.main([]), 1)
                 live.assert_not_called()
                 self.assertIn("10～80", out.getvalue())
@@ -87,6 +87,8 @@ class InputTests(unittest.TestCase):
                 game.slot = 2
 
         def read():
+            if case == "down_late" and game.keys and game.keys[-1] == "DOWN" and game.now-times[-1] < 1.15:
+                return replace(poll(), image=game.cache[game.song-1, 0 if game.song == 2 else 3])
             if case == "late" and len(times) == 3 and game.now-times[-1] >= 1.15:
                 game.slot = 3
             sample = poll()
@@ -157,6 +159,10 @@ class InputTests(unittest.TestCase):
         reason, keys, f, root, _ = self.play("repeat")
         self.assertEqual((reason, keys, f["unexpected_slot_frames"]), ("selection", ["RIGHT"], 1))
         self.assertFalse(list(root.glob("levels_*.png")))
+
+    def test_down_deadline(self):
+        self.assertEqual(self.play("down_late", limit=1000)[:2], ("timeout", ["RIGHT"]*3 + ["DOWN"]))
+        self.assertEqual(self.play("down_late", limit=2000)[0], "boundary")
 
     def test_recognition(self):
         reason, keys, f, root, _ = self.play("level")

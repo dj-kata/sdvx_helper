@@ -223,10 +223,9 @@ class Monitor:
         self.blank_count = 0
 
     def observe(self, at, valid):
-        if not valid:
-            self.trace.latest = None
         self.last_at = at
         if not valid:
+            self.trace.latest = None
             self.reset_blank()
             self.failures += 1
             if self.loss is None:
@@ -542,6 +541,8 @@ def main(argv=None):
         print(f"PackCollector.ini {line} を確認してください。入力せず停止。UTF-8、重複不可。"
               "[Input] KeyHoldMs 10～80、PreInputDelayMs 0～500、"
               "[Capture] TransitionTimeoutMs 1000～5000（整数ms）")
+        if not args.self_test and not args.check_calibration:
+            finish(None, Monitor())
         return 1
     print(f"動作設定（{settings.config_source}）：キー押下時間 {settings.key_hold_ms} ms / "
           f"送信前の追加待機 {settings.pre_input_delay_ms} ms / "
