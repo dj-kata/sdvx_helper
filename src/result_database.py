@@ -28,7 +28,7 @@ from src.funcs import (
     convert_lamp,
     convert_difficulty,
 )
-from src.konaste import EVERLASTING, GRV, ULT, pending
+from src.konaste import EVERLASTING, GRV, ULT, ambiguous_append, pending
 from src.result import OneResult, OneBestData, personal_result_from_row
 from src.volforce import calc_total_vf, calc_vf, VF_TOP_N
 from src.songinfo import SongDatabase
@@ -1030,14 +1030,14 @@ class ResultDatabase:
         results = []
         for row in reader:
             if is_arcade:
-                title = row.get("楽曲名", "").strip()
+                title = row.get("楽曲名", "")
                 diff_str = row.get("難易度", "").strip()
                 lv_str = row.get("楽曲レベル", "").strip()
                 score_str = row.get("ハイスコア", "").strip()
                 lamp_str = row.get("クリアランク", "").strip()
                 exscore_str = row.get("EXスコア", "").strip()
             else:
-                title = row.get("title", "").strip()
+                title = row.get("title", "")
                 diff_str = row.get("difficulty", "").strip()
                 lv_str = row.get("Lv", "").strip()
                 score_str = row.get("score", "").strip()
@@ -1062,6 +1062,8 @@ class ResultDatabase:
                 lv = int(float(lv_str)) if lv_str else None
             except ValueError:
                 lv = None
+            if ambiguous_append(title, diff_str.upper(), lv):
+                continue
             if lv is None:
                 info = self.song_database.get_song_info(title)
                 if info:

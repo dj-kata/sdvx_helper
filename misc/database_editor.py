@@ -496,7 +496,7 @@ class SongEditPanel(QGroupBox):
 
         old_title = self._title
         new_title = self.title_edit.text()
-        if not new_title:
+        if not new_title.strip():
             QMessageBox.warning(self, "保存できません", "曲名は空にできません。")
             return
         if new_title != old_title and new_title in self._data.get("titles", {}):
@@ -1033,7 +1033,11 @@ class MainWindow(QMainWindow):
                 else:
                     dst.pop(title, None)
         for lv in GRADE_LEVELS:
-            set_grade_value(v2, lv, title, grade_value(v1, lv, title) == "1")
+            grade = grade_value(v1, lv, title)
+            if grade:
+                v2.setdefault(f"gradeS_lv{lv}", {})[title] = grade
+            else:
+                v2.get(f"gradeS_lv{lv}", {}).pop(title, None)
 
         self._mark_dirty("v2")
         self.filter_panel.rb_v2.setChecked(True)

@@ -31,6 +31,15 @@ def pending(title, diff, level):
     return is_everlasting_append(title, diff) and level != GRV
 
 
+def ambiguous_append(title, name, level=None):
+    """Rival imports collapse chart names, so reject ambiguous rows first."""
+    if title != EVERLASTING or name in ("NOV", "ADV", "EXH", "NOVICE", "ADVANCED", "EXHAUST"):
+        return False
+    if name == "ULT":
+        return True
+    return level != GRV if level else name not in ("GRV", "GRAVITY")
+
+
 def effective_level(title, diff, level):
     revision = REVISIONS.get((title, diff))
     if revision and level in (None, revision[0]):

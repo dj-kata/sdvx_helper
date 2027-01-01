@@ -34,8 +34,9 @@ def read_score_csv(path: str) -> tuple[list[OneResult], int, bool]:
     results = []
     skipped = 0
     for row in reader:
-        title, chart, lamp_text, score_text, level_text, ex_text = (
-            (row.get(field) or "").strip() for field in fields
+        title = row.get(fields[0]) or ""
+        chart, lamp_text, score_text, level_text, ex_text = (
+            (row.get(field) or "").strip() for field in fields[1:]
         )
         chart_type = convert_difficulty(chart)
         lamp = convert_lamp(lamp_text.upper())
@@ -47,7 +48,7 @@ def read_score_csv(path: str) -> tuple[list[OneResult], int, bool]:
             skipped += 1
             continue
         if (
-            not title or chart_type is None or lamp == clear_lamp.noplay
+            not title.strip() or chart_type is None or lamp == clear_lamp.noplay
             or not 0 <= score <= 10_000_000
             or (level is not None and not 1 <= level <= 20)
             or (exscore is not None and exscore < 0)

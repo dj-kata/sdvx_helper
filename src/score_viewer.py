@@ -26,6 +26,7 @@ from PySide6.QtCore import Qt, QByteArray, QObject, QThread, Slot, QTimer, QUrl
 from PySide6.QtGui import QColor, QBrush, QPainter, QDesktopServices
 
 from src.result import OneBestData, OneResult
+from src.konaste import pending
 from src.result_database import BatchRecoveryError, ResultDatabase
 from src.rival_data import RivalManager, RivalScoreEntry
 from src.classes import difficulty, clear_lamp, detect_mode
@@ -1045,7 +1046,9 @@ class ScoreViewer(QMainWindow):
                 diff_enum = convert_difficulty(diff_item.text())
                 if diff_enum != difficulty.maximum:
                     continue  # NOV/ADV/EXH は変わらない
-                new_label = self._4th_diff_map.get(title_item.text(), 'MXM')
+                level_item = self._score_table.item(row, self._COL_LV)
+                level = level_item.data(Qt.UserRole) if level_item else None
+                new_label = self._4th_diff_map.get((title_item.text(), level), diff_item.text())
                 diff_item.setText(new_label)
         finally:
             self._score_table.setSortingEnabled(True)
@@ -1346,6 +1349,9 @@ class ScoreViewer(QMainWindow):
                 )
                 return
 
+            if pending(title, diff_enum, self._selected_level):
+                self._portal_label.setText("譜面未確定のためGRV送信履歴を表示しません")
+                return
             self._displayed_history = self.portal_manager._get_mng()
             entries = self.portal_manager.get_uploaded_scores(title, diff_enum)
             diff_str = str(diff_enum) if diff_enum else ''

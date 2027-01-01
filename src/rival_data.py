@@ -19,6 +19,7 @@ from typing import Callable, Dict, List, Tuple, Optional
 
 from PySide6.QtCore import QObject, QThread, Signal, Qt
 
+from src.konaste import ambiguous_append
 from src.classes import clear_lamp
 from src.funcs import convert_lamp, convert_difficulty
 from src.logger import get_logger
@@ -35,7 +36,7 @@ _TITLE_SPACE_TRANSLATION = str.maketrans({
 
 def _normalize_title(title: str) -> str:
     """CSVなど外部データ由来の曲名をDB照合用に軽く正規化する。"""
-    return title.translate(_TITLE_SPACE_TRANSLATION).strip()
+    return title.translate(_TITLE_SPACE_TRANSLATION)
 
 
 def _normalize_header(header: str) -> str:
@@ -285,7 +286,7 @@ class RivalFetchWorker(QThread):
 
         def _get(row: dict, *keys: str) -> str:
             for k in keys:
-                v = row.get(header_map.get(_normalize_header(k), ''), '').strip()
+                v = row.get(header_map.get(_normalize_header(k), ''), '')
                 if v:
                     return v
             return ''
@@ -297,6 +298,9 @@ class RivalFetchWorker(QThread):
             lamp_s   = _get(row, 'lamp', 'clear_lamp', 'clear', 'クリアランク', 'クリア')
             ex_s     = _get(row, 'exscore', 'ex_score', 'ex-score', 'ex score', 'exスコア')
 
+            level = _parse_positive_int(_get(row, 'lv', 'level', '楽曲レベル'))
+            if ambiguous_append(title, diff_raw, level):
+                continue
             if not title or not score_s:
                 continue
             score = _parse_positive_int(score_s)
@@ -338,6 +342,8 @@ class RivalFetchWorker(QThread):
                 title    = _normalize_title(s.get('title', ''))
                 diff_raw = s.get('difficulty', '').upper()
                 score    = s.get('score', 0)
+                if ambiguous_append(title, diff_raw):
+                    continue
                 if not title or not diff_raw:
                     continue
                 # INF/GRV/HVN/VVD/XCD(EXD) はすべて "MXM" に正規化してキーを統一

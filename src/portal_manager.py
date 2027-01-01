@@ -335,9 +335,12 @@ class PortalManager:
                 continue
             for chart in portal_charts(music):
                 cdiff = chart.get('difficulty', '')
-                lv    = chart.get('level', 0)
+                try:
+                    lv = int(chart.get('level') or 0)
+                except (TypeError, ValueError):
+                    continue
                 if cdiff not in ('NOV', 'ADV', 'EXH') and lv > 0:
-                    result[(title, lv)] = cdiff
+                    result[(title, effective_level(title, difficulty.maximum, lv))] = cdiff
         return result
 
     def get_tier_map(self) -> dict:
@@ -482,7 +485,11 @@ class PortalManager:
             # Do not infer GRV from an unknown legacy observation. Allow a
             # known revision on either side of the local/Portal comparison.
             local_level = effective_level(canonical_title, diff, level)
-            remote_level = chart.get('level') if chart else None
+            try:
+                remote_level = int(chart.get('level') or 0) if chart else None
+            except (TypeError, ValueError):
+                cnt_ng += 1
+                continue
             if (chart is None or pending(canonical_title, diff, level)
                     or (local_level and remote_level and local_level !=
                         effective_level(canonical_title, diff, remote_level))):
