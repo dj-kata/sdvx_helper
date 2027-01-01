@@ -61,7 +61,7 @@ class ReadyDetector(cap.Detector):
     def __init__(self, calibration, log):
         super().__init__(calibration)
         self.log = log
-        self.size = None
+        self.size = self.geometry = None
 
     def normalize(self, image):
         if image.size != self.size:
@@ -71,8 +71,36 @@ class ReadyDetector(cap.Detector):
         if norm is not None:
             ob = cap.classify(norm, self.calibration, geometry, automatic=True)
             if ob.kind == "song":
+                self.geometry = geometry
                 return norm, geometry
         return None, None
+
+
+class GuardedFeed:
+    """Once armed, do not silently wait through a black or non-selection frame."""
+    def __init__(self, source, detector, win):
+        self.source, self.detector, self.win = source, detector, win
+        self.last = None
+
+    @property
+    def poll_reason(self):
+        return getattr(self.source, "poll_reason", None)
+
+    @property
+    def poll_generation(self):
+        return getattr(self.source, "poll_generation", None)
+
+    def poll(self):
+        sample = self.source.poll()
+        if sample is not None and self.win.target is not None:
+            key = sample.generation, sample.sequence
+            if self.last != key:
+                geometry = self.detector.geometry
+                guard(geometry and sample.image.size == geometry[0], "capture geometry changed")
+                norm = cap.normalized_rgb(cap.oriented_pixels(sample.image, geometry[2]), geometry)
+                guard(cap._ui_gate(norm), "selection screen lost")
+                self.last = key
+        return sample
 
 
 class PackWin(Win):
@@ -80,6 +108,8 @@ class PackWin(Win):
     stopped = None
 
     def watch_once(self):
+        if self.stopped:
+            return
         if self.pressed(self.F9):
             self.stopped = "F9 stop"
         target = self.target
@@ -113,6 +143,7 @@ REASONS = {
     "limit": "安全上限に達しました。フォルダの終端は未確認です",
     "f9": "F9による手動停止",
     "focus": "ゲームが前面にないか、対象ウィンドウが変わりました",
+    "screen": "選曲画面を確認できなくなりました",
     "lost": "映像の停止・切断・変化を検出しました",
     "timeout": "時間内に次の選曲状態を確認できませんでした",
     "selection": "入力前に選択状態が変化しました",
@@ -128,7 +159,7 @@ def stop_code(exc):
     if not isinstance(exc, Halt):
         return "error"
     message = str(exc)
-    for key, code in (("F9", "f9"), ("focus", "focus"), ("foreground", "focus"),
+    for key, code in (("selection screen lost", "screen"), ("F9", "f9"), ("focus", "focus"), ("foreground", "focus"),
                       ("sender", "lost"), ("Spout", "lost"), ("frame", "lost"),
                       ("geometry", "lost"), ("acquisition", "lost"),
                       ("timeout", "timeout"), ("selection changed", "selection")):
@@ -169,7 +200,7 @@ def live(root, cal, commit):
         recorder = PackRecorder(catalog, log=lambda msg: None)
         source = all_mode.SpoutSource("Spout_OBS_Filter", catalog.root / "receiver-logs")
         try:
-            reason = collect(source, detector, recorder, win)
+            reason = collect(GuardedFeed(source, detector, win), detector, recorder, win)
         finally:
             try:
                 source.close()

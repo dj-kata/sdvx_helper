@@ -43,6 +43,10 @@ class _Sender(Simulation):
             return self.case == "f9" and bool(self.keys)
         return key == self.F8 and .1 <= self.now < .6
 
+    @property
+    def target(self):
+        return 1 if self.armed else None
+
     def watch(self, done):
         # F9 is injected synchronously in check(), not via a real keyboard.
         done.wait()
@@ -59,7 +63,7 @@ class _Sender(Simulation):
 
 
 def _exercise(root, assets, case):
-    from tools.pack_collector import PackRecorder, ReadyDetector, collect
+    from tools.pack_collector import GuardedFeed, PackRecorder, ReadyDetector, collect
 
     root.mkdir()
     calibration = assets / "calibration.json"
@@ -69,7 +73,8 @@ def _exercise(root, assets, case):
         recorder = PackRecorder(catalog, log=lambda _: None)
         # Never display the real F8 prompt for simulated input.
         with redirect_stdout(StringIO()):
-            result = collect(game, detector, recorder, game, clock=lambda: game.now, sleep=game.sleep)
+            result = collect(GuardedFeed(game, detector, game), detector, recorder, game,
+                             clock=lambda: game.now, sleep=game.sleep)
         _expect(result == case, "collector stop code")
         _expect(not game.armed, "disarm")
         if case == "boundary":

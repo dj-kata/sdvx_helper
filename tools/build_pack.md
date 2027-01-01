@@ -23,3 +23,23 @@ Get-FileHash "D:\作業\PackCollector-ready.zip" -Algorithm SHA256
 - ハッシュを確認したベース内の exe を実行するので、不明な ZIP、無関係な PR 成果物や未確認版は使わない。依存取得後の処理はローカルのみ。新しい ZIP 名を使う。
 - 検証済みのラベルと RGB 画素のみで `PackCollector/calibration/right.json` と `refs/<SHA256>.png` を再構築する。写真の画素そのものは残る。元ファイル名や PNG メタデータは引き継がない。参照画素の一致・生成後の識別子（Profile ID）を確認し、提出物との照合用に梱包版の校正も依頼者が保管する。
 - 生成 ZIP を展開した exe の `--check-calibration` が成功した場合だけ出力する。最終 SHA-256 を隣の `.sha256` と照合し、別フォルダで既知パックの実機試験を行う。曲数、全枠、フォルダ停止、画質、F9・フォーカス喪失、提出 ZIP の再読込を照合後、許可された協力者 1 名でまず小規模に試験。公開リリースはしない。
+
+## 入力方式・検証範囲
+
+- 基準 9a7836f と同じ All。新規フレーム通知・取得順・同一送信元世代・前面の sv6c.exe・F8解放を確認する。別画面や黒画面と判断した場合は停止。F9・前面喪失は画像処理中も別スレッドで監視するが、瞬間的な切替や OS 入力送信との競合は完全には防げない。送信元名だけで映像とゲームの同一性は証明できない。OBS でゲーム単体の映像を確認してから操作する。
+- OBS なしの候補は [Windows Graphics Capture の HWND 指定](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow)。静止画の反復取得だけでは新規フレームを保証できない。実機でウィンドウ再生成、単調なフレーム時刻、DPI、回転、黒画面・凍結・遮蔽、F9・前面喪失を送信なしで評価するまで不採用。デスクトップ取得への切替なし。
+- All は400 ms以降に評価し、低画質の場合は900 msまで待つ。上限は既存の10,000曲。境界、上限、手動停止を区別する。入力前の level2 / lamp 変化判定もそのまま。既知の誤停止を含めて実機確認し、停止を回避するために確認を省略しない。
+- 通常のスコア・ランプ領域は提出範囲外。ジャケット内の BEST 表示は原画像の一部で保持。切り抜き内の重ね表示は自動除去できない。名前・成績・通知等の映り込みがあれば送らない。手渡しのみで、提出 ZIP は暗号化も署名もされていない。
+
+## 受領（ソースのルート、Windows 版 uv）
+
+展開先・提案先はリポジトリ外の既存フォルダ配下で、それぞれ未使用の名前を指定する。提出 ZIP は自分で直接展開せず、次の検査を通す。手元の梱包版 right.json の SHA-256 と manifest.json の calibration、版情報と commit を照合する。
+
+```powershell
+uv run --isolated --locked --no-env-file --python 3.12 python -m tools.pack_archive "D:\受領\pack-例.zip" "D:\受領\確認01"
+if ($LASTEXITCODE -ne 0) { throw "受領検証失敗" }
+# 内容・対象パック・曲数・欠損・警告を確認してから別途実行
+uv run --isolated --locked --no-env-file --python 3.12 python -m tools.select_propose "D:\受領\確認01\captures" "D:\受領\提案01" --calibration "D:\作業\PackCollector\calibration\right.json"
+```
+
+manifest の low_quality は撮影順（1始まり）、possible_double_moves は移動先の曲順。partial は全件扱いしない。共通絵、未登録、別パックとの重なり、未購入は曲名画像・枠も使って受領側で確認する。自動承認やマスタへの登録はない。模擬ZIPは通常受領を拒否する。原本は別保管し、転送途中の破損や例外時に再利用できるようにする。
