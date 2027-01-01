@@ -94,7 +94,7 @@ class SpoutSource:
             self.poll_reason = "sender_new_unconfirmed"
             return None
         if (self.cached is None or self.cached.generation != self.poll_generation
-                or self.cached.sequence != token[1]
+                or self.cached.sequence != token[1] or self.cached.at != at
                 or self.cached.sender_new != confirmed):
             self.cached = Sample(Image.fromarray(frame), self.poll_generation,
                                  token[1], at, sender_new=confirmed)
@@ -263,8 +263,72 @@ QUALITY_LIMIT_MS = 900
 MAX_COUNT = 10_000
 
 
+class AcquisitionOrder:
+    """High-water mark for *observations*, separate from the route's last image."""
+
+    def __init__(self, first):
+        self.generation = first.generation
+        self.sequence, self.at = first.sequence, first.at
+        self.previous = self.delta_ms = self.failure = None
+        self.skipped = self.streak = self.longest = self.cached = 0
+        self.seq_back = self.time_back = 0
+        self.waiting_sender = False
+
+    def reject(self, code, message):
+        self.failure = code
+        raise Halt(message)
+
+    def note(self, sample):
+        guard(type(sample.sequence) is int and sample.sequence >= 0, "invalid acquisition sequence")
+        self.waiting_sender = False
+        self.previous, self.sequence = self.sequence, sample.sequence
+        previous_at, self.at = self.at, sample.at
+        self.delta_ms = round((self.at - previous_at) * 1000, 9)
+        return previous_at
+
+    def advance(self, sample, now):
+        previous_at = self.note(sample)
+        if self.generation != sample.generation:
+            self.reject("generation_changed", "sender changed")
+        if getattr(sample, "sender_new", False) is not True:
+            self.reject("sender_new_missing", "unconfirmed, stale or changed sender")
+        self.seq_back += int(self.sequence < self.previous)
+        self.time_back += int(self.at < previous_at)
+        if self.seq_back:
+            self.reject("acquisition_sequence_backward", "acquisition order lost")
+        if self.time_back:
+            self.reject("acquisition_timestamp_backward", "acquisition order lost")
+        if self.sequence == self.previous and self.at != previous_at:
+            self.reject("acquisition_sequence_time_conflict", "acquisition order lost")
+        # A cached or tied publication never gets a fresh lease.
+        if not _fresh(sample, now):
+            code = "frame_stale"
+            if self.at > now:
+                code = "frame_future"
+            elif self.streak and self.at == previous_at and self.sequence > self.previous:
+                code = "equal_timestamp_stalled"
+            self.reject(code, "unconfirmed, stale or changed sender")
+        if self.sequence == self.previous:
+            self.cached += 1
+            return False
+        if self.at == previous_at:
+            self.skipped += 1
+            self.streak += 1
+            self.longest = max(self.longest, self.streak)
+            return False
+        self.streak = 0
+        return True
+
+    def diagnostics(self):
+        return dict(previous_sequence=self.previous, current_sequence=self.sequence,
+                    sequence_delta=None if self.previous is None else self.sequence - self.previous,
+                    timestamp_delta_ms=self.delta_ms, equal_timestamp_skipped=self.skipped,
+                    equal_timestamp_max_consecutive=self.longest, cached_frames=self.cached,
+                    sequence_backward_count=self.seq_back, timestamp_backward_count=self.time_back)
+
+
 def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, region=None,
-             clock=time.monotonic, sleep=time.sleep, log=log):
+             clock=time.monotonic, sleep=time.sleep, log=log, monitor=None):
     """One input in flight. Times are receiver acquisition times, never poll counts."""
     guard(mode in ("down", "all") and 1 <= count <= MAX_COUNT, "invalid route")
     guard(type(QUALITY_MS) is int and 0 < QUALITY_MS <= QUALITY_LIMIT_MS <= TIMEOUT_MS, "invalid quality wait")
@@ -284,83 +348,147 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         now = clock()
         win.check()
         if sample is None:
-            guard(getattr(source, "poll_reason", None) == "sender_new_unconfirmed",
-                  "Spout disconnected or unavailable")
-            guard(getattr(source, "poll_generation", None) == last.generation, "sender changed")
+            if getattr(source, "poll_reason", None) != "sender_new_unconfirmed":
+                order.reject("spout_disconnected", "Spout disconnected or unavailable")
+            if getattr(source, "poll_generation", None) != order.generation:
+                order.reject("generation_changed", "sender changed")
+            order.waiting_sender = True
             return None
-        guard(_sender_fresh(sample, now) and sample.generation == last.generation,
-              "unconfirmed, stale or changed sender")
-        if sample.sequence == last.sequence and sample.at == last.at:
+        # Check geometry even for ties and publications before the quality window.
+        if sample.image.size != last.image.size:
+            order.note(sample)
+            order.reject("frame_size_changed", "capture geometry changed")
+        if not order.advance(sample, now):
             return None
-        guard(sample.sequence > last.sequence and sample.at > last.at, "acquisition order lost")
         last = sample
+        if monitor is not None:
+            monitor.trace.frames.fresh(now)
         if skip_before is not None and round(sample.at - skip_before, 9) < 0:
+            # Only count a real skipped publication before the first target
+            # observation. Neither cached polls nor initial F8 are samples.
+            if monitor is not None:
+                monitor.trace.skipped_decode()
             return None
         image = apply_region(sample.image, region)
         guard(image.size == geometry[0], "capture geometry changed")
         norm = cap.normalized_rgb(cap.oriented_pixels(image, geometry[2]), geometry)
-        if cap._ui_gate(norm):
-            return View(norm)
-        return None
+        view = View(norm) if cap._ui_gate(norm) else None
+        if monitor is not None:
+            monitor.observe(last.at, view is not None)
+        return view
 
     def acquire(origin, key=None, before=None, target=None, crossing=False):
+        if monitor is not None:
+            monitor.begin(key, origin)
         detected = key is None
         down = key == "DOWN"
-        deadline = origin + TIMEOUT_MS / 1000
+        trace = monitor.trace if monitor is not None and key else None
+        timeout = monitor.settings.direction(key)[2] if trace else TIMEOUT_MS
+        deadline = origin + timeout / 1000
         earliest = origin + QUALITY_MS / 1000
         skipped = 0
         while clock() < deadline:
             sleep(.005)
             # After a horizontal change only the save frame needs decoding.
             view = read(skip_before=earliest if detected and not down and not crossing else None)
+            if trace and monitor.loss is not None and clock() - origin >= TIMEOUT_MS / 1000:
+                break  # No extended grace period for loss of selection UI.
             if view is None or not origin < last.at <= deadline:
                 continue
             elapsed_ms = round((last.at - origin) * 1000, 6)
-            if down and view.slot is None and cap.blank_panel(view.panel):
-                return None, None
+            if trace:
+                trace.frame(view, target, last.at)
+                guard(down or view.slot in (None, before.slot, target),
+                      "selection changed to unexpected slot")
+            if down:
+                blank = view.slot is None and cap.blank_panel(view.panel)
+                if monitor is not None:
+                    # Pack-only evidence. No cached, out-of-window or invalid UI
+                    # sample reaches this point. Never restart the DOWN clock.
+                    if monitor.boundary(last.at, elapsed_ms, blank):
+                        win.check()
+                        guard(clock() <= deadline, "timeout: DOWN boundary")
+                        monitor.confirmed = True
+                        return None, None
+                    if blank:
+                        continue
+                elif blank:
+                    return None, None
             if not detected:
                 field = before.change(view, down)
                 if not field:
                     continue
                 detected = True
+                if trace:
+                    trace.fields.update(first_change_field=field, first_change_ms=elapsed_ms)
                 log(f"[CHANGE] key={key} field={field} ms={(last.at-origin)*1000:.1f}")
             elif down and elapsed_ms >= QUALITY_MS and not before.change(view, True):
                 # An earlier change may have disappeared. Keep the original deadline.
                 continue
             if view.slot is None or target is not None and view.slot != target:
                 continue
+            if trace and not down:
+                trace.horizontal_observation(elapsed_ms)
             if crossing:
+                if trace:
+                    trace.close("crossing")
                 stats["crossings"] += 1
                 return view, None
             if elapsed_ms < QUALITY_MS:
                 continue
             ob = cap.classify(view.image, detector.calibration, geometry, automatic=True)
             if ob.kind != "song":
+                if trace:
+                    trace.fields["classification_failures"] += 1
                 continue
+            if trace and down:
+                trace.fields.setdefault("expected_ms", elapsed_ms)
             quality = cap.JacketQuality(*cap.quality_scores(ob.parts["jacket"]), skipped)
             win.check()
             if quality.low and elapsed_ms < QUALITY_LIMIT_MS:
                 if not skipped:
                     target = ob.slot
                     stats["quality_retries"] += 1
+                if trace:
+                    trace.fields["quality_rejected_frames"] += 1
                 skipped += 1
                 stats["quality_skipped_frames"] += 1
                 continue
             ob.quality = quality
+            if trace:
+                trace.fields["capture_ms"] = elapsed_ms
             return view, ob
+        if trace:
+            trace.fields["deadline_expired"] = clock() >= deadline
+            trace.fields["last_fresh_age_ms"] = round(1000 * (clock()-last.at), 2)
+        if trace and not down:
+            trace.timeout(monitor.folder, win, detector, clock())
         stats["timeouts"] += 1
         raise Halt(f"timeout: {key or 'start'} {'selection' if detected else 'transition'}")
 
-    def after_write(view):
+    def after_write(view, *, newer_than=None):
         # Refresh the baseline after disk I/O. A cached publication alone
         # cannot authorize another input.
+        if monitor is not None:
+            monitor.stage = "pre_input"
         deadline = clock() + .35
         while True:
+            previous = last
             current = read()
-            if current is not None:
+            if newer_than is not None:
+                guard(clock() < deadline, "no fresh pre-input frame")
+                if last is not previous:
+                    guard(current is not None, "selection changed before input")
+                    unchanged(view, current)
+                    if last.at > newer_than:
+                        return current
+            elif current is not None:
                 break
             guard(clock() < deadline, "no fresh pre-input frame")
             sleep(.005)
+        return unchanged(view, current)
+
+    def unchanged(view, current):
         distance = view.jacket - current.jacket
         field = view.change(current, True, jacket_distance=distance)
         if current.slot != view.slot or field:
@@ -371,9 +499,28 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         return current
 
     def move(current, key, target=None, crossing=False):
+        if monitor is not None and monitor.settings.direction(key)[1]:
+            monitor.stage = "pre_input"
+            until = clock() + monitor.settings.direction(key)[1] / 1000
+            while clock() < until:
+                sleep(.005)
+                previous = last
+                observed = read()
+                if last is not previous:
+                    guard(observed is not None, "selection changed during delay")
+                    unchanged(current, observed)
+            current = after_write(current, newer_than=clock())
+            guard(_fresh(last, clock()), "no fresh pre-input frame")
         win.check()
         origin = clock()
-        win.tap(key)
+        if monitor is not None:
+            monitor.stage = "send"
+            monitor.trace.start(key, current, target)
+        try:
+            win.tap(key)
+        finally:
+            if monitor is not None:
+                monitor.trace.receipt(getattr(win, "last_tap_receipt", None))
         stats["keys"] += 1
         receipt = getattr(win, "last_tap_receipt", None)
         if receipt:
@@ -391,8 +538,12 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         elapsed = round((last.at-origin)*1000, 3)
         begin = clock()
         win.check()
+        if monitor is not None:
+            monitor.stage = "save"
         status, path = recorder.record(ob, song_number=stats["songs"] + int(new_song), timing={
             "quality_origin": event, "elapsed_ms": elapsed, "quality_ms": QUALITY_MS})
+        if monitor is not None and event != "F8_release":
+            monitor.trace.close(status)
         if new_song:
             stats["songs"] += 1
         save_ms = (clock() - begin) * 1000
@@ -425,6 +576,9 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                     log("[READY] F8 released before arming; press again")
                 else:
                     last = sample
+                    order = AcquisitionOrder(sample)
+                    if monitor is not None:
+                        monitor.order = order
                     break
             if valid and not ready:
                 log("[READY] F8")
@@ -434,6 +588,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             win.check()
             sleep(.01)
         started = origin = clock()
+        if monitor is not None:
+            monitor.trace.frames.start = started
         event = "F8_release"
         view, ob = acquire(origin)
         while view is not None:

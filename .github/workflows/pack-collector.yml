@@ -1,0 +1,85 @@
+name: Pack Collector (Windows)
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/pack-collector.yml'
+      - 'tools/build_pack*'
+      - 'tools/pack_*'
+      - 'tests/test_pack_*'
+      - 'tools/select_collection*.py'
+      - 'tools/select_capture.py'
+      - 'tools/select_propose*.py'
+      - 'tools/demo_select_propose.py'
+      - 'src/spout_capture.py'
+      - 'src/select_addon.py'
+      - 'src/select_ahash16.py'
+      - 'src/logger.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.15'
+          enable-cache: false
+      - name: Check collector integration with existing suites
+        shell: pwsh
+        run: |
+          uv run --isolated --locked --python 3.12 python -B -m unittest discover -s misc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --isolated --locked --python 3.12 python -B -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  collector:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.15'
+          enable-cache: false
+      - name: Test and freeze collector only
+        shell: pwsh
+        run: |
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP 'collector-env'
+          uv sync --locked --python 3.12
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts/python.exe'
+          & $python -B -m unittest discover -s tests -p 'test_pack*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Join-Path $env:RUNNER_TEMP 'collector-build'
+          & $python -B -m tools.build_pack_freeze $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dest = Join-Path $env:RUNNER_TEMP 'collector-artifact'
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          & $python -B -c "import sys; from pathlib import Path; from tools.build_pack_release import emit; emit(Path(sys.argv[1]), Path(sys.argv[2]), calibrated=False)" $app (Join-Path $dest 'PackCollector-base.zip')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Offline check: only edit a disposable copy. No live input or real calibration.
+          $ini = Join-Path $app 'PackCollector.ini'
+          $manual = (Get-Content -LiteralPath $ini -Raw -Encoding UTF8).Replace('Mode = auto', 'Mode = manual')
+          if ($manual -notmatch 'Mode = manual') { throw 'Manual selector missing' }
+          Set-Content -LiteralPath $ini -Value $manual -Encoding utf8BOM
+          & (Join-Path $app 'PackCollector.exe') --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item 'tools/pack_guide.txt' $dest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pack-collector-base-${{ github.sha }}
+          path: ${{ runner.temp }}/collector-artifact/
+          if-no-files-found: error
+          retention-days: 7

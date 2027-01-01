@@ -823,7 +823,7 @@ _RECAPTURE_CENTER = (20, 20, 364, 364)
 _RECAPTURE_CANDIDATES = 8
 
 
-def _timed_capture(info):
+def _timed_capture(info, *, limit_ms=TIMEOUT_MS):
     """Validate the wait recorded at capture, independent of today's quality setting."""
     if not isinstance(info, dict):
         return False
@@ -832,7 +832,7 @@ def _timed_capture(info):
     return (info.get("method") == "spout" and info.get("collection_mode") in ("down", "all")
             and info.get("quality_origin") in ("F8_release", "DOWN", "LEFT", "RIGHT")
             and type(quality) is int and type(elapsed) in (int, float)
-            and 0 < quality <= elapsed <= TIMEOUT_MS)
+            and 0 < quality <= elapsed <= (TIMEOUT_MS if info["quality_origin"] == "F8_release" else limit_ms))
 
 
 def _recapture_context(info, slot, levels):
@@ -939,6 +939,8 @@ class Catalog:
     record again before skipping. Corrupt/missing rows remain on
     disk for review and never suppress future captures.
     """
+    input_limit_ms = TIMEOUT_MS
+
     def __init__(self, root, protected=(), *, status=None):
         self.root = _safe_collection(root, protected)
         if self.root.exists():
@@ -1045,7 +1047,7 @@ class Catalog:
                 or any(k in meta and type(meta[k]) is not bool for k in flags)
                 or any(meta.get(k) for k in flags[:3]) or meta.get("stable") is False):
             raise ValueError("capture metadata invalid or transition")
-        if meta.get("stability") == "input_wait" and not _timed_capture(meta.get("source")):
+        if meta.get("stability") == "input_wait" and not _timed_capture(meta.get("source"), limit_ms=self.input_limit_ms):
             raise ValueError("invalid capture timing")
         if {path.name for path in folder.glob("*.png")} != expected:
             raise ValueError("capture PNG set changed or incomplete")
@@ -1159,7 +1161,7 @@ class Catalog:
                     "source": {**info, "forced": force},
                     "observed_slot": slot, "observed_levels": levels,
                     "png_digest": png_digest, "transition": False,
-                    "stability": "input_wait" if _timed_capture(info) else "live_stable" if stable else (
+                    "stability": "input_wait" if _timed_capture(info, limit_ms=self.input_limit_ms) else "live_stable" if stable else (
                         "unverified_still" if info.get("method") == "image" else "unverified")}
             if stable:
                 meta["stable"] = True
