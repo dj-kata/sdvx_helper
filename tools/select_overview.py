@@ -62,6 +62,9 @@ def create_overview(parent, session, pixmap, confirmation, error):
                                    QTableView, QComboBox, QSpinBox, QLabel, QFileDialog, QAbstractItemView)
     from tools.select_review_ui import batch_preview_text, safe_tooltip, preview_selection, commit_selection
 
+    from tools.select_review_job import Jobs
+    jobs = getattr(parent, "jobs", Jobs())
+
     class OverviewDialog(QDialog):
         restoring = False
 
@@ -110,6 +113,8 @@ def create_overview(parent, session, pixmap, confirmation, error):
     layout.addWidget(image_warning)
 
     def thumb(source, name):
+        if jobs.running:
+            return None
         try:
             width = 300 if name == "title.png" else 74
             return pixmap(session.rows[source], name).scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
@@ -239,7 +244,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
     def approve():
         selected = visible_sources(model.groups, checked)
         manual = kind.currentText() == "手動案"
-        p, token = preview_selection(session, selected, manual)
+        p, token = jobs.run("一括プレビュー", lambda: preview_selection(session, selected, manual))
         counts = Counter("手動" if manual else session.rows[s]["status"] for s in p["eligible"])
         keys = {c["key"] for c in p["changes"]}
         songs = {session.inputs.charts[k]["song"] for k in keys}
@@ -248,7 +253,8 @@ def create_overview(parent, session, pixmap, confirmation, error):
                    f'選択内除外 {len(p["excluded"])} / 未選択 {sum(len(g["sources"]) for g in model.groups)-len(selected)}\n')
         if confirmation(dialog, "一括承認の確認", summary + batch_preview_text(p, session.inputs.charts, session.inputs.master),
                         checkbox="対象の対応と通常画像の安定性を確認しました") and p["eligible"]:
-            commit_selection(session, visible_sources(model.groups, checked), token, manual)
+            current = visible_sources(model.groups, checked)
+            jobs.run("一括承認の再確認", lambda: commit_selection(session, current, token, manual))
             checked.difference_update(p["eligible"])
             change()
 
@@ -256,10 +262,12 @@ def create_overview(parent, session, pixmap, confirmation, error):
         path, _ = QFileDialog.getOpenFileName(dialog, "ローカル候補表", "", "JSON (*.json)")
         if not path:
             return
-        raw = read_bytes(Path(path), MAX_JSON_BYTES)
-        digest = sha256(raw).hexdigest()
-        data = parse(raw)
-        result = select_candidates.preview(session, data)
+        def preview():
+            raw = read_bytes(Path(path), MAX_JSON_BYTES)
+            data = parse(raw)
+            return data, select_candidates.preview(session, data), sha256(raw).hexdigest()
+
+        data, result, digest = jobs.run("候補表プレビュー", preview)
         old, new = data["origin_master_sha256"], session.inputs.header["master"]
         lines = [f"調査元 {old}\n現在 {new}\n" + ("一致" if old == new else "変更あり・現マスタで再照合"),
                  str(dict(Counter(v for v, _ in result)))]
@@ -267,7 +275,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
             lines.append(f"{v} {item.get('source')} {item.get('song')} {item.get('slot')} {key}"
                          if isinstance(item, dict) else "無効")
         if confirmation(dialog, "未承認で反映・一致済みの個別確認指定も保持", "\n".join(lines)):
-            session.apply_candidates(data, result, path=Path(path), expected_digest=digest)
+            jobs.run("候補表取込", lambda: session.apply_candidates(data, result, path=Path(path), expected_digest=digest))
             checked.clear()
             change()
 
@@ -278,6 +286,8 @@ def create_overview(parent, session, pixmap, confirmation, error):
             timer.start(40)
 
     def advance():
+        if jobs.running:
+            return
         dialog.fraction += speed.value()/25
         scroll.setValue(scroll.value() + int(dialog.fraction))
         dialog.fraction %= 1
@@ -333,7 +343,7 @@ def create_overview(parent, session, pixmap, confirmation, error):
     for caption, action in (("Space 自動 / 停止", toggle_timer), ("全選択", lambda: choose("all")),
                             ("解除", lambda: choose("clear")), ("選択範囲を追加", lambda: choose("range")),
                             ("候補表を読む", load), ("一括承認…", approve),
-                            ("直前の一括を取消", lambda: (session.undo_batch(), change())),
+                            ("直前の一括を取消", lambda: (jobs.run("一括承認の取消", session.undo_batch), change())),
                             ("途中保存", save), ("詳細に戻る", dialog.reject)):
         button = QPushButton(caption)
         button.setAutoDefault(False)

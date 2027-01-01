@@ -9,56 +9,29 @@ PR A (#98) を含む main `808c8ca2f8c12f25d7afbf520943b745c0ba7be2` を取り�
 GitとWindows版uv.exeを使用。元のリポジトリ直下で実行し、PR報告にあるレビュー対象の **HEAD（40桁）** を入力します。元の作業ツリーは切り替えません。旧版と新版を別の新規worktreeに置きます。入力は差替済みの撮影ルート（chart_*の親）、更新済み右欄校正JSON、61曲候補表、既存の作業親フォルダの順です。作業親はリポジトリ・撮影・校正の外に置きます。比較中は入力を変更しないでください。出力先を再利用せず、失敗した場合も新規実行します。
 
 ```powershell
-& {
-  $ErrorActionPreference = 'Stop'
-  $expected = (Read-Host 'PR B HEAD (40桁)').Trim()
-  if ($expected -notmatch '^[a-fA-F0-9]{40}$') { throw 'HEAD required' }
-  $line = @(Get-Content -LiteralPath '.env' -Encoding UTF8 | Where-Object { $_ -match '^WUV=' })
-  if ($line.Count -ne 1) { throw 'Check WUV' }
-  $uv = $line[0].Substring(4).Trim().Trim('"').Trim("'")
-  if ($uv -match '^/mnt/([a-zA-Z])/(.+)$') { $uv = $Matches[1] + ':\' + $Matches[2].Replace('/','\') }
-  if ($uv -notmatch '^[A-Za-z]:\\.*uv\.exe$' -or !(Test-Path -LiteralPath $uv -PathType Leaf)) { throw 'Windows uv.exe required' }
-  function Read-ExistingPath($prompt) {
-    (Resolve-Path -LiteralPath ((Read-Host $prompt).Trim().Trim('"'))).Path
-  }
-  $root = Read-ExistingPath '撮影ルート'
-  $cal = Read-ExistingPath '右欄校正JSON'
-  $sheet = Read-ExistingPath '61曲候補表JSON'
-  $parent = Read-ExistingPath '作業親フォルダ'
-  if (!(Test-Path -LiteralPath $parent -PathType Container)) { throw 'Directory required' }
-  $base = Join-Path $parent ('PR B 比較 ' + [guid]::NewGuid().ToString('N'))
-  $old = Join-Path $base '旧版'
-  $new = Join-Path $base '新版'
-  $run = Join-Path $base '比較結果'
-  git fetch --no-tags https://github.com/dj-kata/sdvx_helper.git refs/heads/codex/select-review-b
-  if ($LASTEXITCODE) { throw 'fetch failed' }
-  $head = git rev-parse FETCH_HEAD
-  if ($LASTEXITCODE -or $head -ne $expected) { throw 'review HEAD mismatch' }
-  git merge-base --is-ancestor 808c8ca2f8c12f25d7afbf520943b745c0ba7be2 $head
-  if ($LASTEXITCODE) { throw 'main not integrated' }
-  New-Item -ItemType Directory -Path $base | Out-Null
-  git worktree add --detach "$old" 9a7836fc1254d191f93b0b64edf49b751fbdc42e
-  if ($LASTEXITCODE) { throw 'baseline checkout failed' }
-  git worktree add --detach "$new" $head
-  if ($LASTEXITCODE) { throw 'current checkout failed' }
-  $v2 = '75ac319af635217ba3509738169b67b432d8561b168076a732624408888f6c78'
-  $v3 = 'fe1dd343892f43cf2c89e998251a88bba96528a0eb7326f0ace63f611a3dc072'
-  function Assert-Master($path,$hash) {
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) { throw "master mismatch: $path" }
-  }
-  Assert-Master (Join-Path $old 'resources/musiclistv2.sdvxh') $v2
-  Assert-Master (Join-Path $new 'resources/musiclistv2.sdvxh') $v2
-  Assert-Master (Join-Path $new 'resources/musiclistv3.sdvxh') $v3
-  if ((Get-Content -LiteralPath $sheet -Encoding UTF8 -Raw | ConvertFrom-Json).origin_master_sha256 -ne $v2) { throw 'candidate origin mismatch' }
-  Push-Location -LiteralPath $new
-  try {
-    & $uv run --isolated --locked --no-env-file --python 3.12 python -B -m tools.select_compare "$root" "$cal" "$old" "$run" --sheet "$sheet" --require-v3
-    if ($LASTEXITCODE) { throw 'comparison failed' }
-    Write-Host "比較結果: $run"
-    Get-Content -LiteralPath (Join-Path $run 'summary.json') -Encoding UTF8
-  } finally { Pop-Location }
-}
+& .\tools\select_compare.ps1
 ```
+
+上記はレビュー対象版のスクリプトを使用。手元にない場合はレビューしたPRからスクリプト単体を保存し、
+元のリポジトリ直下からそのパスを指定します。Windows PowerShell 5.1 では外部コマンドを直接実行し、
+**2>&1・パイプ・変数への一括捕捉なし**で使用してください。進捗・uvの通知は標準エラー、
+比較CLIの標準出力はJSONのみ。失敗は終了コードで判定し、途中生成物を再利用しません。
+
+- 既定は独立再検証あり。短縮する場合のみ `& .\tools\select_compare.ps1 -Fast`。
+  どちらも旧処理v2/v3各1回、R6前の f65d292 で提案・再検証・仮取込の3回を別途実施します。
+  新版は生成結果をそのまま検証し、短縮時は解析1回、既定は別途再解析して全提案と
+  候補表仮取込後の判断・一括プレビューも照合する計2回。短縮時も入力の再照合は省きません。
+  合計6回／7回。旧処理は内部の件数を取得しないため経過時間だけ表示します。
+- Python単体で `--pre-r6`（f65d292のクリーンなworktree）を省略すると、R6前との比較は未実施（null）。
+  `--sheet` 省略時も候補表の工程は未実施。これらの省略は正式な比較には使いません。
+- `summary.json` の stages は工程ごとの秒数・完全解析回数、eligibility は候補表仮取込後の増減です。
+  `r6.csv` はR6前からの提案差分、`eligibility.csv` は全撮影IDの旧v3・提案・仮取込後の
+  [曲、キー、枠]、各段階の通常／手動／個別、旧v3と仮取込後の矛盾、個別理由を記録します。
+  R7前は単一直接根拠の推定が他の直接根拠にならない性質を利用し、一括プレビューから
+  r7_root 付きのみ除外した集計です。提案先は変更しません。未提案は矛盾とは別です。
+  旧結果や候補表との一致は正解保証ではありません。個別差分は画像と根拠に戻って確認します。
+  比較は仮取込プレビューまでで、承認・保存・登録はしません。
+
 
 ## 結果の確認（ここで一旦停止）
 

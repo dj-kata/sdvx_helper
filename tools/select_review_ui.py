@@ -9,7 +9,8 @@ import json
 from pathlib import Path
 from hashlib import sha256
 from html import escape
-from contextlib import contextmanager
+from tools.select_review_job import Jobs
+from tools.select_progress import progress
 
 from tools.select_propose import SIZES, MAX_PNG_BYTES, MAX_JSON_BYTES, safe_path, read_bytes, decode_png
 from tools.select_capture import capture_digest
@@ -255,7 +256,9 @@ def review_detail_text(row, decision, warnings, charts, master=None):
 
 def preview_selection(session, selected, imported=False):
     from tools.select_review_inputs import state_fingerprint
+    progress("一括対象の照合")
     preview = session.batch_preview(selected, imported=imported)
+    progress("一括対象の照合", len(selected), len(selected))
     return preview, state_fingerprint([session.state, preview])
 
 
@@ -362,7 +365,7 @@ def _approval_images(inputs, row):
     return images
 
 
-def run_ui(session):
+def run_ui(session=None, *, loader=None):
     """Windows UI entry point. Import Qt only when explicitly launched."""
     from PySide6.QtCore import Qt, QTimer, QAbstractTableModel, QModelIndex
     from PySide6.QtGui import QPixmap, QShortcut, QKeySequence
@@ -461,22 +464,6 @@ def run_ui(session):
         buttons.rejected.connect(dialog.reject)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
         return dialog.exec() == QDialog.DialogCode.Accepted
-
-    @contextmanager
-    def busy(widget, text):
-        # Full PR4 recalculation can take minutes for thousands of captures.
-        # Make the blocked local operation explicit without processing nested
-        # UI events or allowing another approval while verification is running.
-        old = widget.text()
-        widget.setText(text)
-        widget.repaint()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            yield
-        finally:
-            QApplication.restoreOverrideCursor()
-            widget.setText(old)
-            widget.repaint()
 
     def pixmap(row, name):
         result = QPixmap()
@@ -610,6 +597,7 @@ def run_ui(session):
             self.groups = {}
             self.row_by_source = {row["source"]: row for row in session.inputs.rows}
             self.row = None
+            self.jobs = jobs
             self.changed = False
             self.refreshing = False
             self.group = None
@@ -759,6 +747,9 @@ def run_ui(session):
             self.query_timer.start()
 
         def refresh(self):
+            if jobs.running:
+                self.query_timer.start()
+                return
             self.query_timer.stop()
             previous_group, previous_source = self.group, self.row["source"] if self.row else None
             self.refreshing = True
@@ -1002,8 +993,8 @@ def run_ui(session):
                 name, ok = QInputDialog.getText(self, "この撮影だけに記録", "実機表示名", text=aliases.get(source, ""))
                 if ok:
                     try:
-                        session.set_alias(source, name)
-                    except ValueError as exc:
+                        jobs.run("実機表示名の照合", lambda: session.set_alias(source, name))
+                    except (ValueError, OSError, KeyError, TypeError) as exc:
                         error(self, exc)
                         return
                     self.refresh()
@@ -1032,7 +1023,7 @@ def run_ui(session):
 
         def apply_decision(self, source, key, status, **kwargs):
             try:
-                session.decide(source, key, status, **kwargs)
+                jobs.run("個別判断の照合", lambda: session.decide(source, key, status, **kwargs))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error(self, exc)
                 return
@@ -1113,7 +1104,7 @@ def run_ui(session):
                 self.status.setText("対象撮影を明示的にチェックしてください。")
                 return
             try:
-                preview, token = preview_selection(session, selected)
+                preview, token = jobs.run("一括プレビュー", lambda: preview_selection(session, selected))
                 eligible = preview["eligible"]
                 if not eligible:
                     confirmation(self, "一括承認対象なし", batch_preview_text(preview, session.inputs.charts, session.inputs.master))
@@ -1129,7 +1120,8 @@ def run_ui(session):
                     # and re-evaluate inside the core before mutation.
                     if not set(eligible) <= set(selected):
                         raise ValueError("非表示または未選択の対象が含まれています")
-                    commit_selection(session, visible_checked(self.group_rows, self.checked), token)
+                    current = visible_checked(self.group_rows, self.checked)
+                    jobs.run("一括承認の再確認", lambda: commit_selection(session, current, token))
                     self.changed = True
                     self.status.setText("承認しました（下書き未保存）。")
                     self.refresh()
@@ -1138,13 +1130,15 @@ def run_ui(session):
 
         def verify(self):
             try:
-                session.revalidate()
+                jobs.run("原本再照合", session.revalidate)
                 warning.setVisible(session.unverified)
                 self.refresh()
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error(self, exc)
 
         def auto_save(self):
+            if jobs.running or not self.isVisible():
+                return
             modal = QApplication.activeModalWidget()
             if modal is self.overview_dialog:
                 self.overview_remember()
@@ -1154,8 +1148,10 @@ def run_ui(session):
                 self.save()
 
         def save(self):
+            if jobs.running:
+                return False
             try:
-                session.save()
+                jobs.run("下書き保存", session.save)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.status.setText("保存失敗：未保存の変更があります。")
                 error(self, exc)
@@ -1191,8 +1187,7 @@ def run_ui(session):
                                 "\n過去の承認を撤回するには旧作業先を保管し、新規作業先で再構築してください。"):
                 return
             try:
-                with busy(self.status, "原本・根拠を全件再検証して出力しています…"):
-                    session.export(out)
+                jobs.run("原本・根拠の再照合と出力", lambda: session.export(out))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error(self, exc)
                 return
@@ -1217,7 +1212,7 @@ def run_ui(session):
             buttons.rejected.connect(mode.reject)
             if mode.exec() != QDialog.DialogCode.Accepted:
                 return
-            exported = export_path = registration = None
+            export_path = registration = None
             try:
                 if choice.currentData() in ("export", "registration"):
                     manifest, _ = QFileDialog.getOpenFileName(self, "PR5の確定出力 export.json を選択",
@@ -1230,10 +1225,11 @@ def run_ui(session):
                     if not directory:
                         return
                     registration = Path(directory)
-                with busy(self.status, "原本・書き出し・登録結果を読み取り検証しています…"):
-                    if export_path is not None:
-                        exported = session.read_export(export_path)
-                    data = session.ledger(exported=exported, registration=registration)
+                def ledger():
+                    exported = session.read_export(export_path) if export_path is not None else None
+                    return session.ledger(exported=exported, registration=registration)
+
+                data = jobs.run("原本・書き出し・登録結果の照合", ledger)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error(self, exc)
                 return
@@ -1357,9 +1353,8 @@ def run_ui(session):
                 if out is None:
                     return
                 try:
-                    with busy(assign, "原本とPR1不足一覧を再検証しています…"):
-                        session.write_assignment(out, export_path=export_path, registration=registration,
-                                                 selected=selected)
+                    jobs.run("原本とPR1不足一覧の再照合", lambda: session.write_assignment(
+                        out, export_path=export_path, registration=registration, selected=selected))
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     error(dialog, exc)
                     return
@@ -1379,14 +1374,25 @@ def run_ui(session):
             dialog.exec()
 
         def closeEvent(self, event):
-            if not session.dirty() or confirmation(self, "未保存の判断",
+            if jobs.running:
+                event.ignore()
+            elif not session.dirty() or confirmation(self, "未保存の判断",
                                                 "未保存の変更があります。保存せず閉じますか？"):
                 event.accept()
             else:
                 event.ignore()
 
     app = QApplication.instance() or QApplication([])
+    jobs = Jobs()
     warning = None
+    if loader is not None:
+        # Do not quit when the startup progress window is the only window.
+        old = app.quitOnLastWindowClosed()
+        app.setQuitOnLastWindowClosed(False)
+        try:
+            session = jobs.run("確認データの準備", loader)
+        finally:
+            app.setQuitOnLastWindowClosed(old)
     window = Reviewer()
     if example := session.example_warning():
         error(window, example)

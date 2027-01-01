@@ -7,6 +7,7 @@ from heapq import nsmallest
 import re
 
 import numpy as np
+from tools.select_progress import progress
 from tools.select_portal_text import portal_display
 from tools.select_levels import compatible, observed_levels
 from src.select_addon import SLOTS
@@ -227,6 +228,7 @@ class TitleIndex:
     def _stream(self):
         for bucket in self.buckets.values():
             for left_pos in range(0, len(bucket), TITLE_BLOCK):
+                progress("曲名画像の比較")
                 left = bucket[left_pos:left_pos+TITLE_BLOCK]
                 left_proj = [self._block_matrix(left, r, projection=True) for r in range(3)]
                 left_full = {}
@@ -548,6 +550,7 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
     rank_cache, duplicate = {}, {}
     eligible, direct, legacy_reasons = set(), {}, {}
     for i, row in enumerate(rows):
+        progress("候補順位", i, len(rows))
         row["reasons"] = list(dict.fromkeys(row.get("reasons", ())))
         row.update(status="invalid" if row.get("invalid") else "review",
                    proposal_key=None, proposal_song=None, proposal_title=None, group_id=None,

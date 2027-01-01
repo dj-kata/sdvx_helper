@@ -16,6 +16,7 @@ from tools.select_review_ledger import build_ledger, assignment_keys, collaborat
 from tools.select_propose import read_bytes, safe_path
 from tools.select_propose_match import NearHashIndex
 from tools.select_levels import compatible
+from tools.select_progress import progress, cli_progress
 from tools.select_review_single import single_root_failure, can_alias
 from tools import select_candidates as candidates
 from tools.select_portal_text import master_artist, portal_search_text
@@ -142,7 +143,8 @@ class ReviewSession:
         old_files = self.state.get("candidate_files")
         prior = self.decisions.copy(), self.state["imports"].copy(), self.state["individual"].copy()
         try:
-            for item, (status, key) in zip(data["rows"], preview, strict=True):
+            for index, (item, (status, key)) in enumerate(zip(data["rows"], preview, strict=True)):
+                progress("候補表取込", index, len(preview))
                 if (status in {"一致済み", "個別確認"} and item["individual"]
                         and self.decisions.get(item["source"], {}).get("status") != "approved"):
                     self.state["individual"][item["source"]] = item
@@ -156,6 +158,7 @@ class ReviewSession:
             self._sheets = self._sheet_fingerprint()
             self._check_sheets()
             self._validate()
+            progress("候補表取込", len(preview), len(preview))
         except Exception:
             if old_files is None:
                 self.state.pop("candidate_files", None)
@@ -435,7 +438,8 @@ class ReviewSession:
         eligible, excluded, changes = [], {}, []
         selected = set()
         baseline = (self.inputs.addon or {}).get("normal", {})
-        for s in sorted(sources, key=lambda s: self.rows[s]["status"] == "inferred"):
+        for index, s in enumerate(sorted(sources, key=lambda s: self.rows[s]["status"] == "inferred")):
+            progress("一括候補確認", index, len(sources))
             key = self.effective_key(s)
             reasons = self._batch_eligibility_reasons(s, selected, imported)
             d = self.decisions.get(s)
@@ -525,9 +529,11 @@ class ReviewSession:
                 "承認対象外が含まれています。対象を選び直してください")
         previous = dict(self.decisions)
         try:
-            for source in preview["eligible"]:
+            for index, source in enumerate(preview["eligible"]):
+                progress("一括承認", index, len(preview["eligible"]))
                 self.decisions[source] = self._entry(self.effective_key(source), "approved", True, False, "", False, self._basis(source))
             self._validate()
+            progress("一括承認", len(preview["eligible"]), len(preview["eligible"]))
             self.undo = {s: (previous.get(s), self.decisions[s]) for s in preview["eligible"]}
         except Exception:
             self.decisions.clear()
@@ -549,6 +555,7 @@ class ReviewSession:
                 self.decisions[s] = old
         try:
             self._validate()
+            progress("取消")
         except Exception:
             self.decisions.update(previous)
             self._validate()
@@ -600,6 +607,7 @@ class ReviewSession:
                                                         old["manual"], old["reason"], True)
         try:
             self._validate()
+            progress("個別判断")
         except Exception:
             self.decisions.clear()
             self.decisions.update(previous)
@@ -754,54 +762,60 @@ def main():
     parser.add_argument("--registration", type=Path, help="明示的に成功した当該回の PR1 作業先")
     parser.add_argument("--assign", type=Path, help="PR1 missing.json から選んだキーのテキスト")
     args = parser.parse_args()
-    try:
+    def start():
+        progress("提案の独立再検証")
         inputs = load_inputs(args.root, args.report, args.calibration, addon=args.addon,
                              condition=args.condition, synthetic_master=args.synthetic_master)
-        session = ReviewSession(inputs, args.work, resume=args.resume)
-        if args.export:
-            require(args.resume, "export requires --resume")
-            result = session.export(args.export)
-            print(f"Exported {len(result)} decisions; registration not performed.")
-        elif args.ledger_out or args.assignment_out:
-            require(args.resume, "ledger/assignment requires --resume")
-            require(args.registration is None or args.export_manifest is not None,
-                    "registration verification requires the matching export manifest")
-            with work_lock(inputs, session.work):
-                exported = session.read_export(args.export_manifest) if args.export_manifest else None
-                if exported is None:
-                    require(load_state(inputs, session.work) == session.state, "review changed")
-                ledger = session.ledger(exported=exported, registration=args.registration)
-                require(ledger["registration_state"] != "registration_failed",
-                        "registration not verified: " + str(ledger.get("registration_error")))
-                files = {}
-                if args.assignment_out:
-                    require(not inputs.synthetic and args.assign is not None and args.registration,
-                            "assignment requires real-master verified PR1 result and selected keys")
-                    selected = read_bytes(args.assign, 1024 * 1024).decode("utf-8-sig").split()
-                    keys = assignment_keys(ledger, selected)
-                    require(bool(keys), "select at least one missing chart")
-                    files = {"keys.txt": "\n".join(keys) + "\n",
-                             "assignment.json": collaboration_payload(ledger, keys)}
-                    dest, marker = args.assignment_out, "assignment.json"
-                else:
-                    files = {"ledger.json": ledger}
-                    dest, marker = args.ledger_out, "ledger.json"
-                    if inputs.synthetic:
-                        files["DEMO"] = "Synthetic ledger; do not distribute.\n"
-                extra = [session.work]
-                if args.registration:
-                    extra.append(args.registration)
-                if args.export_manifest:
-                    extra.append(args.export_manifest.parent)
-                if args.assign:
-                    extra.append(args.assign)
-                save_new_output(inputs, dest, files, extra=tuple(extra), success_marker=marker, final_check=session._latest)
-                print(json.dumps(ledger["counts"]["total"], ensure_ascii=False))
-        else:
+        return ReviewSession(inputs, args.work, resume=args.resume)
+
+    try:
+        if not (args.export or args.ledger_out or args.assignment_out):
             require(not (args.export_manifest or args.registration or args.assign),
                     "ledger/assignment inputs require an output action")
             from tools.select_review_ui import run_ui
-            run_ui(session)
+            return run_ui(loader=start)
+        with cli_progress():
+            session = start()
+            inputs = session.inputs
+            if args.export:
+                require(args.resume, "export requires --resume")
+                result = session.export(args.export)
+                print(f"Exported {len(result)} decisions; registration not performed.")
+            elif args.ledger_out or args.assignment_out:
+                require(args.resume, "ledger/assignment requires --resume")
+                require(args.registration is None or args.export_manifest is not None,
+                        "registration verification requires the matching export manifest")
+                with work_lock(inputs, session.work):
+                    exported = session.read_export(args.export_manifest) if args.export_manifest else None
+                    if exported is None:
+                        require(load_state(inputs, session.work) == session.state, "review changed")
+                    ledger = session.ledger(exported=exported, registration=args.registration)
+                    require(ledger["registration_state"] != "registration_failed",
+                            "registration not verified: " + str(ledger.get("registration_error")))
+                    files = {}
+                    if args.assignment_out:
+                        require(not inputs.synthetic and args.assign is not None and args.registration,
+                                "assignment requires real-master verified PR1 result and selected keys")
+                        selected = read_bytes(args.assign, 1024 * 1024).decode("utf-8-sig").split()
+                        keys = assignment_keys(ledger, selected)
+                        require(bool(keys), "select at least one missing chart")
+                        files = {"keys.txt": "\n".join(keys) + "\n",
+                                 "assignment.json": collaboration_payload(ledger, keys)}
+                        dest, marker = args.assignment_out, "assignment.json"
+                    else:
+                        files = {"ledger.json": ledger}
+                        dest, marker = args.ledger_out, "ledger.json"
+                        if inputs.synthetic:
+                            files["DEMO"] = "Synthetic ledger; do not distribute.\n"
+                    extra = [session.work]
+                    if args.registration:
+                        extra.append(args.registration)
+                    if args.export_manifest:
+                        extra.append(args.export_manifest.parent)
+                    if args.assign:
+                        extra.append(args.assign)
+                    save_new_output(inputs, dest, files, extra=tuple(extra), success_marker=marker, final_check=session._latest)
+                    print(json.dumps(ledger["counts"]["total"], ensure_ascii=False))
     except (OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
         parser.exit(1, f"Review stopped: {exc}\n")
 
