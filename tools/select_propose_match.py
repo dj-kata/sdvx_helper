@@ -7,6 +7,7 @@ from heapq import nsmallest
 import re
 
 import numpy as np
+from tools.select_portal_text import portal_display
 from tools.select_levels import compatible, observed_levels
 from src.select_addon import SLOTS
 
@@ -509,11 +510,17 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
     for song, info in master["titles"].items():
         levels = _master_levels(master, song)
         for prefix in (levels, levels[:3]):
-            identity = prefix, info[0].casefold()
+            identity = prefix, portal_display(info[0]).casefold()
             if identity in names:
                 ambiguous.add(prefix)
             names.add(identity)
+    shared = set()
     for slot, entries in legacy.items():
+        seen = {}
+        for song, key, value in entries:
+            if value in seen:
+                shared.update((seen[value], key))
+            seen[value] = key
         for song, key, value in entries:
             levels = _master_levels(master, song)
             for prefix in (levels, levels[:3]):
@@ -577,6 +584,8 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
                 and (global_top[0]["distance"] == 0 or
                      candidates[0]["distance"] - global_top[0]["distance"] >= MIN_OLD_GAP))):
             _add(rows, [i], "legacy_level_mismatch")
+        elif candidates and candidates[0]["key"] in shared and candidates[0]["distance"] <= MAX_OLD_DISTANCE:
+            legacy_reasons[i] = "shared_legacy_hash"
         elif candidates and any(c["song"] != candidates[0]["song"] and c["distance"] == candidates[0]["distance"]
                                 for c in global_top if c["distance"] <= MAX_OLD_DISTANCE):
             legacy_reasons[i] = "legacy_ambiguous"

@@ -35,8 +35,8 @@ class ReviewSession:
         self.chart_keys = {(c["song"], c["slot"]): k for k, c in inputs.charts.items()}
         self.digest_counts = Counter(r.get("digest") for r in inputs.rows)
         self.undo = {}
+        self._key_counts = Counter()
         self._saved_fingerprint = state_fingerprint(self.state)
-        self._roots = defaultdict(set)
         self._dependents = defaultdict(set)
         self._hash_sources = defaultdict(list)
         self._hash_songs_cache = {}
@@ -44,8 +44,6 @@ class ReviewSession:
         for r in inputs.rows:
             if valid_hash(r.get('hash16')):
                 self._hash_sources[r['hash16']].append(r['source'])
-            if r["status"] == "direct":
-                self._roots[r["proposal_song"]].add(r["source"])
             if r["status"] == "inferred":
                 self._dependents[r["proposal_song"]].add(r["source"])
         self._addon_hash_songs = defaultdict(set)
@@ -58,9 +56,12 @@ class ReviewSession:
     def apply_candidates(self, data, preview):
         self.inputs.revalidate()
         require(candidates.preview(self, data) == preview, "候補が変化しました")
-        prior = self.decisions.copy(), self.state["imports"].copy()
+        prior = self.decisions.copy(), self.state["imports"].copy(), self.state["individual"].copy()
         try:
             for item, (status, key) in zip(data["rows"], preview, strict=True):
+                if (status in {"一致済み", "個別確認"} and item["individual"]
+                        and self.decisions.get(item["source"], {}).get("status") != "approved"):
+                    self.state["individual"][item["source"]] = item
                 if status not in {"新規", "個別確認"}:
                     continue
                 source = item["source"]
@@ -71,6 +72,7 @@ class ReviewSession:
             self.decisions.clear()
             self.decisions.update(prior[0])
             self.state["imports"] = prior[1]
+            self.state["individual"] = prior[2]
             self._validate()
             raise
 
@@ -202,6 +204,10 @@ class ReviewSession:
             warnings.append("推定根拠喪失・再確認")
         if self._shared_conflict(source,self.effective_key(source)):
             warnings.append("異曲同一・近似ジャケットの未解決競合")
+        if self.state["aliases"].get(source):
+            warnings.append("譜面別表示名・個別確認")
+        if source in self.state["individual"]:
+            warnings.append("対応表で個別確認指定")
         if self.effective_key(source) != r.get("proposal_key"):
             warnings.append("個別訂正")
         return list(dict.fromkeys(warnings))
@@ -293,7 +299,8 @@ class ReviewSession:
         failures = self._hard(source, key)
         item = self.state["imports"].get(source)
         if imported:
-            if (not item or item["individual"] or not candidates.weak_only(r, item["song"])
+            if (not item or source in self.state["individual"] or item["individual"]
+                    or self.state["aliases"].get(source) or not candidates.weak_only(r, item["song"])
                     or key != self.chart_keys.get((item["song"], item["slot"]))):
                 failures.append("通常の手動候補ではありません")
         elif item or r.get("capture_only") or r["status"] not in NORMAL or self.warnings(source):
@@ -301,11 +308,12 @@ class ReviewSession:
         if r["status"] == "inferred":
             roots = [s for s in self.evidence(source) if s in selected or
                      self.decisions.get(s, {}).get("status") == "approved"]
-            if len(roots) < 2 or self._lost(source):
+            if len(roots) < 2 or self._lost(source) or any(
+                    self.warnings(s) and not self.decisions.get(s, {}).get("manual") for s in roots):
                 failures.append("承認対象の直接根拠が2枠未満または変更済み")
         if (r.get("right_check") or {}).get("status") != "match":
             failures.append("右欄未照合")
-        if self.digest_counts[r.get("digest")] > 1 or r.get("duplicate_of"):
+        if self.digest_counts[r.get("digest")] > 1 or r.get("duplicate_of") or (key and self._key_counts[key] > 1):
             failures.append("重複撮影は個別に代表選択")
         return failures
 
@@ -315,7 +323,6 @@ class ReviewSession:
                 "unknown or duplicate selection")
         eligible, excluded, changes = [], {}, []
         selected = set()
-        counts = Counter(self.effective_key(s) for s in self.rows)
         baseline = (self.inputs.addon or {}).get("normal", {})
         for s in sorted(sources, key=lambda s: self.rows[s]["status"] == "inferred"):
             key = self.effective_key(s)
@@ -324,8 +331,6 @@ class ReviewSession:
             if d and not (imported and d["status"] == "pending" and d["reason"] == "新規"
                           and not d["recheck"]):
                 reasons.append("処理済み")
-            if key and counts[key] > 1:
-                reasons.append("同一譜面の複数撮影")
             if key in baseline and baseline[key] != self.rows[s]["hash16"]:
                 reasons.append("既存正常登録と同一キー別値")
             if reasons:
@@ -346,8 +351,12 @@ class ReviewSession:
     def _validate(self):
         self._hash_songs_cache.clear()
         self._conflict_cache.clear()
+        self._key_counts = Counter(self.effective_key(s) for s in self.rows)
         for source, alias in self.state["aliases"].items():
             require(source in self.rows and isinstance(alias, str), "invalid display alias")
+        for source, item in self.state["individual"].items():
+            require(source in self.rows and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
+                    and item["individual"] and candidates.verified(self.rows[source], item), "invalid individual flag")
         for source, item in self.state["imports"].items():
             require(source in self.decisions and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
                     and candidates.verified(self.rows[source], item), "invalid imported candidate")
@@ -397,6 +406,7 @@ class ReviewSession:
         except Exception:
             self.decisions.clear()
             self.decisions.update(previous)
+            self._key_counts = Counter(self.effective_key(s) for s in self.rows)
             self._hash_songs_cache.clear()
             self._conflict_cache.clear()
             raise
@@ -460,12 +470,23 @@ class ReviewSession:
         except Exception:
             self.decisions.clear()
             self.decisions.update(previous)
+            self._key_counts = Counter(self.effective_key(s) for s in self.rows)
             self._hash_songs_cache.clear()
             self._conflict_cache.clear()
             raise
 
+    def set_alias(self, source, alias):
+        require(source in self.rows and isinstance(alias, str), "invalid display alias")
+        alias = alias.strip()
+        if alias == self.state["aliases"].get(source, ""):
+            return
+        if self.decisions.get(source, {}).get("status") == "approved":
+            self.decide(source, self.effective_key(source), "pending", manual=True,
+                        reason="実機表示名変更・再確認")
+        self.state["aliases"][source] = alias
+
     def save(self):
-        if self.state["imports"]:
+        if self.state["imports"] or self.state["individual"]:
             self.inputs.revalidate()
         self._validate()
         self.state = save_state(self.inputs, self.work, self.state, self.state["revision"],
@@ -500,10 +521,10 @@ class ReviewSession:
                                    blank_fourth=bool(r.get("level_details") and
                                                      r["level_details"][-1]["status"] == "blank"),
                                    alias=self.state["aliases"].get(s), meta_sha256=r.get("meta_sha256"),
-                                   digest=r["digest"], exceptions=r.get("exception_matches", []),
+                                   invalid=r.get("invalid", False), digest=r["digest"], exceptions=r.get("exception_matches", []),
                                    reason=self.decisions[s]["reason"])
         return {"schema": "select-jacket-review-export-v1", "identity": self.inputs.identity,
-                "observations": observations, "title_regions": list(map(lambda x: [x[0], list(x[1])], TITLE_BOXES)),
+                "observations": observations, "title_regions": [[name, list(box)] for name, box in TITLE_BOXES],
                 "revision": self.state["revision"], "decisions": result,
                 "synthetic": self.inputs.synthetic}
 

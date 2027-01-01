@@ -23,7 +23,7 @@ from src.select_addon import (
     validate,
 )
 from src.select_ahash16 import ALGORITHM, registration_hash
-from tools.select_levels import compatible
+from tools.select_levels import physical_levels, matches
 from tools.select_capture import capture_digest
 
 MASTER = Path("resources/musiclistv2.sdvxh")
@@ -215,9 +215,9 @@ def approved(rows, decisions, charts):
                     and isinstance(d.get("reason"), str) and d["reason"].strip()
                     and row.get("digest") is not None
                     and row.get("observed_slot") == chart["slot"]
-                    and compatible({"slot": chart["slot"], "levels": row.get("observed_levels"),
-                                    "level_details": [{}, {}, {}, {"status": "blank" if row.get("blank_fourth") else ""}]},
-                                   [levels.get(slot) for slot in SLOTS]),
+                    and matches(physical_levels(chart["slot"], row.get("observed_levels"),
+                                                row.get("blank_fourth", False)),
+                                [levels.get(slot) for slot in SLOTS]),
                     "manual capture requires individual approval and exact chart")
         else:
             require("capture_only" not in d and "manual" not in d,
@@ -407,7 +407,8 @@ def run(root, work, inputs=(), assign=None):
     if manifest.exists():
         export = read(manifest)
         require(export["identity"]["master"]["master"] == header["master"]
-                and export["synthetic"] is False and export["decisions"] == decisions,
+                and header["version"] == "1" and export["synthetic"] is False
+                and json.dumps(export["decisions"], sort_keys=True) == json.dumps(decisions, sort_keys=True),
                 "stale review master or decisions")
         from src.select_addon import SLOTS
         levels = defaultdict(dict)
@@ -415,15 +416,15 @@ def run(root, work, inputs=(), assign=None):
             levels[chart["song"]][chart["slot"]] = chart["level"]
         captures = {r["source"]: r for r in rows}
         for source, decision in decisions.items():
-            if decision["status"] != "approved":
+            if decision["status"] not in ("approved", "example"):
                 continue
             observed = export["observations"][source]
             chart = charts[decision["key"]]
             blank = observed["blank_fourth"] is True
-            require(observed["digest"] == decision["digest"] and observed["slot"] == chart["slot"]
+            require(not observed["invalid"] and observed["digest"] == decision["digest"] and observed["slot"] == chart["slot"]
                     and observed["song"] == chart["song"]
-                    and compatible(dict(observed, level_details=[{}, {}, {}, {"status": "blank" if blank else ""}]),
-                                   [levels[chart["song"]].get(slot) for slot in SLOTS]),
+                    and matches(physical_levels(observed["slot"], observed["levels"], blank),
+                                [levels[chart["song"]].get(slot) for slot in SLOTS]),
                     "review chart/level mismatch")
             captures[source]["blank_fourth"] = blank
             if not captures[source].get("capture_only"):
@@ -453,6 +454,12 @@ def run(root, work, inputs=(), assign=None):
             samples = set()
             for source, digest in sources.items():
                 capture = captures[source]
+                if manifest.exists():
+                    require(decisions.get(source, {}).get("status") == "example"
+                            and not export["observations"][source]["invalid"]
+                            and (group["kind"] == "no_image" or
+                                 export["observations"][source]["song"] in group["songs"]),
+                            "exception source requires individually reviewed example")
                 require(
                     capture["digest"] == digest and "hash" in capture
                     and not capture.get("capture_only"),

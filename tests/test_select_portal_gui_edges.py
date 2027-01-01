@@ -137,10 +137,7 @@ class DisplayCollisions(unittest.TestCase):
             self.assertEqual({a,b}, set(chart_search(inp.charts, VISIBLE, "nov", inp.master)))
             self.assertEqual(chart_search(inp.charts, a, "nov", inp.master), [a])
             self.assertEqual(chart_search(inp.charts, b, "nov", inp.master), [b])
-            with self.assertRaises(ValueError):
-                s.approve_batch(["chart_A_nov", "chart_B_nov"])
-            s.approve_batch(["chart_A_nov"])
-            s.approve_batch(["chart_B_nov"])
+            s.approve_batch(["chart_A_nov", "chart_B_nov"])
             s.save()
             self.assertEqual(s.decisions["chart_A_nov"]["key"], a)
             self.assertEqual(s.decisions["chart_B_nov"]["key"], b)

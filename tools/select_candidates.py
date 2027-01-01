@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 import re
 
 from src.select_addon import SLOTS, require
-from tools.select_levels import compatible
+from tools.select_levels import compatible, physical_levels, matches
 from tools.select_propose_match import MAX_OLD_DISTANCE
 
 FIELDS = {"source", "digest", "meta_sha256", "song", "slot", "levels", "all_no", "individual"}
@@ -24,8 +24,9 @@ def resolve(item, titles, keys):
             and isinstance(item["levels"], list)):
         return None
     # Preliminary catalogue check only. The actual blank must be measured below.
-    if not compatible(dict(item, level_details=[{}, {}, {}, {"status": "blank"}]),
-                      titles[item["song"]][3:7]):
+    levels = item["levels"]
+    measured = physical_levels(item["slot"], levels, len(levels) == 4 and levels[3] is None)
+    if not matches(measured, titles[item["song"]][3:7]):
         return None
     return keys.get((item["song"], item["slot"]))
 
@@ -53,8 +54,8 @@ def preview(session, data):
     items = data["rows"]
     keys = [resolve(item, session.inputs.master["titles"], session.chart_keys) for item in items]
     counts = Counter(keys)
-    sources = Counter(i["source"] for i, k in zip(items, keys) if k)
-    digests = Counter(i["digest"] for i, k in zip(items, keys) if k)
+    sources = Counter(i["source"] for i in items if isinstance(i, dict) and isinstance(i.get("source"), str))
+    digests = Counter(i["digest"] for i in items if isinstance(i, dict) and fingerprint(i.get("digest")))
     existing = Counter(session.effective_key(s) for s in session.rows)
     proposed = defaultdict(set)
     for i, k in zip(items, keys):

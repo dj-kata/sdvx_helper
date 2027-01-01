@@ -320,7 +320,7 @@ def save_new_output(inputs, out, files, *, extra=(), success_marker="decisions.j
 
 def create_work(inputs, work):
     state = {"schema": STATE_SCHEMA, "identity": inputs.identity,
-             "revision": 0, "decisions": {}, "imports": {}, "aliases": {}, "position": 0}
+             "revision": 0, "decisions": {}, "imports": {}, "aliases": {}, "position": 0, "individual": {}}
     _publish_directory(inputs, work, {LOCK_NAME: b"\0", STATE_NAME: state}, (), STATE_NAME)
     return state
 
@@ -335,7 +335,8 @@ def _state_file(work):
 
 def _validate_state(inputs, state):
     proposal.require(isinstance(state, dict)
-                     and set(state) == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position"}
+                     and set(state) == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position", "individual"}
+                     and isinstance(state["individual"], dict)
                      and isinstance(state["imports"], dict) and isinstance(state["aliases"], dict)
                      and type(state["position"]) is int and state["position"] >= 0
                      and state["schema"] == STATE_SCHEMA

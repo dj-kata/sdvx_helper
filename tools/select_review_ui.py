@@ -223,6 +223,7 @@ def review_detail_text(row, decision, warnings, charts, master=None):
         if row.get("manual_order_issue"):
             out.append("撮影順未確認（曲の同一性には使用しない）: " +
                        " / ".join(row["manual_order_issue"]))
+    out.append("全体上位 " + json.dumps(row.get("global_candidates", []), ensure_ascii=False))
     out.append("候補:")
     for candidate in row.get("candidates") or ():
         key = candidate.get("key")
@@ -560,6 +561,14 @@ def run_ui(session):
             self.summary = label()
             root_layout.addWidget(self.summary)
             controls = QHBoxLayout()
+            from tools.select_overview import create_overview
+            self.overview = create_overview(self, session, pixmap, confirmation, error)
+            overview_button = QPushButton("複数曲一覧・候補取込")
+            overview_button.clicked.connect(self.overview)
+            controls.addWidget(overview_button)
+            alias = QPushButton("実機表示名")
+            alias.clicked.connect(self.edit_alias)
+            controls.addWidget(alias)
             self.priority = QCheckBox("要確認のみ（保留・無効・右欄要目視）")
             self.priority.setChecked(True)
             self.filter = QComboBox()
@@ -824,7 +833,9 @@ def run_ui(session):
                 self.detail_scroll.setWidget(panel)
                 return
             source = row["source"]
-            self.detail_title.setText(source + "\n" + describe(session.effective_key(source)) +
+            alias = session.state["aliases"].get(source)
+            self.detail_title.setText(source + (" / 実機 " + alias if alias else "") +
+                                      "\n" + describe(session.effective_key(source)) +
                                       "\n" + detail_decision_label(session.decisions.get(source, {}),
                                                                           session.warnings(source)))
             for name, caption in (("jacket.png", "ジャケット"), ("title.png", "左曲名・アーティスト"),
@@ -919,6 +930,21 @@ def run_ui(session):
             self.group_list.setCurrentRow(self.group_ids.index(group))
             self.select_group(self.group_ids.index(group), source)
 
+        def edit_alias(self):
+            if self.row:
+                from PySide6.QtWidgets import QInputDialog
+                aliases = session.state["aliases"]
+                source = self.row["source"]
+                name, ok = QInputDialog.getText(self, "この撮影だけに記録", "実機表示名", text=aliases.get(source, ""))
+                if ok:
+                    try:
+                        session.set_alias(source, name)
+                    except ValueError as exc:
+                        error(self, exc)
+                        return
+                    self.refresh()
+                    self.changed = True
+
         def next_unprocessed(self):
             current = self.row["source"] if self.row else None
             ordered = [(g, i, r["source"]) for g in self.group_ids
@@ -984,7 +1010,7 @@ def run_ui(session):
                 return
             if accepted:
                 reason = "個別に画像・曲・譜面・警告を目視確認"
-                if manual_only:
+                if manual_only or session.state["aliases"].get(source) or session.warnings(source):
                     from PySide6.QtWidgets import QInputDialog
                     reason, ok = QInputDialog.getText(self, "個別紐付けの根拠", "この曲・譜面に紐付けた根拠を入力してください")
                     if not ok or not reason.strip():
@@ -1001,6 +1027,12 @@ def run_ui(session):
                 return
             source = self.row["source"]
             key = session.effective_key(source)
+            if status == "example":
+                from PySide6.QtWidgets import QInputDialog
+                reason, ok = QInputDialog.getText(self, "通常承認にはしません", "追加見本・例外区分と確認根拠")
+                if ok and reason.strip():
+                    self.apply_decision(source, key, status, manual=True, reason=reason.strip())
+                return
             if status == "pending" or confirmation(self, "判断を変更", f"{source}\n{status}\n通常承認にはしません。"):
                 self.apply_decision(source, key, status, manual=True, reason=status)
 

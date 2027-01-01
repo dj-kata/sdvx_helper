@@ -145,6 +145,39 @@ class ProposalMatchingTests(unittest.TestCase):
         out = propose([row("sample", "APPEND")], m)["sample"]
         self.assertEqual([c["song"] for c in out["candidates"]], ["B"])
 
+    def test_three_slots_require_explicit_blank_and_real_selected_slot(self):
+        m = master()
+        r = row("x", levels=[3, 8, 14, None])
+        for status, expected in (("blank", "direct"), ("partial", "review"), ("uncertain", "review")):
+            copy_row = dict(r, level_details=[{}, {}, {}, {"status": status}], reasons=[])
+            self.assertEqual(propose([copy_row], m)["x"]["status"], expected)
+        m["titles"]["A"][-1] = None
+        self.assertIsNone(propose([row("x")], m)["x"]["proposal_key"])
+
+    def test_filtered_winner_beyond_top_three_and_shared_hash(self):
+        m = master("000000000000001f")
+        for j in range(3):
+            name = str(j)
+            m["titles"][name] = [name, "", "", 1, 8, 14, 17]
+            m["jacket"]["nov"][name] = "000000000000000f"
+        out = propose([row("x")], m)["x"]
+        self.assertEqual(out["proposal_song"], "A")
+        self.assertNotIn("A", [c["song"] for c in out["global_candidates"]])
+        m["jacket"]["nov"]["A"] = "000000000000000f"
+        self.assertIsNone(propose([row("x")], m)["x"]["proposal_key"])
+
+    def test_scroll_requires_both_titles_near_jacket_and_unambiguous_name(self):
+        for changed, expected in ((1, "inferred"), (0, "review"), (2, "review")):
+            a, b = row("A"), row("B", "adv")
+            b["features"][changed][:] = (0, 25)
+            out = propose([a, b], master())["B"]
+            self.assertEqual(out["status"], expected)
+        a, b = row("A"), row("B", "adv")
+        b["features"][1][:] = (0, 25)
+        m = master()
+        m["titles"]["B"][0] = "A"
+        self.assertEqual(propose([a, b], m)["B"]["status"], "review")
+
     def test_exact_cosine_and_no_transitive_inference(self):
         # Independent exact threshold: (25,0)·(24,7)/(25*25)=24/25.
         m = master()
