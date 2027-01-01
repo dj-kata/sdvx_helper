@@ -16,6 +16,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 from src.select_addon import parse
 from tools import select_collection_capture as cap
+from tools import pack_manual
 from tools import select_propose as proposal
 from tools.select_capture import capture_digest
 from tools.select_collection import MAX_COUNT, QUALITY_MS
@@ -52,16 +53,26 @@ def _clean_png(raw, size):
     return image
 
 
-def _capture(data, simulated):
+def _capture(data, simulated, manual=False):
     meta = parse(data["meta.json"])
     require(type(meta["schema"]) is int and meta["schema"] == 1
-            and meta["stability"] == "input_wait" and meta["transition"] is False
+            and meta["stability"] == ("live_stable" if manual else "input_wait") and meta["transition"] is False
             and meta.get("stable", True) is True and meta.get("switching", False) is False
             and meta.get("in_transition", False) is False
             and not {"capture_only", "requires_manual_link"} & meta.keys(), "not an All capture")
     source = meta["source"]
-    require(cap._timed_capture(source, limit_ms=5000) and source["collection_mode"] == "all"
-            and source["quality_ms"] == QUALITY_MS, "unexpected timing")
+    if manual:
+        require(meta.get("stable") is True and source["method"] == "spout"
+                and source["collection_mode"] == "manual"
+                and not {"quality_origin", "elapsed_ms", "quality_ms"} & source.keys()
+                and type(source["manual_song"]) is int and 1 <= source["manual_song"] <= pack_manual.LIMIT
+                and type(source["stable_frames"]) is int and source["stable_frames"] >= 3
+                and type(source["stable_ms"]) is int
+                and 600 <= source["stable_ms"] <= 400 * (source["stable_frames"]-1),
+                "invalid manual observation")
+    else:
+        require(cap._timed_capture(source, limit_ms=5000) and source["collection_mode"] == "all"
+                and source["quality_ms"] == QUALITY_MS, "unexpected timing")
     slot, levels = meta["observed_slot"], meta["observed_levels"]
     require(slot in cap.SLOTS and len(levels) == 4 and levels[cap.SLOTS.index(slot)] is not None
             and all((i == 3 and v is None) or (type(v) is int and 1 <= v <= 20)
@@ -71,6 +82,20 @@ def _capture(data, simulated):
     imgs = {n: _clean_png(data[n], size) for n, size in proposal.SIZES.items()}
     require(cap.tab_measure(imgs["levels.png"])[0] == slot, "selected tab mismatch")
     low = cap.JacketQuality(*cap.quality_scores(imgs["jacket.png"]), 0).low
+    if manual:
+        require(not low or source["stable_ms"] >= 900, "premature low-quality capture")
+        fields = {k: source[k] for k in ("method", "collection_mode", "manual_song",
+                                         "stable_ms", "stable_frames")}
+        data["meta.json"] = _encode(dict(schema=1, transition=False, stability="live_stable",
+                                         stable=True, source=fields, observed_slot=slot,
+                                         observed_levels=levels, png_digest=digest, simulated=simulated))
+        signature = cap.Signature.make({k[:-4]: v for k, v in imgs.items()})
+        require(all(cap._ink(pane) for pane in signature.titles), "missing manual identity")
+        return dict(slot=cap.SLOTS.index(slot)+1, difficulty=slot, levels=levels,
+                    song=source["manual_song"], stable_ms=source["stable_ms"],
+                    stable_frames=source["stable_frames"], signature=signature,
+                    low_quality=low, png_digest=digest,
+                    sha256={n: sha256(data[n]).hexdigest() for n in _NAMES})
     # Do not copy free-form source, geometry, user, timestamps or local paths.
     timing = {k: source[k] for k in ("method", "collection_mode", "quality_origin",
                                      "elapsed_ms", "quality_ms")}
@@ -83,11 +108,49 @@ def _capture(data, simulated):
                 sha256={n: sha256(data[n]).hexdigest() for n in _NAMES})
 
 
-def _manifest(rows, reason, commit, calibration, simulated, doubles):
+MANUAL_SCHEMA = "sdvx-pack-manual-v1"
+
+
+def _manual_manifest(rows, reason, commit, calibration, simulated, doubles):
+    allowed = {"manual_observed", "manual_partial", "manual_boundary", "disconnect",
+               "fresh", "lost", "screen", "focus", "interrupt", "input", "error", "limit", "f9"}
+    require(reason in allowed and rows and doubles == [], "invalid manual stop")
+    anchors, group, low = [], [], []
+    slots = set()
+    for i, row in enumerate(rows, 1):
+        sig = row.pop("signature")
+        if row["song"] == len(anchors)+1:
+            require(not slots, "incomplete prior song")
+            if anchors:
+                require(pack_manual.different(anchors[-1], sig)
+                        and not any(old.same_song(sig) for old in anchors[:-1]), "manual boundary")
+            anchors.append(sig)
+            group = []
+            levels = row["levels"]
+            slots = {j for j, level in enumerate(levels, 1) if level is not None}
+        require(row["song"] == len(anchors) and row["levels"] == levels
+                and row["slot"] in slots and all(prev.same_song(sig) for prev in group),
+                "inconsistent manual song")
+        group.append(sig)
+        slots.remove(row["slot"])
+        row.update(order=i, path=_chart(i))
+        if row["low_quality"]:
+            low.append(i)
+    observed = reason == "manual_observed"
+    require(not observed or not slots, "incomplete observed song")
+    return dict(schema=MANUAL_SCHEMA, version=VERSION, commit=commit, calibration=calibration,
+                simulated=simulated, complete=False, observed_complete=observed, reason=reason,
+                songs=len(anchors), charts=len(rows), captures=rows, low_quality=low,
+                last_missing_slots=sorted(slots), possible_double_moves=[], review_count=len(low))
+
+
+def _manifest(rows, reason, commit, calibration, simulated, doubles, manual=False):
     require(re.fullmatch("[a-z0-9_]{1,64}", reason) and re.fullmatch("[0-9a-f]{40}", commit)
             and re.fullmatch("[0-9a-f]{64}", calibration) and type(simulated) is bool,
             "invalid run identifier")
     require(len(rows) <= MAX_COUNT*4 and (rows or reason != "boundary"), "invalid capture count")
+    if manual:
+        return _manual_manifest(rows, reason, commit, calibration, simulated, doubles)
     song, slots, low = 0, set(), []
     for i, row in enumerate(rows, 1):
         origin = row["origin"]
@@ -112,11 +175,13 @@ def _manifest(rows, reason, commit, calibration, simulated, doubles):
                 possible_double_moves=doubles, review_count=len(low) + len(doubles))
 
 
-def build(root, captures, reason, commit, calibration, simulated=False, *, songs=None, suspects=()):
+def build(root, captures, reason, commit, calibration, simulated=False, *, songs=None, suspects=(), manual=False):
     """Package committed chart directories in capture order, never the session tree."""
     root = proposal.safe_path(root)
     rows = []
     label = ("SIMULATION-" if simulated else "") + ("pack" if reason == "boundary" else "partial")
+    if manual:
+        label = ("SIMULATION-" if simulated else "") + ("manual" if reason == "manual_observed" else "partial")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     target = root / f"{label}-{stamp}-{uuid4().hex[:8]}.zip"
     with TemporaryDirectory(dir=root) as tmp:
@@ -128,11 +193,11 @@ def build(root, captures, reason, commit, calibration, simulated=False, *, songs
                         == set(_NAMES), "unexpected capture input")
                 data = {n: proposal.read_bytes(folder/n, _META_LIMIT if n == "meta.json"
                                                else _PNG_LIMIT) for n in _NAMES}
-                rows.append(_capture(data, simulated))
+                rows.append(_capture(data, simulated, manual))
                 for name, body in data.items():
                     z.writestr(f"{_chart(i)}/{name}", body)
             manifest = _manifest(rows, reason, commit, calibration, simulated,
-                                 [s["song"] for s in suspects])
+                                 [s["song"] for s in suspects], manual)
             require(songs is None or list(songs) == [r["song"] for r in rows], "song order mismatch")
             z.writestr("manifest.json", _encode(manifest))
         verify(stage)
@@ -159,6 +224,8 @@ def _read(path, output=None, simulated=None):
         m = parse(raw)
         require(isinstance(m, dict) and type(m.get("simulated")) is bool and (simulated is None or m["simulated"] is simulated),
                 "simulation flag mismatch")
+        manual = m.get("schema") == MANUAL_SCHEMA
+        require(not manual or count <= pack_manual.LIMIT * 4, "too many manual charts")
         rows = []
         for i in range(1, count+1):
             data = {}
@@ -168,7 +235,7 @@ def _read(path, output=None, simulated=None):
                 require(z.getinfo(key).file_size <= limit, "oversized entry")
                 data[name] = z.read(key)
             meta = data["meta.json"]
-            rows.append(_capture(data, m["simulated"]))
+            rows.append(_capture(data, m["simulated"], manual))
             require(meta == data["meta.json"], "unexpected metadata")
             if output is not None:
                 folder = output / _chart(i)
@@ -176,7 +243,7 @@ def _read(path, output=None, simulated=None):
                 for name in _NAMES:
                     (folder/name).write_bytes(data[name])
         check = _manifest(rows, m["reason"], m["commit"], m["calibration"],
-                          m["simulated"], m["possible_double_moves"])
+                          m["simulated"], m["possible_double_moves"], manual)
         require(raw == _encode(check), "manifest mismatch")
         if output is not None:
             (output/"manifest.json").write_bytes(raw)

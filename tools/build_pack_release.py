@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from tools.pack_input import NAME, TEMPLATE
+from tools.pack_input import NAME, TEMPLATE, Settings, load
 from tools.build_pack_calibration import load_bundle, stage_profile
 from tools.select_propose import require, safe_path
 
@@ -63,6 +63,7 @@ def emit(app, output, *, calibrated):
             bundle.extractall(unpacked)
         test = unpacked / "PackCollector"
         require((test / NAME).read_bytes() == TEMPLATE, "incorrect distribution settings")
+        require(load(test) == Settings(config_source="ini"), "incorrect collector defaults")
         if calibrated:
             load_bundle(test / "calibration/right.json")
             check_exe(test, "--check-calibration")

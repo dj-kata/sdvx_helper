@@ -69,6 +69,13 @@ jobs:
           New-Item -ItemType Directory -Path $dest | Out-Null
           & $python -B -c "import sys; from pathlib import Path; from tools.build_pack_release import emit; emit(Path(sys.argv[1]), Path(sys.argv[2]), calibrated=False)" $app (Join-Path $dest 'PackCollector-base.zip')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Offline check: only edit a disposable copy. No live input or real calibration.
+          $ini = Join-Path $app 'PackCollector.ini'
+          $manual = (Get-Content -LiteralPath $ini -Raw -Encoding UTF8).Replace('Mode = auto', 'Mode = manual')
+          if ($manual -notmatch 'Mode = manual') { throw 'Manual selector missing' }
+          Set-Content -LiteralPath $ini -Value $manual -Encoding utf8BOM
+          & (Join-Path $app 'PackCollector.exe') --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item 'tools/pack_guide.txt' $dest
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 MODULES = {
     "src": ("select_addon", "select_ahash16", "spout_capture", "logger"),
     "tools": ("build_pack_calibration", "demo_select_propose", "pack_archive",
-              "pack_input", "pack_collector", "pack_export", "pack_simulation", "select_capture", "select_collection",
+              "pack_manual", "pack_input", "pack_collector", "pack_export", "pack_simulation", "select_capture", "select_collection",
               "select_collection_capture", "select_collection_e", "select_collection_manual",
               "select_collection_quality", "select_collection_route", "select_collection_simulate",
               "select_collection_transition", "select_propose", "select_propose_image",
@@ -28,7 +28,7 @@ def freeze():
     options = {
         "packages": ["numpy", "PIL", "imagehash", "SpoutGL", "PySide6.QtCore", "PySide6.QtGui"],
         "includes": [f"{pkg}.{mod}" for pkg, files in MODULES.items() for mod in files]
-                    + ["stream_helper_core.logging_utils"],
+                    + ["stream_helper_core.logging_utils", "winsound"],
         "excludes": ["pip", "setuptools", "matplotlib", "pandas", "tkinter", "pytest",
                      "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets"],
         "include_files": [(str(spout), "lib/SpoutGL/Spout.dll"),

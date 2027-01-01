@@ -238,3 +238,65 @@ def run() -> None:
         demo.generate(assets)
         for case in ("boundary", "order", "f9", "lost", "mismatch"):
             _exercise(base / case, assets, case)
+        exercise_manual(base / "manual", assets)
+
+
+class ManualSender(_Sender):
+    """Human-controlled scripted screens. A key request is a test failure."""
+    def __init__(self, steps):
+        super().__init__("manual")
+        self.steps = steps
+        self.index = 0
+        self.now = 0
+        self.slot = steps[0][1]
+        self.song = steps[0][0]
+        self.due = .6 + steps[0][2]
+        self.attempts = 0
+
+    def verify_manual_target(self):
+        _expect(self.armed, "manual target")
+
+    def tap(self, key):
+        self.attempts += 1
+        raise RuntimeError("manual key sent")
+
+    def sleep(self, duration):
+        self.now = round(self.now + (max(.21, duration) if self.now >= .6 else duration), 6)
+        if self.now >= self.due and self.index+1 < len(self.steps):
+            self.index += 1
+            self.song, self.slot, delta = self.steps[self.index]
+            self.due += delta
+
+    def pressed(self, key):
+        return self.now >= self.due if key == self.F9 else super().pressed(key)
+
+
+def exercise_manual(root, assets):
+    from tools.pack_collector import GuardedFeed, Monitor, PackRecorder, ReadyDetector, collect
+    from tools.pack_input import Settings
+
+    root.mkdir()
+    calibration = assets / "calibration.json"
+    detector = ReadyDetector(collection.load_calibration(calibration), log=lambda _: None)
+    game = ManualSender([(0, i, 1.1) for i in range(4)] + [(1, i, 1.1) for i in (2, 1, 0)])
+    monitor = Monitor("1"*40, Settings(mode="manual", sound_enabled=False))
+    with collection.Catalog(root / "originals") as catalog:
+        recorder = PackRecorder(catalog, log=lambda _: None)
+        with redirect_stdout(StringIO()):
+            result = collect(GuardedFeed(game, detector, game), detector, recorder, game,
+                             clock=lambda: game.now, sleep=game.sleep, monitor=monitor)
+        _expect(game.attempts == monitor.keys == 0 and not game.armed, "passive input")
+        _expect(result == "manual_observed" and len(recorder.paths) == 7, "manual observation: "+result)
+        archive = pack_archive.build(root, recorder.paths, result, "1"*40,
+                                     detector.calibration["identity"]["json_sha256"], True,
+                                     songs=recorder.songs, manual=True)
+    monitor.write(root)
+    dest = root / "received"
+    manifest = pack_archive.extract(archive, dest, simulated=True)
+    _expect(not manifest["complete"] and manifest["observed_complete"]
+            and manifest["songs"] == 2, "manual scope")
+    report = select_propose.calculate(dest / "captures", calibration,
+                                      synthetic_master=assets / "master.json")
+    _expect(report["counts"]["total"] == 7 and not report["counts"]["invalid"]
+            and report["approval"] == "unapproved", "manual proposal compatibility")
+    return archive

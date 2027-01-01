@@ -84,14 +84,14 @@ def _check(path, original, expected):
             and os.path.samestat(original, current) and digest(path) == expected, "copy mismatch")
 
 
-def publish(source, expected, complete, home, monitor):
+def publish(source, expected, complete, home, monitor, *, manual=False):
     """Only called after pack_archive.verify. Return the actual, verified location."""
-    monitor.export_kind = "complete" if complete else "partial"
+    monitor.export_kind = ("manual" if manual else "complete") if complete else "partial"
     monitor.export_location = "local"
     monitor.export_status = "ok"
     if home is None:  # Source runs never publish to the checkout.
         return source
-    name, prefix = ("提出用", "pack") if complete else ("途中停止", "partial")
+    name, prefix = ("提出用", "manual" if manual else "pack") if complete else ("途中停止", "partial")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     failure = "directory"
     try:

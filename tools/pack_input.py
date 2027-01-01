@@ -10,6 +10,12 @@ NAME = "PackCollector.ini"
 TEMPLATE = """; PackCollector 動作設定（ミリ秒）。通常は変更不要です。
 ; 保存後は再起動してください。長押しによる二重移動に注意。
 ; Horizontal は難易度（左右）、Vertical は楽曲（下）です。
+[Collection]
+; auto = 自動操作・自動撮影 / manual = 手動操作・自動撮影
+Mode = auto
+; 手動収集の通知音 true / false
+SoundEnabled = true
+
 [Input]
 ; 押下時間 10～80。反映しない場合だけ 70、80 の順に試す
 HorizontalKeyHoldMs = 50
@@ -42,12 +48,21 @@ class Settings:
     config_source: str = "default"
     vertical: tuple | None = None
 
+    mode: str = "auto"
+    sound_enabled: bool = True
+
     def direction(self, key):
         if key == "DOWN" and self.vertical is not None:
             return self.vertical
         return self.key_hold_ms, self.pre_input_delay_ms, self.transition_timeout_ms
 
     def show(self):
+        if self.mode == "manual":
+            print("動作モード：手動収集。ゲームへのキー送信なし。通知音：", "あり" if self.sound_enabled else "なし")
+            print("先頭曲のNOV等を選択し、READY後にF8。撮影後に自分で難易度を切替。"
+                  "全枠が揃ったら次の曲へ。最後はF9。")
+            print("通知音：1回＝1譜面、2回＝曲の全枠、低い3音＝要確認、下降2音＝終了")
+            return
         print("動作モード：自動収集")
         for label, key in (("難易度変更（左右）", "RIGHT"), ("楽曲変更（下）", "DOWN")):
             hold, delay, limit = self.direction(key)
@@ -71,13 +86,19 @@ def load(home):
         line = raw.strip()
         if not line or line.startswith((";", "#")):
             continue
-        if line in ("[Input]", "[Capture]") and line not in sections:
+        if line in ("[Input]", "[Capture]", "[Collection]") and line not in sections:
             sections.add(line)
             section = line[1:-1]
             continue
         name, _, value = line.partition("=")
         pair = section, name.strip()
         value = value.strip()
+        if section == "Collection":
+            choices = {"Mode": ("auto", "manual"), "SoundEnabled": ("true", "false")}
+            if pair in values or value not in choices.get(pair[1], ()):
+                raise ValueError(number)
+            values[pair] = value
+            continue
         if (pair not in RULES or pair in values or not re.fullmatch("[0-9]{1,4}", value)
                 or not RULES[pair][0] <= int(value) <= RULES[pair][1]):
             raise ValueError(number)
@@ -87,7 +108,9 @@ def load(home):
                      for (section, name), default in zip(COMMON, (50, 0, 1500)))
 
     horizontal, vertical = resolve("Horizontal"), resolve("Vertical")
-    return Settings(*horizontal, "ini", vertical if vertical != horizontal else None)
+    return Settings(*horizontal, "ini", vertical if vertical != horizontal else None,
+                    values.get(("Collection", "Mode"), "auto"),
+                    values.get(("Collection", "SoundEnabled"), "true") == "true")
 
 
 class Times:

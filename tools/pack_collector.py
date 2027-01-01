@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from tools import pack_export, pack_input
+from tools import pack_export, pack_input, pack_manual
 from tools import select_collection as all_mode
 from tools import select_collection_capture as cap
 from tools import select_propose as proposal
@@ -144,6 +144,7 @@ class PackWin(Win):
     settings = pack_input.Settings()
 
     def tap(self, key):
+        guard(self.settings.mode == "auto", "manual input forbidden")
         return super().tap(key, hold_ms=self.settings.direction(key)[0])
 
 
@@ -166,12 +167,23 @@ class PackWin(Win):
     def pressed(self, vk):
         return (vk == self.F9 and self.stopped is not None) or super().pressed(vk)
 
+    def verify_manual_target(self):
+        guard(self.stopped in (None, "F9 stop") and self.target is not None
+              and self.foreground() == self.target
+              and self.process_path(self.target) == self._image_path,
+              "foreground process changed")
+
     def check(self):
         guard(not self.stopped, self.stopped or "monitor failed")
+        if self.settings.mode == "manual":
+            self._check_target()
+            self.verify_manual_target()
+            return
         super().check()
 
 
 STAGES = {
+    "manual": "手動収集",
     "calibration": "校正の確認", "connect": "映像接続", "ready": "開始待ち",
     "initial": "最初の譜面の確認", "horizontal": "難易度変更後の画面確認",
     "down": "曲移動後の画面確認", "pre_input": "入力前の再確認",
@@ -190,6 +202,7 @@ class Monitor:
     """Pack-only state. Bounded input trace; only verified panels may leave memory."""
     def __init__(self, commit=None, settings=None, folder=None):
         self.settings = settings or pack_input.Settings()
+        self.manual = pack_manual.Session(self.settings.sound_enabled) if self.settings.mode == "manual" else None
         self.trace = pack_input.Trace()
         self.folder = folder
         self.commit = commit
@@ -320,6 +333,7 @@ class Monitor:
             "normalized": cap.SIZE if geometry else None, "crop": geometry[1] if geometry else None,
             "rotation": geometry[3] if geometry else None, "flip_y": geometry[2] if geometry else None,
             **self.trace.report(self.stop_at),
+            **(self.manual.summary() if self.manual else {}),
             "horizontal_ms": self.settings.direction("LEFT"), "vertical_ms": self.settings.direction("DOWN"),
             **vars(self.settings), **self.trace.fields, "prior_keys": self.trace.history,
             **clock_info(), **(self.order.diagnostics() if self.order else {}),
@@ -359,6 +373,9 @@ def progress(line):
 
 
 REASONS = {
+    "manual_observed": "手動収集終了：観測曲の全枠を撮影。パック全体の網羅は未確認です",
+    "manual_partial": "手動収集終了：未撮影または画面未確定のため部分保存",
+    "manual_boundary": "曲の境界・順序または未撮影枠について確認が必要です",
     "slot_ui": "難易度変更後に選曲画面が復帰しませんでした",
     "down_ui": "曲移動後に選曲画面が復帰しませんでした",
     "boundary_uncertain": "フォルダ境界を確認できませんでした",
@@ -385,6 +402,9 @@ def stop_code(exc):
     if not isinstance(exc, Halt):
         return "error"
     message = str(exc)
+    if message in ("manual boundary", "manual screen lost", "manual limit"):
+        return {"manual boundary": "manual_boundary", "manual screen lost": "screen",
+                "manual limit": "limit"}[message]
     for key, code in (("level mismatch", "mismatch"), ("Spout disconnected", "disconnect"),
                       ("no fresh", "fresh"), ("unconfirmed, stale", "fresh"), ("F9", "f9"), ("focus", "focus"), ("foreground", "focus"),
                       ("sender", "lost"), ("Spout", "lost"), ("frame", "lost"),
@@ -406,9 +426,12 @@ def collect(source, detector, recorder, win, *, monitor=None, **options):
     watcher = threading.Thread(target=win.watch, args=(done,), daemon=True)
     watcher.start()
     try:
-        all_mode.run_auto(source, detector, recorder, win, mode="all",
-                          count=all_mode.MAX_COUNT, log=monitor.log, monitor=monitor, **options)
-        monitor.reason = {"folder_boundary": "boundary", "count_limit": "limit"}[recorder.reason]
+        if monitor.manual:
+            monitor.reason = pack_manual.run(source, detector, recorder, win, monitor, **options)
+        else:
+            all_mode.run_auto(source, detector, recorder, win, mode="all",
+                              count=all_mode.MAX_COUNT, log=monitor.log, monitor=monitor, **options)
+            monitor.reason = {"folder_boundary": "boundary", "count_limit": "limit"}[recorder.reason]
     except (Exception, KeyboardInterrupt) as exc:
         monitor.stop_at = clock()
         # The OS may have accepted key-down before F9/focus loss interrupted
@@ -452,7 +475,10 @@ def live(root, cal, commit, monitor):
             except Exception:
                 print("映像の切断に失敗しました。終了後に接続を確認してください。")
         print(REASONS[reason])
-        if reason != "boundary":
+        if monitor.manual:
+            print("未撮影：0件（観測曲のみ）" if reason == "manual_observed" else
+                  "最終観測曲の未撮影枠：" + ("、".join(monitor.manual.missing) or "未確定"))
+        if reason not in ("boundary", "manual_observed"):
             print(f"停止箇所：{STAGES[monitor.stage]}　最終入力：{monitor.key or 'なし'}")
             print(f"最終保存：{monitor.last_chart()}")
             if monitor.field:
@@ -465,18 +491,20 @@ def live(root, cal, commit, monitor):
         try:
             monitor.zip_status = "failed"
             path = pack_archive.build(root, recorder.submission_paths, reason, commit, identity,
-                                      songs=recorder.submission_songs, suspects=recorder.submission_suspects)
+                                      songs=recorder.submission_songs, suspects=recorder.submission_suspects,
+                                      manual=bool(monitor.manual))
             monitor.zip_status, monitor.verify_status = "ok", "failed"
             expected = pack_export.digest(path)
             report = pack_archive.verify(path)
             monitor.verify_status = "ok"
             monitor.sent_songs, monitor.sent_charts = report["songs"], report["charts"]
-            monitor.output = pack_export.publish(path, expected, report["complete"],
-                                                 monitor.destination, monitor)
+            submit = report["complete"] or report.get("observed_complete", False)
+            monitor.output = pack_export.publish(path, expected, submit,
+                                                 monitor.destination, monitor, manual=bool(monitor.manual))
         except Exception:
             print("ZIPの作成・確認に失敗しました。提出せず、原本を残して依頼者にご相談ください。")
             return 1
-        print("収集が完了しました" if report["complete"] else "収集が途中で停止しました")
+        print("提出候補を保存しました" if submit else "収集が途中で停止しました")
         if monitor.fallback:
             print("exeと同じ場所に保存できなかったため、検証済みZIPを別の場所に保存しました。")
         print(f"{report['songs']}曲・{report['charts']}譜面・要確認 {report['review_count']}件")
@@ -485,14 +513,16 @@ def live(root, cal, commit, monitor):
             print(f"再撮影候補：{row['song']}曲目・{row['slot']}枠目 {row['difficulty']} {row['path']}")
         for song in report["possible_double_moves"]:
             print(f"二重移動の疑い：{song}曲目への移動")
-        print("提出ZIP：" if report["complete"] else "部分ZIP：", monitor.output.name)
+        print("提出ZIP：" if submit else "部分ZIP：", monitor.output.name)
         print("保存先：", monitor.output.parent)
-        if report["complete"]:
+        if report.get("observed_complete"):
+            print("収録曲数と一致し、画像に問題がない場合だけ manual- で始まるZIPを渡してください。")
+        elif report["complete"]:
             print("曲数と画像の映り込みを確認し、pack- で始まるZIPだけを渡してください。")
             print("次のパックは先頭曲を選び、PackCollector.exeをもう一度起動してください。")
         else:
             print("部分ZIPは収集が完了していないため、通常の提出には使用しないでください。")
-        return 0 if report["complete"] else 1
+        return 0 if submit else 1
 
 
 def open_folder(folder):
@@ -508,7 +538,7 @@ def open_folder(folder):
 def finish(root, monitor):
     # live() and its input lock, receiver and key monitor have all exited.
     output = monitor.output
-    if output and monitor.export_kind == "complete":
+    if output and monitor.export_kind in ("complete", "manual"):
         monitor.explorer = open_folder(output.parent)
     if root:
         try:
@@ -543,7 +573,7 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         line = f"{exc.args[0]}行目" if type(exc) is ValueError and exc.args else ""
         print(f"PackCollector.ini {line} を確認してください。入力せず停止。UTF-8、重複不可。"
-              "[Input] KeyHoldMs 10～80、PreInputDelayMs 0～500、"
+              "[Collection] Mode auto/manual、SoundEnabled true/false。[Input] KeyHoldMs 10～80、PreInputDelayMs 0～500、"
               "[Capture] TransitionTimeoutMs 1000～5000（整数ms）")
         if not args.self_test and not args.check_calibration:
             finish(None, Monitor())
