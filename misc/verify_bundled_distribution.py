@@ -74,9 +74,22 @@ def inspect_members(z, depth=0, patterns=()):
     return members
 
 
+MASTER_MEMBER = "sdvx_helper/resources/musiclistv3.sdvxh"
+
+
+def verify_music_master(z):
+    # Never let a new install replace the compatibility file used by old clients.
+    if any(Path(n).name.casefold() == "musiclistv2.sdvxh" for n in z.namelist()):
+        raise ValueError("Legacy master in new ZIP")
+    expected = Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh"
+    if MASTER_MEMBER not in z.namelist() or z.read(MASTER_MEMBER) != expected.read_bytes():
+        raise ValueError("Missing or stale music master")
+
+
 def inspect(path, *, portal_required=False):
     with ZipFile(path) as z:
         members = inspect_members(z, patterns=portal_patterns(z, portal_required))
+        verify_music_master(z)
         standard = f"sdvx_helper/{BUNDLED_PROFILE_NAME}"
         assert [m for m in members if m.endswith("/" + BUNDLED_PROFILE_NAME)] == [standard]
         assert sha256(z.read(standard)).hexdigest() == BUNDLED_PROFILE_SHA256
@@ -279,6 +292,7 @@ def check_update_copy(zip_path):
     """
     with ZipFile(zip_path) as archive:
         profile = archive.read(f"sdvx_helper/{BUNDLED_PROFILE_NAME}")
+        master = archive.read(MASTER_MEMBER)
         # Non-main verification artifacts deliberately omit the resource. Use synthetic
         # bytes for the isolated updater-copy check, never for the artifact.
         resource_path = f"sdvx_helper/{CLIENT_FILE}"
@@ -290,6 +304,11 @@ def check_update_copy(zip_path):
             source, dest = root / "new source", root / "old dest"
             source.mkdir()
             dest.mkdir()
+            (source / "resources").mkdir()
+            (dest / "resources").mkdir()
+            (source / "resources/musiclistv3.sdvxh").write_bytes(master)
+            old_master = dest / "resources/musiclistv2.sdvxh"
+            old_master.write_bytes(b"legacy music data")
             (source / BUNDLED_PROFILE_NAME).write_bytes(profile)
             (source / "version.txt").write_text("v.2.1.0")
             (dest / "version.txt").write_text("old")
@@ -311,6 +330,8 @@ def check_update_copy(zip_path):
             copied = subprocess.run(["robocopy", str(source), str(dest), "/E",
                                      "/COPY:DAT", "/IS", "/IT", "/R:5", "/W:2",
                                      "/XF", "version.txt"], capture_output=True, timeout=30)
+            assert (dest / "resources/musiclistv3.sdvxh").read_bytes() == master
+            assert old_master.read_bytes() == b"legacy music data"
             assert copied.returncode < 8, f"robocopy failure: {copied.returncode}"
             assert (dest / BUNDLED_PROFILE_NAME).read_bytes() == profile
             assert personal.read_bytes() == b"dummy-user-calibration"

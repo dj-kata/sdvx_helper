@@ -1,6 +1,6 @@
 """SDVX musiclist editor.
 
-resources/musiclist.pkl と resources/musiclistv2.sdvxh を編集するための GUI ツール。
+resources/musiclist.pkl と resources/musiclistv3.sdvxh を編集するための GUI ツール。
 
 起動:
     uv run -m misc.database_editor
@@ -49,6 +49,7 @@ if str(_ROOT) not in sys.path:
 
 from src.classes import detect_mode
 from src.config import Config
+from src.konaste import correct_titles, portal_charts
 from src.define import RECT_INFO_JACKET, RECT_RESULT_JACKET, RECT_SELECT_JACKET
 from src.portal_manager import PortalManager
 from src.result_image import RESULT_INFO_CROP_SIZE, expand_result_info_area
@@ -56,7 +57,7 @@ from src.screen_reader import ScreenReader
 
 
 MUSICLIST_V1 = Path("resources") / "musiclist.pkl"
-MUSICLIST_V2 = Path("resources") / "musiclistv2.sdvxh"
+MUSICLIST_V3 = Path("resources") / "musiclistv3.sdvxh"
 
 DIFFS = [
     ("nov", "NOV", 3),
@@ -123,6 +124,7 @@ def load_sdvxh(path: Path) -> dict:
 
 
 def save_sdvxh(data: dict, path: Path) -> None:
+    correct_titles(data["titles"])
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with bz2.open(tmp_path, "wb") as f:
@@ -172,7 +174,7 @@ def set_grade_value(data: dict, level: int, title: str, enabled: bool) -> None:
 
 def portal_chart_levels(portal_entry: dict) -> dict[str, int]:
     levels = {"nov": 0, "adv": 0, "exh": 0, "APPEND": 0}
-    for chart in portal_entry.get("charts", []) or []:
+    for chart in portal_charts(portal_entry):
         diff_name = str(chart.get("difficulty") or "")
         db_key = {"NOV": "nov", "ADV": "adv", "EXH": "exh"}.get(diff_name, "APPEND")
         try:
@@ -187,7 +189,7 @@ def portal_chart_levels(portal_entry: dict) -> dict[str, int]:
 def portal_entry_to_title_row(portal_entry: dict) -> list:
     title = str(portal_entry.get("title") or "")
     levels = portal_chart_levels(portal_entry)
-    return [
+    rows = {title: [
         title,
         str(portal_entry.get("artist") or ""),
         "",
@@ -195,7 +197,9 @@ def portal_entry_to_title_row(portal_entry: dict) -> list:
         levels["adv"],
         levels["exh"],
         levels["APPEND"],
-    ]
+    ]}
+    correct_titles(rows)
+    return rows[title]
 
 
 class FilterPanel(QGroupBox):
@@ -205,7 +209,7 @@ class FilterPanel(QGroupBox):
         super().__init__("フィルタ", parent)
         layout = QVBoxLayout(self)
 
-        self.rb_v2 = QRadioButton("v2 (musiclistv2.sdvxh)")
+        self.rb_v2 = QRadioButton("v2形式 (配布: musiclistv3.sdvxh)")
         self.rb_v1 = QRadioButton("v1 (musiclist.pkl)")
         self.rb_v2.setChecked(True)
         layout.addWidget(self.rb_v2)
@@ -491,8 +495,8 @@ class SongEditPanel(QGroupBox):
             return
 
         old_title = self._title
-        new_title = self.title_edit.text().strip()
-        if not new_title:
+        new_title = self.title_edit.text()
+        if not new_title.strip():
             QMessageBox.warning(self, "保存できません", "曲名は空にできません。")
             return
         if new_title != old_title and new_title in self._data.get("titles", {}):
@@ -507,7 +511,7 @@ class SongEditPanel(QGroupBox):
         for db_key, _label, idx in DIFFS:
             row[idx] = int(self.level_spins[db_key].value())
 
-        title_v1 = self.title_v1_edit.text().strip()
+        title_v1 = self.title_v1_edit.text()
         if title_v1:
             while len(row) <= 7:
                 row.append("")
@@ -522,9 +526,13 @@ class SongEditPanel(QGroupBox):
         self._rename_nested_title(old_title, new_title)
         self._write_hashes(new_title)
         for lv, cb in self.grade_checks.items():
+            previous = grade_value(self._data, lv, old_title)
             if old_title != new_title:
                 self._data.setdefault(f"gradeS_lv{lv}", {}).pop(old_title, None)
-            set_grade_value(self._data, lv, new_title, cb.isChecked())
+            if previous and previous != "1" and not cb.isChecked():
+                self._data[f"gradeS_lv{lv}"][new_title] = previous
+            else:
+                set_grade_value(self._data, lv, new_title, cb.isChecked())
 
         self._title = new_title
         self.title_label.setText(new_title)
@@ -561,7 +569,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("SDVX musiclist editor")
         self.resize(1280, 820)
         self._db: dict[str, dict] = {}
-        self._paths = {"v1": MUSICLIST_V1, "v2": MUSICLIST_V2}
+        self._paths = {"v1": MUSICLIST_V1, "v2": MUSICLIST_V3}
         self._dirty = {"v1": False, "v2": False}
         self._dirty_revision = {"v1": 0, "v2": 0}
         self._save_worker: SaveWorker | None = None
@@ -982,6 +990,8 @@ class MainWindow(QMainWindow):
 
     def _on_song_saved(self, old_title: str, title: str):
         key = self._current_key()
+        if key == "v2":
+            correct_titles(self._db[key]["titles"])
         self._mark_dirty(key)
         if old_title == title:
             if not self._update_table_row(title):
@@ -1013,6 +1023,7 @@ class MainWindow(QMainWindow):
             return
 
         v2.setdefault("titles", {})[title] = deepcopy(v1["titles"][title])
+        correct_titles(v2["titles"])
         for section in ("jacket", "info"):
             for db_key, _label, _idx in DIFFS:
                 src = v1.get(section, {}).get(db_key, {})
@@ -1022,7 +1033,11 @@ class MainWindow(QMainWindow):
                 else:
                     dst.pop(title, None)
         for lv in GRADE_LEVELS:
-            set_grade_value(v2, lv, title, grade_value(v1, lv, title) == "1")
+            grade = grade_value(v1, lv, title)
+            if grade:
+                v2.setdefault(f"gradeS_lv{lv}", {})[title] = grade
+            else:
+                v2.get(f"gradeS_lv{lv}", {}).pop(title, None)
 
         self._mark_dirty("v2")
         self.filter_panel.rb_v2.setChecked(True)

@@ -21,7 +21,7 @@ from src.config_dialog import AlllogImportWorker, ImageImportWorker, ConfigDialo
 from src.result import OneResult
 from src.result_database import ResultDatabase
 
-MUSICLIST = Path("resources/musiclistv2.sdvxh").resolve()
+MUSICLIST = Path("resources/musiclistv3.sdvxh").resolve()
 
 
 class WorkerBatchTest(unittest.TestCase):
@@ -32,7 +32,7 @@ class WorkerBatchTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(chdir(self.root))
-        self.enterContext(patch("src.songinfo._MUSICLIST_V2_PATH", MUSICLIST))
+        self.enterContext(patch("src.songinfo._MUSICLIST_V3_PATH", MUSICLIST))
         self.accounts = Accounts(self.root / "accounts.json")
         self.other = self.accounts.add("Independent")
         self.accounts.save()

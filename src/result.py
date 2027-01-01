@@ -11,6 +11,7 @@ from typing import Optional
 from src.classes import difficulty, clear_lamp, detect_mode
 from src.funcs import calc_chart_id, calc_grade, get_title_with_chart
 from src.volforce import calc_vf
+from src.konaste import effective_level, pending
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -63,11 +64,16 @@ class OneResult:
         return calc_grade(self.score) if self.score is not None else 'D'
 
     @property
+    def chart_level(self):
+        """Konasute display level, leaving the persisted observation untouched."""
+        return effective_level(self.title, self.difficulty, self.level)
+
+    @property
     def vf(self) -> int:
         """Volforce寄与値 (level・score・lamp から計算)。"""
-        if self.score is None or self.level is None:
+        if self.score is None or pending(self.title, self.difficulty, self.level):
             return 0
-        return calc_vf(self.level, self.score, self.lamp)
+        return calc_vf(self.chart_level, self.score, self.lamp)
 
     # ─── 更新判定 ──────────────────────────────────────────────────────────
 
@@ -188,6 +194,8 @@ class OneBestData:
     @property
     def vf(self) -> int:
         """VF寄与値。HTMLビューやランキング表示に使う。"""
+        if pending(self.title, self.difficulty, self.level):
+            return 0
         return calc_vf(self.level, self.best_score, self.best_lamp)
 
     @property
@@ -203,7 +211,7 @@ class OneBestData:
         if not self.title:
             self.title      = result.title
             self.difficulty = result.difficulty
-            self.level      = result.level or 0
+            self.level      = result.chart_level or 0
 
         if result.detect_mode != detect_mode.csv_best:
             self.play_count += 1

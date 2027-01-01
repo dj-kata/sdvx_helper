@@ -26,6 +26,7 @@ from PySide6.QtCore import Qt, QByteArray, QObject, QThread, Slot, QTimer, QUrl
 from PySide6.QtGui import QColor, QBrush, QPainter, QDesktopServices
 
 from src.result import OneBestData, OneResult
+from src.konaste import pending
 from src.result_database import BatchRecoveryError, ResultDatabase
 from src.rival_data import RivalManager, RivalScoreEntry
 from src.classes import difficulty, clear_lamp, detect_mode
@@ -788,12 +789,20 @@ class ScoreViewer(QMainWindow):
         total_vf: int,
     ) -> tuple:
         """表示再構築が必要なデータ変更だけを判定するための軽量な指紋。"""
+        def level_key(key: tuple) -> tuple[str, int]:
+            # 通常譜面と未収録の数値・未設定を区別し、None と整数を比較しない。
+            if len(key) == 2:
+                return ("master", 0)
+            if key[2] is None:
+                return ("unset", 0)
+            return ("level", key[2])
+
         best_sig = tuple(
             sorted(
                 (
                     key[0],
                     key[1].value if len(key) > 1 and key[1] else None,
-                    key[2] if len(key) > 2 else -1,
+                    level_key(key),
                     best.level,
                     best.best_score,
                     best.best_exscore,
@@ -1045,7 +1054,9 @@ class ScoreViewer(QMainWindow):
                 diff_enum = convert_difficulty(diff_item.text())
                 if diff_enum != difficulty.maximum:
                     continue  # NOV/ADV/EXH は変わらない
-                new_label = self._4th_diff_map.get(title_item.text(), 'MXM')
+                level_item = self._score_table.item(row, self._COL_LV)
+                level = level_item.data(Qt.UserRole) if level_item else None
+                new_label = self._4th_diff_map.get((title_item.text(), level), diff_item.text())
                 diff_item.setText(new_label)
         finally:
             self._score_table.setSortingEnabled(True)
@@ -1272,7 +1283,7 @@ class ScoreViewer(QMainWindow):
         target  = [r for r in results
                    if r.detect_mode not in (detect_mode.play, detect_mode.detect, detect_mode.init)]
         if level is not None:
-            target = [r for r in target if (r.level or 0) == level]
+            target = [r for r in target if (r.chart_level or 0) == level]
 
         self._hist_table.setSortingEnabled(False)
         self._hist_table.clearContents()
@@ -1346,6 +1357,9 @@ class ScoreViewer(QMainWindow):
                 )
                 return
 
+            if pending(title, diff_enum, self._selected_level):
+                self._portal_label.setText("譜面未確定のためGRV送信履歴を表示しません")
+                return
             self._displayed_history = self.portal_manager._get_mng()
             entries = self.portal_manager.get_uploaded_scores(title, diff_enum)
             diff_str = str(diff_enum) if diff_enum else ''
@@ -1878,7 +1892,7 @@ class ScoreViewer(QMainWindow):
                 title_to_restore    = self._selected_title
                 diff_to_restore     = self._selected_diff
                 level_to_restore    = self._selected_level
-                self._refresh_song_row(result.title, result.difficulty, result.level)
+                self._refresh_song_row(result.title, result.difficulty, result.chart_level)
                 if title_to_restore is not None:
                     self._reselect_song(title_to_restore, diff_to_restore, level_to_restore)
 
