@@ -19,14 +19,13 @@ from PIL import Image
 
 from src.select_addon import catalog, exception_errors, parse, validate
 from src.select_ahash16 import ALGORITHM
-from tools.select_capture import capture_digest
+from tools.select_capture import MASTER, capture_digest
 from tools.select_propose_image import LEGACY_BOX, analyze_images, load_calibration
 from tools.select_propose_match import (
     MAX_OLD_DISTANCE, MIN_OLD_GAP, MIN_TITLE_SIMILARITY, NEAR_NEW_DISTANCE, propose,
 )
 
 REPO = Path(__file__).resolve().parents[1]
-MASTER = REPO / "resources/musiclistv2.sdvxh"
 SCHEMA = "select-jacket-proposals-v1"
 SIZES = {
     "jacket.png": (384, 384),

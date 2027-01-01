@@ -24,9 +24,8 @@ from src.select_addon import (
 )
 from src.select_ahash16 import ALGORITHM, registration_hash
 from tools.select_levels import physical_levels, matches
-from tools.select_capture import capture_digest
+from tools.select_capture import MASTER, capture_digest
 
-MASTER = Path("resources/musiclistv2.sdvxh")
 NEAR = 16
 
 
