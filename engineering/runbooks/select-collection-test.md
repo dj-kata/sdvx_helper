@@ -1,7 +1,7 @@
 # PR #75 自動収集のWindows実機試験
 
-PowerShell 7。既存の作業ツリーや .venv、通常版バイナリ、既存収集先には書き込まない。
-ソースの .env に Windows 版 uv の WUV が1行必要。校正 JSON と参照 PNG は既存セットを読み取り専用で使う。
+Windows PowerShell 5.1 / PowerShell 7。既存の作業ツリーや .venv、通常版バイナリ、既存収集先には書き込まない。
+ソースの .env に Windows 版 uv の WUV が1行必要。Windows パスと /mnt/c/... 形式を利用できる。校正 JSON と参照 PNG は既存セットを読み取り専用で使う。
 試験は OBS Spout とゲームを監視できる状態で、一段ずつ行う。
 
 ## 1～3　最新HEAD、校正、Simulate
@@ -22,23 +22,19 @@ $base = Join-Path $env:LOCALAPPDATA ("sdvx-test-" + [guid]::NewGuid())
 $work = Join-Path $base 'source'
 git worktree add --detach $work $head
 if ($LASTEXITCODE -ne 0) { throw 'worktree failed' }
-$line = @(Get-Content -LiteralPath (Join-Path $src '.env') | Where-Object { $_ -match '^WUV=' })
+$line = @(Get-Content -Encoding UTF8 -LiteralPath (Join-Path $src '.env') | Where-Object { $_ -match '^WUV=' })
 if ($line.Count -ne 1) { throw 'Check WUV' }
-$wuv = ($line[0] -split '=',2)[1].Trim().Trim('"').Trim("'")
-if (!(Test-Path -LiteralPath $wuv -PathType Leaf)) { throw 'Check Windows uv' }
-Set-Location $work
-Set-Content -LiteralPath .env -Value $line[0] -Encoding utf8NoBOM -NoNewline
+[System.IO.File]::WriteAllText((Join-Path $work '.env'), $line[0], [System.Text.UTF8Encoding]::new($false))
+Set-Location -LiteralPath $work
 $cal = (Resolve-Path -LiteralPath ((Read-Host '校正JSONの絶対パス').Trim().Trim('"'))).Path
-& $wuv run --isolated --locked --python 3.12 python -B -c 'import sys,SpoutGL,imagehash; from pathlib import Path; from tools.select_collection_capture import load_calibration; c=load_calibration(Path(sys.argv[1])); assert set(c["digits"])==set(range(10)); print(c["identity"]["json_sha256"],len(c["identity"]["templates"]))' $cal
-if ($LASTEXITCODE -ne 0) { throw 'dependency/calibration check failed' }
 .\tools\Collect-Select.ps1 -Mode All -Count 3 -Simulate
 ```
 
-校正のハッシュと参照枚数を手元の記録と照合する。模擬試験の期待値は2曲7件、→→→↓←←↓、folder_boundary。実キーは送らない。
+実機開始前に校正JSONの Get-FileHash と参照枚数を手元の記録と照合する。Simulate は模擬校正を使う。模擬試験の期待値は2曲7件、→→→↓←←↓、folder_boundary、品質集計3項目は0。実キーは送らない。
 
-## 4～12　実機
+## 4以降　実機
 
-次の関数を一度定義する。必要なら sender、回転、反転、領域を従来の設定に合わせる。
+同じ端末で次の関数を定義する。uv の標準エラーはラッパー内でログ用に変換するため、呼び出し側で全ストリームをまとめない。必要なら sender、回転、反転、領域を従来の設定に合わせる。
 各試行で新規出力を使い、ログはその外側に置く。Ctrl+C や F9 で停止後は結果を調べてから再開する。
 
 ```powershell
@@ -47,23 +43,24 @@ function Invoke-SelectionTrial([string]$Mode, [int]$Count) {
     $options = @{ Mode=$Mode; Count=$Count; Calibration=$cal; Out=$trial; Sender='Spout_OBS_Filter'; Rotate='auto' }
     if ($Mode -eq 'Manual') { $options.Once = $true }
     Write-Host $trial
-    & .\tools\Collect-Select.ps1 @options *>&1 | Tee-Object -FilePath "$trial.log"
+    & .\tools\Collect-Select.ps1 @options | Tee-Object -FilePath "$trial.log"
 }
 ```
 
-初めに楽曲を選択。Manual は撮影のみ。Down / All は READY を確認してからゲームを前面にし、F8 を押して離す。
+初めに楽曲を選択。Manual は撮影のみ。Down / All は READY を確認してからゲームを前面にし、F8 を普通に短押しする。長押しせず1回で開始できることを確認する。押しっぱなしで起動しても開始しないこと、確認途中で離して READY に戻ったら次の新規押下まで保存・送信しないことも確認する。
 開始後は自分で選曲操作をしない。意図しない動作は F9 で中止。以下は**一行ずつ**実行し、結果を確認してから次へ進む。
 
 ```powershell
-Invoke-SelectionTrial Manual 1  # 4　5画像が同じ選択に対応
-Invoke-SelectionTrial Down 2    # 5　↓1回
-Invoke-SelectionTrial Down 10   # 6　↓9回
-Invoke-SelectionTrial All 1     # 7　ADVまたはEXHから。3～4枠を各1回
-Invoke-SelectionTrial All 3     # 8　端から次曲へ。余分な↓なし
-Invoke-SelectionTrial All 3     # 9　3枠と4枠の混在。架空の第4枠なし
-Invoke-SelectionTrial Down 2    # 10　BEST表示あり・なしを含む位置
-Invoke-SelectionTrial Down 2    # 11　パック末尾またはALL最終曲から。1保存で正常終了
-Invoke-SelectionTrial All 100   # 12　短時間試験に問題がない場合の連続試験
+Invoke-SelectionTrial Manual 1  # 5画像と選択が一致
+Invoke-SelectionTrial Down 2    # 短押しで開始し、↓1回
+Invoke-SelectionTrial All 1     # ごりらがいるんだ NOV開始
+Invoke-SelectionTrial All 1     # 同 EXH開始
+Invoke-SelectionTrial All 1     # Enchanté BEST枠あり
+Invoke-SelectionTrial All 5     # Earthquake Super Shock NOV開始、Erlungを通過
+Invoke-SelectionTrial All 1     # Adrenaline Rush 第4譜面開始
+Invoke-SelectionTrial All 3     # レベル別フォルダでも次曲の実際の枠を確認
+Invoke-SelectionTrial All 10    # ALL末尾3曲から。3曲で folder_boundary
+Invoke-SelectionTrial All 100   # 短時間試験後、ALL先頭から
 ```
 
 第4枠→3枠曲のEXH→第4枠の引き継ぎは該当箇所から Down 3 でも確認する。
@@ -77,16 +74,18 @@ Invoke-SelectionTrial All 10000
 ## 各試行の確認
 
 ```powershell
-$progress = Get-Content -Raw -LiteralPath (Join-Path $trial 'collection-progress.json') | ConvertFrom-Json
+function Show-SelectionTrial {
+$progress = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $trial 'collection-progress.json') | ConvertFrom-Json
 $progress.stop_reason
 $progress.metrics
 $progress.possible_double_moves | Format-Table
-Select-String -LiteralPath "$trial.log" -Pattern 'CHANGE|CAPTURE|DUPLICATE|MOVE|STOP|SUMMARY'
+Select-String -LiteralPath "$trial.log" -Pattern 'WARN|DIAG|CHANGE|CAPTURE|DUPLICATE|MOVE|STOP|SUMMARY'
 Get-ChildItem -LiteralPath $trial -Directory -Filter 'chart_*' | Sort-Object Name | ForEach-Object {
-    $meta = Get-Content -Raw -LiteralPath (Join-Path $_.FullName 'meta.json') | ConvertFrom-Json
+    $meta = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $_.FullName 'meta.json') | ConvertFrom-Json
     [pscustomobject]@{ Capture=$_.Name; Slot=$meta.observed_slot; Levels=($meta.observed_levels -join '/'); Ms=$meta.source.elapsed_ms; PNG=@(Get-ChildItem -LiteralPath $_.FullName -Filter '*.png').Count }
 } | Format-Table
-Invoke-Item -LiteralPath $trial
+}
+Show-SelectionTrial
 ```
 
 - 原寸の jacket.png でぼけ、切替途中、BEST 帯の保持を確認。title、title_right、difficulty、levels と選択が一致するか照合する。
@@ -99,4 +98,8 @@ Invoke-Item -LiteralPath $trial
 
 保存後の次のキー入力前に `selection changed before input` で停止しないか記録する。停止したらジャケットの高精細化、数字やメダルの表示変化の有無を確認する。↓の保存候補を判断するR1とは別の確認で、判定条件は変更していない。
 
-待機時間の影響を調べる場合は隔離した作業ツリーの tools/select_collection.py で QUALITY_MS だけを200または300に変更し、同じ位置から別の試行として実行する。既定250の結果と画質・停止理由・frame_msを比較し、記録に設定値を添える。試験後は250に戻す。
+停止時は DIAG の before / after（1始まり、認識不能は UNKNOWN）、field（先に変化した項目、該当なしは none）、jacket_distance を保存する。自動再開はしない。
+
+## 画質と所要時間
+
+各試行の後に Show-SelectionTrial で確認する。CAPTURE の sx, sy が両方0.15以上なら frame_ms が800以上で WARN があること。quality_ms は400。metrics の quality_retries（待ち直した譜面数）、quality_skipped_frames（見送り枚数）、low_quality_accepted（低画質採用数）をログと照合する。ALL 100 では画像と件数、所要時間を従来の600 ms固定試験（370保存、339.89秒）と比較する。曲順・条件が異なる場合は記録する。
