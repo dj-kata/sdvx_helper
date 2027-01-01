@@ -74,6 +74,7 @@ class PackDistribution(unittest.TestCase):
             (app / name).parent.mkdir(parents=True, exist_ok=True)
             (app / name).touch()
         (app / "commit.txt").write_bytes(b"a" * 40 + b"\n")
+        (app / release.NAME).write_bytes(release.TEMPLATE)
         base = self.root / "base.zip"
         output = self.root / "owner.zip"
         with patch.object(release, "check_exe") as run:

@@ -159,7 +159,7 @@ class Win:
                                                  0x25, 0x26, 0x27, 0x28)),
               "arrow or modifier held; stop and restart")
 
-    def tap(self, key):
+    def tap(self, key, *, hold_ms=None):
         """Request one arrow, retaining a local API receipt even on failure.
 
         The receipt is memory-only. Callers may record it after tap returns
@@ -170,7 +170,7 @@ class Win:
         receipt = {"key": key, "status": "stopped", "started_at": begun,
                    "press": {"attempted": False, "status": "not_attempted",
                              "at_ms": None, "completed_ms": None, "error": None},
-                   "release_attempts": [], "requested_hold_ms": HOLD_MS.get(key),
+                   "release_attempts": [], "requested_hold_ms": HOLD_MS.get(key) if hold_ms is None else hold_ms,
                    "hold_ns": None, "hold_ms": None,
                    "error": None, "reason": None}
         self.last_tap_receipt = receipt
@@ -208,6 +208,7 @@ class Win:
                 event["completed_at"] = begun + event["completed_ms"]/1000
 
         try:
+            guard(hold_ms is None or type(hold_ms) is int and 10 <= hold_ms <= 80, "invalid hold")
             guard(key in ARROWS, "only DOWN/LEFT/RIGHT are supported")
             self.check()
             guard(not self.pressed(self.F8), "release F8 before sending arrows")
@@ -220,7 +221,7 @@ class Win:
 
             try:
                 guard(emit(False), "arrow press rejected")
-                time.sleep(HOLD_MS[key] / 1000)
+                time.sleep(receipt["requested_hold_ms"] / 1000)
             finally:
                 try:
                     released = emit(True)

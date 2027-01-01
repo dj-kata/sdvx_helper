@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from tools import pack_export
+from tools import pack_export, pack_input
 from tools import select_collection as all_mode
 from tools import select_collection_capture as cap
 from tools import select_propose as proposal
@@ -30,6 +30,10 @@ def version(home):
     if not re.fullmatch(rb"[0-9a-f]{40}(?:\r?\n)?", raw):
         raise ValueError("missing build identity")
     return raw.decode("ascii").strip()
+
+
+class PackCatalog(cap.Catalog):
+    input_limit_ms = 5000
 
 
 class PackRecorder(all_mode.Recorder):
@@ -137,6 +141,11 @@ class GuardedFeed:
 class PackWin(Win):
     """Latch observed F9/focus loss even during image processing and disk I/O."""
     stopped = None
+    settings = pack_input.Settings()
+
+    def tap(self, key):
+        return super().tap(key, hold_ms=self.settings.key_hold_ms)
+
 
     def watch_once(self):
         if self.stopped:
@@ -178,8 +187,11 @@ def clock_info():
 
 
 class Monitor:
-    """Pack-only state. Keep counters, not images, arbitrary logs or paths."""
-    def __init__(self, commit=None):
+    """Pack-only state. Bounded input trace; only verified panels may leave memory."""
+    def __init__(self, commit=None, settings=None, folder=None):
+        self.settings = settings or pack_input.Settings()
+        self.trace = pack_input.Trace()
+        self.folder = folder
         self.commit = commit
         self.order = None
         self.stage = "calibration"
@@ -211,6 +223,8 @@ class Monitor:
         self.blank_count = 0
 
     def observe(self, at, valid):
+        if not valid:
+            self.trace.latest = None
         self.last_at = at
         if not valid:
             self.reset_blank()
@@ -305,6 +319,7 @@ class Monitor:
             "version": VERSION, "commit": self.commit, "resolution": det.size if det else None,
             "normalized": cap.SIZE if geometry else None, "crop": geometry[1] if geometry else None,
             "rotation": geometry[3] if geometry else None, "flip_y": geometry[2] if geometry else None,
+            **vars(self.settings), **self.trace.fields, "prior_keys": self.trace.history,
             **clock_info(), **(self.order.diagnostics() if self.order else {}),
             "reason_detail": self.detail(),
             "reason": self.reason, "stage": self.stage, "停止箇所": STAGES[self.stage],
@@ -355,7 +370,7 @@ REASONS = {
     "screen": "選曲画面を確認できなくなりました",
     "lost": "映像の停止・切断・変化を検出しました",
     "timeout": "時間内に次の選曲状態を確認できませんでした",
-    "selection": "入力前に選択状態が変化しました",
+    "selection": "想定外の選択状態の変化を検出しました",
     "interrupt": "操作による中断",
     "input": "安全のため入力停止。矢印キーが離れていることを確認してください",
     "error": "保存または収集処理に失敗しました。空き容量もご確認ください",
@@ -405,6 +420,7 @@ def collect(source, detector, recorder, win, *, monitor=None, **options):
         monitor.stop_at = clock()
         done.set()
         watcher.join()
+        monitor.trace.before = monitor.trace.latest = None
     return monitor.reason
 
 
@@ -421,7 +437,8 @@ def live(root, cal, commit, monitor):
     print("OBS の Spout_OBS_Filter を確認中。ゲームのパック先頭に戻ってください。F9で停止。")
     monitor.detector, monitor.stage = detector, "connect"
     win = PackWin()
-    with win.exclusive(), cap.Catalog(root / "originals") as catalog:
+    win.settings = monitor.settings
+    with win.exclusive(), PackCatalog(root / "originals") as catalog:
         recorder = PackRecorder(catalog, log=lambda msg: None)
         source = all_mode.SpoutSource("Spout_OBS_Filter", catalog.root / "receiver-logs")
         try:
@@ -517,6 +534,18 @@ def main(argv=None):
     group.add_argument("--self-test", action="store_true")
     group.add_argument("--check-calibration", action="store_true")
     args = parser.parse_args(argv)
+    home = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    try:
+        settings = pack_input.load(home)
+    except (OSError, ValueError) as exc:
+        line = f"{exc.args[0]}行目" if type(exc) is ValueError and exc.args else ""
+        print(f"PackCollector.ini {line} を確認してください。入力せず停止。UTF-8、重複不可。"
+              "[Input] KeyHoldMs 10～80、PreInputDelayMs 0～500、"
+              "[Capture] TransitionTimeoutMs 1000～5000（整数ms）")
+        return 1
+    print(f"動作設定（{settings.config_source}）：キー押下時間 {settings.key_hold_ms} ms / "
+          f"送信前の追加待機 {settings.pre_input_delay_ms} ms / "
+          f"画面遷移タイムアウト {settings.transition_timeout_ms} ms")
     if args.self_test:
         if getattr(sys, "frozen", False):
             import SpoutGL
@@ -528,12 +557,12 @@ def main(argv=None):
         run()
         print("SELF-TEST OK")
         return 0
-    home = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
     root = None
-    monitor = Monitor()
+    monitor = Monitor(settings=settings)
     try:
         if not args.check_calibration:
             root = new_root(Path(os.environ["LOCALAPPDATA"]))
+            monitor.folder = root
             monitor.destination = home if getattr(sys, "frozen", False) else None
             print("原本・診断の保存先：", root)
         try:

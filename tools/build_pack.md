@@ -47,7 +47,7 @@ manifest の low_quality は撮影順（1始まり）、possible_double_moves �
 ## 切替時の停止・再試験（協力者版のみ）
 
 1. 最初に NOV、次に第4枠から同じ既知曲を試し、すぐ隣の枠に1回だけ移ることを確認。続いて3枠・4枠混在の既知パックを照合。黒画面、前面喪失、F9、送信停止も別試行で確認する。停止中に再送しない。
-2. 元の All の取得順・鮮度・skip_before を通過したフレームだけを正規化し UI 判定する。UI 不成立は採用せず、同じ入力からの1秒以内に新しい有効な遷移が得られなければ停止。保存後の再確認窓は従来の350 ms。画質判定開始400 ms・低画質待機900 msも変更しない。READY の連続表示を抑えても、内部の待機条件は変わらない。
+2. 元の All の取得順・鮮度・skip_before を通過したフレームだけを正規化し UI 判定する。UI 不成立は採用せず、同じ入力からの設定期限内（UI喪失中は従来の1秒が上限）に新しい有効な遷移が得られなければ停止。保存後の再確認窓は従来の350 ms。画質判定開始400 ms・低画質待機900 msも変更しない。READY の連続表示を抑えても、内部の待機条件は変わらない。
 3. DOWN 後の一瞬の空欄では終了しない。通常の保存と同じ400 msから、新規の境界画像を3枚以上かつ100 ms以上観測する。短い点滅を避け、通常の20 Hzで3枚分を観測し、残り500 msを余裕とする設計値。間隔150 ms超、別表示、UI不成立で連続証拠を破棄する。境界未確定なら部分扱い。これらは実ゲームのアニメーション長の実測値ではない。境界確認も収録曲数の証明ではない。
 4. 曲内の全枠のレベルが食い違うと、その曲の原本を残して停止し、曲単位で除外する。提出対象が0ならZIPなし。手動で位置を確認して別試行にする。通常のF9では確定済みの途中曲も従来どおり保持する。
 5. 保存先の diagnostics.txt（UTF-8 BOM付き）はローカル専用。reason・stage・key・elapsed_ms は走査停止、zip・verification は提出物の作成と再読込の成否。field が level2 や lamp なら入力前の選択変化。ui_failures は評価した新規フレームだけを数え、未評価時間の画面状態を推測しない。saved は除外前、included は検証済みZIPの件数。通常提出には含めない。
@@ -63,8 +63,18 @@ manifest の low_quality は撮影順（1始まり）、possible_double_moves �
 
 操作やOBS設定は変更不要。停止した場合は D＋Enter で原本側の diagnostics.txt を確認します。通常の提出ZIPには含めません。次の診断値だけで切り分けられる場合は原本やスクリーンショットを渡さないでください。
 
-- 自動収集の開始後は、観測した連番と取得時刻の両方が進んだ場合だけ評価します。両方同一はキャッシュ。連番だけ進む場合は観測した連番を更新して待ち、保存・遷移・UI復帰・境界判定・入力の根拠にしません。既存の鮮度、1秒期限、保存後350 ms、画質400/900 msは更新・延長しません。
+- 自動収集の開始後は、観測した連番と取得時刻の両方が進んだ場合だけ評価します。両方同一はキャッシュ。連番だけ進む場合は観測した連番を更新して待ち、保存・遷移・UI復帰・境界判定・入力の根拠にしません。既存の鮮度、開始1秒・入力ごとの固定期限、保存後350 ms、画質400/900 msは更新・延長しません。
 - reason は大分類、reason_detail は固定の詳細コードです。acquisition_sequence_backward / acquisition_timestamp_backward は逆行、acquisition_sequence_time_conflict は同じ連番の時刻変化。previous_sequence / current_sequence / sequence_delta / timestamp_delta_ms は最後の比較値です。equal_timestamp_skipped と equal_timestamp_max_consecutive は同一時刻の別連番を見送った総数・最長連続数（キャッシュ再読は別計数）。これらが正でも、後続の新しい時刻で正常完走すれば異常停止ではありません。
 - equal_timestamp_stalled は同時刻継続、frame_stale は鮮度超過、sender_new_missing は新規証拠不足、generation_changed は送信元世代変化、spout_disconnected は切断、frame_size_changed は寸法変化。ui_not_recognized と transition_timeout は画面認識と遷移待ちの区別です。参照するのは評価窓内の観測だけです。
 - clock_resolution_ms はPythonの get_clock_info が報告する時計の分解能であり、実際のフレーム間隔やOBSのFPSではありません。Windowsの [CPython 3.12](https://github.com/python/cpython/blob/3.12/Python/pytime.c) では monotonic は [GetTickCount64](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-gettickcount64)、perf_counter は QueryPerformanceCounter。受信側だけ時計を変更すると通常アプリやキー時刻との比較が壊れるため、単一の monotonic を維持します。perf_counter_ns は同じ時計内のキー保持時間差にのみ使用します。
 - 再試験は元のFPSで、初回F8解放後の最初の保存、左右とDOWN、3/4枠混在、境界、F9部分保存を確認します。停止時は reason_detail と stage、連番・時刻差、キー数、保存数を記録。F8解放直後の経過時間だけから時計やFPSを原因と断定しません。
+
+## R7：入力の調整と局所診断
+
+凍結は既存の cx_Freeze。pack_input.TEMPLATE から生成した UTF-8 BOM 付き PackCollector.ini だけを exe 隣に配置し、未校正・校正済みとも初期バイト列を照合。利用者の作業ディレクトリの設定は同梱しない。実行時は起動時だけ読む。欠落項目は初期値、重複・未知・不正値は入力前停止。[手順](pack_guide.txt)の範囲を守る。リピート開始時間は実機未確定のため100 msは許容せず80 msまで。OSの遅延やゲーム側のリピートを完全には防げない。
+
+通常Allは12 ms・待機なし・1秒のまま。Packは50/0/1500 ms。追加待機後も新たな取得と位置確認が必須。開始は従来の1秒、各遷移はキー押下時点からの固定期限で、再送なし。1秒超の実測値は丸め込まない。受領時はR7のpack_archiveで検査する（旧ツールの上限は1秒）。提出形式・切り抜きは同じ。
+
+diagnostics.txt の press_status / release_status はOS応答、actual_hold_ms は高分解能のAPI完了間隔。ゲーム側の受付を示さない。prior_keys は直前3回まで。fresh_frames は遷移評価対象の新規UIフレーム数。same_slot_frames だけなら移動未観測、first_change_field がスコア等なら周辺変化の可能性。expected_slot_frames と classification_failures は枠移動後の読取失敗、unknown_slot_frames は枠不明、quality_rejected_frames は画質待ち。APPENDは第4枠。DOWNは同枠の別曲もあるので枠だけで成否を決めない。
+
+横移動タイムアウト時は前面・新鮮な直近観測・両画像の選曲UIと曲表示・枠・レベルを確認できた場合だけ原本側に levels_before.png / levels_timeout.png（488×112）を保存。失敗しても停止理由は維持。診断、設定、画像は提出しない。実機ではゲーム単体の映像に限定し、目視で選択枠と曲数を照合する。

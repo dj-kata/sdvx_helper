@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from tools.pack_input import NAME, TEMPLATE
 from tools.build_pack_calibration import load_bundle, stage_profile
 from tools.select_propose import require, safe_path
 
@@ -19,6 +20,7 @@ def digest(path):
 
 
 def validate_base(app):
+    require((app / NAME).is_file() and (app / NAME).read_bytes() == TEMPLATE, "nonstandard INI")
     spout = app / "lib/SpoutGL"
     for name in ("PackCollector.exe", "pack_guide.txt", "commit.txt", "lib/SpoutGL/Spout.dll",
                  "lib/PySide6/plugins/platforms/qwindows.dll"):
@@ -60,6 +62,7 @@ def emit(app, output, *, calibrated):
         with ZipFile(archive) as bundle:
             bundle.extractall(unpacked)
         test = unpacked / "PackCollector"
+        require((test / NAME).read_bytes() == TEMPLATE, "incorrect distribution settings")
         if calibrated:
             load_bundle(test / "calibration/right.json")
             check_exe(test, "--check-calibration")

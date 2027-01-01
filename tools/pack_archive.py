@@ -60,7 +60,7 @@ def _capture(data, simulated):
             and meta.get("in_transition", False) is False
             and not {"capture_only", "requires_manual_link"} & meta.keys(), "not an All capture")
     source = meta["source"]
-    require(cap._timed_capture(source) and source["collection_mode"] == "all"
+    require(cap._timed_capture(source, limit_ms=5000) and source["collection_mode"] == "all"
             and source["quality_ms"] == QUALITY_MS, "unexpected timing")
     slot, levels = meta["observed_slot"], meta["observed_levels"]
     require(slot in cap.SLOTS and len(levels) == 4 and levels[cap.SLOTS.index(slot)] is not None

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 MODULES = {
     "src": ("select_addon", "select_ahash16", "spout_capture", "logger"),
     "tools": ("build_pack_calibration", "demo_select_propose", "pack_archive",
-              "pack_collector", "pack_export", "pack_simulation", "select_capture", "select_collection",
+              "pack_input", "pack_collector", "pack_export", "pack_simulation", "select_capture", "select_collection",
               "select_collection_capture", "select_collection_e", "select_collection_manual",
               "select_collection_quality", "select_collection_route", "select_collection_simulate",
               "select_collection_transition", "select_propose", "select_propose_image",
@@ -58,6 +58,8 @@ def build(app):
         shutil.copyfile(__file__, root / "freeze.py")
         subprocess.run([sys.executable, "freeze.py", "build_exe", "--build-exe", str(app)],
                        cwd=root, check=True)
+    from tools.pack_input import NAME, TEMPLATE
+    (app / NAME).write_bytes(TEMPLATE)
     for path in ("LICENSE", "tools/pack_guide.txt"):
         shutil.copyfile(path, app / Path(path).name)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

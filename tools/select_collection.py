@@ -376,16 +376,24 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
             monitor.begin(key, origin)
         detected = key is None
         down = key == "DOWN"
-        deadline = origin + TIMEOUT_MS / 1000
+        trace = monitor.trace if monitor is not None and key else None
+        timeout = monitor.settings.transition_timeout_ms if trace else TIMEOUT_MS
+        deadline = origin + timeout / 1000
         earliest = origin + QUALITY_MS / 1000
         skipped = 0
         while clock() < deadline:
             sleep(.005)
             # After a horizontal change only the save frame needs decoding.
             view = read(skip_before=earliest if detected and not down and not crossing else None)
+            if trace and monitor.loss is not None and clock() - origin >= TIMEOUT_MS / 1000:
+                break  # No extended grace period for loss of selection UI.
             if view is None or not origin < last.at <= deadline:
                 continue
             elapsed_ms = round((last.at - origin) * 1000, 6)
+            if trace:
+                trace.frame(view, target, last.at)
+                guard(down or view.slot in (None, before.slot, target),
+                      "selection changed to unexpected slot")
             if down:
                 blank = view.slot is None and cap.blank_panel(view.panel)
                 if monitor is not None:
@@ -405,6 +413,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 if not field:
                     continue
                 detected = True
+                if trace:
+                    trace.fields.update(first_change_field=field, first_change_ms=elapsed_ms)
                 log(f"[CHANGE] key={key} field={field} ms={(last.at-origin)*1000:.1f}")
             elif down and elapsed_ms >= QUALITY_MS and not before.change(view, True):
                 # An earlier change may have disappeared. Keep the original deadline.
@@ -418,6 +428,8 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 continue
             ob = cap.classify(view.image, detector.calibration, geometry, automatic=True)
             if ob.kind != "song":
+                if trace:
+                    trace.fields["classification_failures"] += 1
                 continue
             quality = cap.JacketQuality(*cap.quality_scores(ob.parts["jacket"]), skipped)
             win.check()
@@ -425,15 +437,19 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
                 if not skipped:
                     target = ob.slot
                     stats["quality_retries"] += 1
+                if trace:
+                    trace.fields["quality_rejected_frames"] += 1
                 skipped += 1
                 stats["quality_skipped_frames"] += 1
                 continue
             ob.quality = quality
             return view, ob
+        if trace and not down:
+            trace.timeout(monitor.folder, win, detector, clock())
         stats["timeouts"] += 1
         raise Halt(f"timeout: {key or 'start'} {'selection' if detected else 'transition'}")
 
-    def after_write(view):
+    def after_write(view, *, newer_than=None):
         # Refresh the baseline after disk I/O. A cached publication alone
         # cannot authorize another input.
         if monitor is not None:
@@ -441,10 +457,15 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         deadline = clock() + .35
         while True:
             current = read()
-            if current is not None:
+            if current is not None and (newer_than is None or last.at > newer_than):
                 break
+            if newer_than is not None and last.at > newer_than:
+                raise Halt("selection changed before input")
             guard(clock() < deadline, "no fresh pre-input frame")
             sleep(.005)
+        return unchanged(view, current)
+
+    def unchanged(view, current):
         distance = view.jacket - current.jacket
         field = view.change(current, True, jacket_distance=distance)
         if current.slot != view.slot or field:
@@ -455,11 +476,28 @@ def run_auto(source, detector, recorder, win, *, mode, count, reverse=False, reg
         return current
 
     def move(current, key, target=None, crossing=False):
+        if monitor is not None and monitor.settings.pre_input_delay_ms:
+            monitor.stage = "pre_input"
+            until = clock() + monitor.settings.pre_input_delay_ms / 1000
+            while clock() < until:
+                sleep(.005)
+                previous = last
+                observed = read()
+                if last is not previous:
+                    guard(observed is not None, "selection changed during delay")
+                    unchanged(current, observed)
+            current = after_write(current, newer_than=clock())
+            guard(_fresh(last, clock()), "no fresh pre-input frame")
         win.check()
         origin = clock()
         if monitor is not None:
             monitor.stage = "send"
-        win.tap(key)
+            monitor.trace.start(key, current, target)
+        try:
+            win.tap(key)
+        finally:
+            if monitor is not None:
+                monitor.trace.receipt(getattr(win, "last_tap_receipt", None))
         stats["keys"] += 1
         receipt = getattr(win, "last_tap_receipt", None)
         if receipt:
