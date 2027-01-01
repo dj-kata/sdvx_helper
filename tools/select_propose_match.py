@@ -72,6 +72,26 @@ def _ranking(index, slot, observed):
     return [{"distance": d, "song": song, "key": key} for d, song, key in scores]
 
 
+def _global_check(ranked, song, key):
+    """Require independent separation in the same slot before level filtering."""
+    if len(ranked) < 2:
+        return "no_global_runner_up"
+    first, second = ranked[:2]
+    if first.get("song") != song or first.get("key") != key:
+        return "global_leader_mismatch"
+    a, b = first.get("distance"), second.get("distance")
+    if (not second.get("song") or second["song"] == song
+            or type(a) is not int or type(b) is not int or not 0 <= a <= b <= 64):
+        return "invalid_global_ranking"
+    if a > MAX_OLD_DISTANCE:
+        return "global_distance"
+    return "passed" if b - a >= MIN_OLD_GAP else "global_ambiguous"
+
+
+def strong_global(row, song, key):
+    return _global_check(row.get("global_candidates") or [], song, key) == "passed"
+
+
 class NearHashIndex:
     """Exact Hamming radius search without a pairwise matrix."""
     def __init__(self, values):
@@ -417,7 +437,7 @@ def _infer(rows, master, title_index, direct, targets, chart_by_song_slot):
                         entry["digests"].add(row["digest"])
                         entry["count"] += 1
                         entry["samples"].append({"source": row["source"], "digest": row["digest"],
-                                                 "similarities": similarities})
+                                                 "key": direct[i][1], "similarities": similarities})
                         break
 
     for a, b, similarities in title_index.pairs():
@@ -554,7 +574,12 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
         candidates = [dict(c, title=charts[c["key"]]["title"], level=charts[c["key"]]["level"])
                       for c in rank_cache[cache_key]]
         gap = candidates[1]["distance"] - candidates[0]["distance"] if len(candidates) > 1 else None
-        row.update(candidates=candidates, candidate_gap=gap, candidate_tie=gap == 0)
+        ranked = row["global_candidates"]
+        check = (_global_check(ranked, candidates[0]["song"], candidates[0]["key"])
+                 if len(candidates) == 1 else None)
+        row.update(candidates=candidates, candidate_gap=gap, candidate_tie=gap == 0,
+                   global_gap=(ranked[1]["distance"] - ranked[0]["distance"]
+                               if len(ranked) >= 2 else None), single_candidate_check=check)
         new_hash = _hash_number(row.get("hash16"), 64)
         levels = row.get("levels")
         if slot not in SLOTS:
@@ -594,7 +619,10 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
         elif candidates[0]["distance"] > MAX_OLD_DISTANCE:
             legacy_reasons[i] = "legacy_distance"
         elif gap is None:
-            legacy_reasons[i] = "legacy_no_runner_up"
+            if check == "passed":
+                direct[i] = candidates[0]["song"], candidates[0]["key"]
+            else:
+                legacy_reasons[i] = "legacy_no_runner_up"
         elif gap < MIN_OLD_GAP:
             legacy_reasons[i] = "legacy_ambiguous"
         else:

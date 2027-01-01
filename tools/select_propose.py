@@ -379,7 +379,8 @@ def page(root, rows, counts):
                               f'<figcaption>{escape(name)}</figcaption></figure>')
             fields = ("digest", "slot", "levels", "right_check", "hash8", "hash16",
                       "proposal_key", "proposal_song", "proposal_title", "candidates",
-                      "candidate_gap", "candidate_tie", "reasons", "evidence",
+                      "candidate_gap", "candidate_tie", "global_candidates", "global_gap",
+                      "single_candidate_check", "reasons", "evidence",
                       "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
             visible = {k: row.get(k) for k in fields}
             if row.get("capture_only"):
