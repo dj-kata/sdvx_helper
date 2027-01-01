@@ -39,13 +39,13 @@ class ReviewTests(unittest.TestCase):
             s.approve_batch(["chart_A_nov", "chart_C_nov"])
         self.assertFalse(s.decisions)
         # Filtering does not imply checkbox selection; only explicit sources.
-        s.approve_batch(["chart_A_nov", "chart_A_adv"])
-        self.assertEqual(set(s.decisions), {"chart_A_nov", "chart_A_adv"})
+        s.approve_batch(["chart_A_nov", "chart_B_nov"])
+        self.assertEqual(set(s.decisions), {"chart_A_nov", "chart_B_nov"})
         with self.assertRaises(ValueError):
             s.export(self.base/"unsaved")
         s.save()
         result = s.export(self.base/"out")
-        self.assertEqual(set(result), {"chart_A_nov", "chart_A_adv"})
+        self.assertEqual(set(result), {"chart_A_nov", "chart_B_nov"})
         self.assertFalse((self.base/"out/decisions.json").exists())
         self.assertTrue((self.base/"out/demo-decisions.json").is_file())
         self.assertTrue((self.base/"out/DEMO").exists())
@@ -69,7 +69,11 @@ class ReviewTests(unittest.TestCase):
 
     def test_root_correction_demotes_and_requires_review(self):
         s = self.session()
-        s.approve_batch(["chart_A_nov", "chart_A_adv", "chart_A_exh"])
+        with self.assertRaises(ValueError):
+            s.approve_batch(["chart_A_nov", "chart_A_adv", "chart_A_exh"])
+        s.approve_batch(["chart_A_nov"])
+        for dep in ("chart_A_adv", "chart_A_exh"):
+            self.approve(s, dep, s.effective_key(dep))
         s.decide("chart_A_nov", demo.chart_key("B","nov"), "pending", manual=True, reason="wrong song")
         for source in ("chart_A_adv", "chart_A_exh"):
             self.assertEqual(s.decisions[source]["status"], "pending")

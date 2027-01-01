@@ -35,7 +35,7 @@ SIZES = {
     "title.png": (384, 68),
     "title_right.png": (408, 42),
 }
-SETTINGS = {"old_roi": list(LEGACY_BOX), "old_distance_max": MAX_OLD_DISTANCE,
+SETTINGS = {"matching": "physical-levels-v2", "old_roi": list(LEGACY_BOX), "old_distance_max": MAX_OLD_DISTANCE,
             "old_gap_min": MIN_OLD_GAP, "title_cosine_min": MIN_TITLE_SIMILARITY,
             "near16_max": NEAR_NEW_DISTANCE}
 MAX_PNG_BYTES = 16 * 1024 * 1024

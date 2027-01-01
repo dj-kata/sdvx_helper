@@ -31,6 +31,11 @@ class ReviewFollowup(unittest.TestCase):
     def partial_calibration(self, isolated=False):
         root = demo.generate(self.base)
         master = self.base / "master.json"
+        data = json.loads(master.read_text(encoding="utf-8"))
+        from PIL import Image
+        with Image.open(root / "chart_A_exh" / "jacket.png") as img:
+            data["jacket"]["exh"]["A"] = demo.old_hash(img)
+        demo.write_json(master, data)
         if isolated:
             # Exercise the normal PR1 file format using a temporary in-test
             # catalogue exclusively. Never write to the repository master.
@@ -54,7 +59,7 @@ class ReviewFollowup(unittest.TestCase):
         self.assertIn(dependent, session.batch_preview([dependent])["excluded"])
         session.decide(direct, session.effective_key(direct), "approved",
                        stable_normal=True, manual=True, reason="Synthetic fixture")
-        session.approve_batch([dependent])
+        session.approve_batch(["chart_A_exh", dependent])
         session.save()
         return session, direct, dependent
 

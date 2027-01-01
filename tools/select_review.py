@@ -14,6 +14,8 @@ from tools.select_review_inputs import (
 from tools.select_review_ledger import build_ledger, assignment_keys, collaboration_payload
 from tools.select_propose import read_bytes, safe_path
 from tools.select_propose_match import NearHashIndex
+from tools.select_levels import compatible
+from tools import select_candidates as candidates
 from tools.select_portal_text import master_artist, portal_search_text
 
 STATUSES = {"pending", "approved", "rejected", "example", "reshoot"}
@@ -30,6 +32,9 @@ class ReviewSession:
         self.rows = {r["source"]: r for r in inputs.rows}
         self.state = load_state(inputs, self.work) if resume else create_work(inputs, self.work)
         self.decisions = self.state["decisions"]
+        self.chart_keys = {(c["song"], c["slot"]): k for k, c in inputs.charts.items()}
+        self.digest_counts = Counter(r.get("digest") for r in inputs.rows)
+        self.undo = {}
         self._saved_fingerprint = state_fingerprint(self.state)
         self._roots = defaultdict(set)
         self._dependents = defaultdict(set)
@@ -50,9 +55,43 @@ class ReviewSession:
                                          (self._hash_sources.keys() | self._addon_hash_songs.keys()))
         self._validate()
 
+    def apply_candidates(self, data, preview):
+        self.inputs.revalidate()
+        require(candidates.preview(self, data) == preview, "候補が変化しました")
+        prior = self.decisions.copy(), self.state["imports"].copy()
+        try:
+            for item, (status, key) in zip(data["rows"], preview, strict=True):
+                if status not in {"新規", "個別確認"}:
+                    continue
+                source = item["source"]
+                self.state["imports"][source] = dict(item)
+                self.decisions[source] = self._entry(key, "pending", False, True, status, False)
+            self._validate()
+        except Exception:
+            self.decisions.clear()
+            self.decisions.update(prior[0])
+            self.state["imports"] = prior[1]
+            self._validate()
+            raise
+
     def effective_key(self, source):
         d = self.decisions.get(source)
         return d["key"] if d is not None else self.rows[source].get("proposal_key")
+
+    def evidence(self, source):
+        row = self.rows[source]
+        roots = []
+        slots, digests = set(), set()
+        for item in row.get("evidence", []):
+            root = self.rows.get(item["source"])
+            if (not root or root["status"] != "direct" or root["proposal_song"] != row["proposal_song"]
+                    or root["digest"] != item["digest"] or root["digest"] in digests
+                    or root["slot"] == row["slot"] or root["slot"] in slots):
+                continue
+            slots.add(root["slot"])
+            digests.add(root["digest"])
+            roots.append(root["source"])
+        return roots
 
     def _basis(self, source):
         row = self.rows[source]
@@ -62,7 +101,7 @@ class ReviewSession:
         # attribution is not a change of evidence. Explicit holds and
         # corrections are. Persist the basis even for manual re-confirmation.
         roots = []
-        for root in sorted(self._roots[row["proposal_song"]]):
+        for root in sorted(self.evidence(source)):
             original = self.rows[root]["proposal_key"]
             d = self.decisions.get(root)
             if d is None or (d["key"] == original and d["status"] == "approved"):
@@ -75,9 +114,7 @@ class ReviewSession:
         r = self.rows[source]
         if r["status"] != "inferred":
             return False
-        # PR4 evidence samples may be truncated. Conservatively recheck all
-        # inferences for the original song if ANY direct seed was altered.
-        roots = self._roots[r["proposal_song"]]
+        roots = self.evidence(source)
         return not roots or any(
             s in self.decisions and
             (self.decisions[s]["key"] != self.rows[s]["proposal_key"] or
@@ -150,20 +187,8 @@ class ReviewSession:
             failures.append("右欄の難易度矛盾")
         if right.get("matched_level") not in (None, chart["level"]):
             failures.append("右欄のレベル矛盾")
-        if r.get("capture_only"):
-            from src.select_addon import SLOTS
-            master_levels = self.inputs.master["titles"][chart["song"]][3:7]
-            if (r.get("slot") != chart["slot"] or
-                    tuple(r.get("levels") or ()) != tuple(v or None for v in master_levels)):
-                failures.append("手動紐付けの難易度・全レベル列矛盾")
-        if r.get("slot") is not None and r["slot"] != chart["slot"]:
-            failures.append("左欄の難易度矛盾")
-        # A verified selected level cannot be overridden via normal approval.
-        if r.get("slot") == chart["slot"] and r.get("levels"):
-            from src.select_addon import SLOTS
-            level = r["levels"][list(SLOTS).index(chart["slot"])]
-            if level is not None and level != chart["level"]:
-                failures.append("左欄のレベル矛盾")
+        if r.get("slot") != chart["slot"] or not compatible(r, self.inputs.master["titles"][chart["song"]][3:7]):
+            failures.append("難易度・全レベル列矛盾")
         return failures
 
     def warnings(self, source):
@@ -262,67 +287,55 @@ class ReviewSession:
             keys[key] = (value, source)
             hashes[value] = song
 
-    def _batch_eligibility_reasons(self, source):
-        # Persistent eligibility, shared by the button and the validation of
-        # already-approved rows. A saved status is not evidence by itself.
+    def _batch_eligibility_reasons(self, source, selected=(), imported=False):
         r = self.rows[source]
         key = self.effective_key(source)
         failures = self._hard(source, key)
-        if r.get("capture_only") or r["status"] not in NORMAL or self.warnings(source):
+        item = self.state["imports"].get(source)
+        if imported:
+            if (not item or item["individual"] or not candidates.weak_only(r, item["song"])
+                    or key != self.chart_keys.get((item["song"], item["slot"]))):
+                failures.append("通常の手動候補ではありません")
+        elif item or r.get("capture_only") or r["status"] not in NORMAL or self.warnings(source):
             failures.append("個別確認が必要")
-        if r["status"] == "inferred" and any(
-                self._priority(s) and not (
-                    self.decisions.get(s, {}).get("status") == "approved"
-                    and self.decisions[s].get("manual") is True
-                ) for s in self._roots[r["proposal_song"]]):
-            failures.append("直接根拠も個別確認が必要")
+        if r["status"] == "inferred":
+            roots = [s for s in self.evidence(source) if s in selected or
+                     self.decisions.get(s, {}).get("status") == "approved"]
+            if len(roots) < 2 or self._lost(source):
+                failures.append("承認対象の直接根拠が2枠未満または変更済み")
         if (r.get("right_check") or {}).get("status") != "match":
             failures.append("右欄未照合")
-        if r.get("duplicate_of") and self.rows.get(r["duplicate_of"], {}).get("digest") == r.get("digest"):
-            # Choose which duplicate is representative explicitly rather
-            # than letting the batch approve multiple copies.
+        if self.digest_counts[r.get("digest")] > 1 or r.get("duplicate_of"):
             failures.append("重複撮影は個別に代表選択")
-        return list(dict.fromkeys(failures))
+        return failures
 
-    def _normal_reasons(self, source):
-        failures = self._batch_eligibility_reasons(source)
-        if self.decisions.get(source, {}).get("status") in {"approved", "rejected", "example", "reshoot"} or self.decisions.get(source, {}).get("manual"):
-            failures.append("処理済み")
-        return list(dict.fromkeys(failures))
-
-    def batch_preview(self, sources):
+    def batch_preview(self, sources, *, imported=False):
         sources = list(sources)
         require(len(sources) == len(set(sources)) and all(s in self.rows for s in sources),
                 "unknown or duplicate selection")
         eligible, excluded, changes = [], {}, []
-        temp = dict(self.decisions)
-        songs = {self.inputs.charts[self.effective_key(s)]["song"] for s in sources
-                 if self.effective_key(s) in self.inputs.charts}
-        selected_keys = Counter(self.effective_key(s) for s in sources)
-        for s in sources:
+        selected = set()
+        counts = Counter(self.effective_key(s) for s in self.rows)
+        baseline = (self.inputs.addon or {}).get("normal", {})
+        for s in sorted(sources, key=lambda s: self.rows[s]["status"] == "inferred"):
             key = self.effective_key(s)
-            reasons = self._normal_reasons(s)
-            if len(songs) != 1:
-                reasons.append("一括承認は同じ曲のみ")
-            if key is not None and selected_keys[key] > 1:
-                reasons.append("同一譜面の複数撮影から代表を1件選んでください")
-            if not reasons:
-                temp[s] = self._entry(key, "approved", True, False, "", False)
-                try:
-                    self._check_collisions(temp)
-                except ValueError as exc:
-                    reasons.append(str(exc))
-                    temp.pop(s, None)
-                    if s in self.decisions:
-                        temp[s] = self.decisions[s]
+            reasons = self._batch_eligibility_reasons(s, selected, imported)
+            d = self.decisions.get(s)
+            if d and not (imported and d["status"] == "pending" and d["reason"] == "新規"
+                          and not d["recheck"]):
+                reasons.append("処理済み")
+            if key and counts[key] > 1:
+                reasons.append("同一譜面の複数撮影")
+            if key in baseline and baseline[key] != self.rows[s]["hash16"]:
+                reasons.append("既存正常登録と同一キー別値")
             if reasons:
                 excluded[s] = reasons
             else:
                 chart = self.inputs.charts[key]
                 eligible.append(s)
+                selected.add(s)
                 changes.append(dict(source=s, key=key, title=chart["title"], slot=chart["slot"],
-                                    level=chart["level"], previous=self.decisions.get(s),
-                                    status="approved"))
+                                    level=chart["level"], previous=d, status="approved"))
         return dict(eligible=eligible, excluded=excluded, changes=changes)
 
     @staticmethod
@@ -333,6 +346,11 @@ class ReviewSession:
     def _validate(self):
         self._hash_songs_cache.clear()
         self._conflict_cache.clear()
+        for source, alias in self.state["aliases"].items():
+            require(source in self.rows and isinstance(alias, str), "invalid display alias")
+        for source, item in self.state["imports"].items():
+            require(source in self.decisions and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
+                    and candidates.verified(self.rows[source], item), "invalid imported candidate")
         for source, d in self.decisions.items():
             require(source in self.rows and isinstance(d, dict), "unknown decision source")
             require(set(d) == {"key", "status", "stable_normal", "manual", "reason", "recheck", "basis"}
@@ -359,13 +377,15 @@ class ReviewSession:
                     from tools.select_review_ui import approval_images
                     approval_images(self.inputs, self.rows[source])
             else:
-                reasons = self._batch_eligibility_reasons(source)
-                require(d["key"] == self.rows[source].get("proposal_key") and not reasons,
+                imported = source in self.state["imports"]
+                reasons = self._batch_eligibility_reasons(source, imported=imported)
+                require((imported or d["key"] == self.rows[source].get("proposal_key")) and not reasons,
                         "approval requires fresh individual confirmation: " + " / ".join(reasons))
         self._check_collisions(self.decisions)
 
-    def approve_batch(self, sources):
-        preview = self.batch_preview(sources)
+    def approve_batch(self, sources, *, imported=False):
+        self.inputs.revalidate()
+        preview = self.batch_preview(sources, imported=imported)
         require(bool(preview["eligible"]) and not preview["excluded"],
                 "承認対象外が含まれています。対象を選び直してください")
         previous = dict(self.decisions)
@@ -373,12 +393,30 @@ class ReviewSession:
             for source in preview["eligible"]:
                 self.decisions[source] = self._entry(self.effective_key(source), "approved", True, False, "", False, self._basis(source))
             self._validate()
+            self.undo = {s: (previous.get(s), self.decisions[s]) for s in preview["eligible"]}
         except Exception:
             self.decisions.clear()
             self.decisions.update(previous)
             self._hash_songs_cache.clear()
             self._conflict_cache.clear()
             raise
+
+    def undo_batch(self):
+        require(self.undo and all(self.decisions.get(s) == new for s, (_, new) in self.undo.items()),
+                "取消対象がないか個別変更されています")
+        previous = self.decisions.copy()
+        for s, (old, _) in self.undo.items():
+            if old is None:
+                self.decisions.pop(s)
+            else:
+                self.decisions[s] = old
+        try:
+            self._validate()
+        except Exception:
+            self.decisions.update(previous)
+            self._validate()
+            raise
+        self.undo.clear()
 
     def decide(self, source, key, status, *, stable_normal=False, manual=False, reason=""):
         require(source in self.rows and status in STATUSES and
@@ -427,6 +465,8 @@ class ReviewSession:
             raise
 
     def save(self):
+        if self.state["imports"]:
+            self.inputs.revalidate()
         self._validate()
         self.state = save_state(self.inputs, self.work, self.state, self.state["revision"],
                                 expected_fingerprint=self._saved_fingerprint)
@@ -451,7 +491,19 @@ class ReviewSession:
         return result
 
     def _manifest(self, result):
+        from tools.select_propose_image import TITLE_BOXES
+        observations = {}
+        for s, decision in result.items():
+            r = self.rows[s]
+            chart = self.inputs.charts[decision["key"]]
+            observations[s] = dict(song=chart["song"], slot=r["slot"], levels=r["levels"],
+                                   blank_fourth=bool(r.get("level_details") and
+                                                     r["level_details"][-1]["status"] == "blank"),
+                                   alias=self.state["aliases"].get(s), meta_sha256=r.get("meta_sha256"),
+                                   digest=r["digest"], exceptions=r.get("exception_matches", []),
+                                   reason=self.decisions[s]["reason"])
         return {"schema": "select-jacket-review-export-v1", "identity": self.inputs.identity,
+                "observations": observations, "title_regions": list(map(lambda x: [x[0], list(x[1])], TITLE_BOXES)),
                 "revision": self.state["revision"], "decisions": result,
                 "synthetic": self.inputs.synthetic}
 

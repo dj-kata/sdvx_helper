@@ -14,6 +14,7 @@ import re
 
 from src.select_addon import exception_errors, parse, require, validate, valid_hash
 from tools.select_propose import MAX_JSON_BYTES, REPO, overlap, read_bytes, safe_path
+from tools.select_levels import compatible
 from tools.select_register import add_group, scan_capture, manual_conflicts
 from tools.select_review_inputs import _registration_safe_root
 from tools.select_portal_text import master_artist, portal_search_text
@@ -47,7 +48,7 @@ def _manual_link_valid(inputs, row, key):
     levels = inputs.master["titles"][chart["song"]][3:7]
     right = row.get("right_check") or {}
     return (row.get("slot") == chart["slot"]
-            and tuple(row.get("levels") or ()) == tuple(v or None for v in levels)
+            and compatible(row, levels)
             and right.get("matched_slot") in (None, chart["slot"])
             and right.get("matched_level") in (None, chart["level"])
             and right.get("status") != "conflict"

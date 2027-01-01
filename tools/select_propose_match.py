@@ -7,6 +7,7 @@ from heapq import nsmallest
 import re
 
 import numpy as np
+from tools.select_levels import compatible, observed_levels
 from src.select_addon import SLOTS
 
 MAX_OLD_DISTANCE = 9
@@ -63,7 +64,7 @@ def _legacy_index(master, charts, exclude_songs):
 def _ranking(index, slot, observed):
     if slot not in index or observed is None:
         return []
-    # Rank distinct songs before checking level. Deterministic ordering of
+    # Rank distinct keys in the requested bucket. Deterministic ordering of
     # ties does not resolve them; a zero gap blocks direct proposals.
     scores = nsmallest(3, (((observed ^ value).bit_count(), song, key)
                            for song, key, value in index[slot]))
@@ -112,7 +113,7 @@ def _norm_sq(v):
     return float(a @ a)
 
 
-def _similarity(left, right, left_norm=None, right_norm=None):
+def _similarity(left, right, left_norm=None, right_norm=None, *, allow_scroll=False):
     """Compare every region independently. Integer threshold check is exact."""
     values = []
     for j, (a, b) in enumerate(zip(left, right, strict=True)):
@@ -127,7 +128,9 @@ def _similarity(left, right, left_norm=None, right_norm=None):
             return None
         value = dot / np.sqrt(na * nb)
         # cos >= 24/25, for integer pixels. Python ints avoid overflow.
-        if np.issubdtype(a.dtype, np.integer) and np.issubdtype(b.dtype, np.integer):
+        if allow_scroll and j == 1:
+            pass
+        elif np.issubdtype(a.dtype, np.integer) and np.issubdtype(b.dtype, np.integer):
             if dot < 0 or int(dot)**2 * 625 < int(na) * int(nb) * 576:
                 return None
         elif value < MIN_TITLE_SIMILARITY:
@@ -140,7 +143,9 @@ class TitleIndex:
     """Compare unique title pixels within equal-level buckets using bounded
     blocks. Cauchy-Schwarz on disjoint block norms gives a safe upper bound.
     """
-    def __init__(self, rows, eligible):
+    def __init__(self, rows, eligible, ambiguous=()):
+        self.ambiguous = ambiguous
+        self.rows = rows
         self.groups = []
         self.group_by_row = {}
         self.buckets = defaultdict(list)
@@ -177,7 +182,20 @@ class TitleIndex:
     def compare(self, a, b):
         if a == b:
             return [1.0, 1.0, 1.0]
-        return _similarity(self.features[a], self.features[b], self.norms[a], self.norms[b])
+        args = self.features[a], self.features[b], self.norms[a], self.norms[b]
+        exact = _similarity(*args)
+        if exact is not None:
+            return exact
+        # A group can contain several different jackets. The relaxed edge
+        # must be valid for EVERY pair it will represent.
+        left, right = self.groups[a], self.groups[b]
+        levels = observed_levels(self.rows[left[0]])
+        if not levels or levels in self.ambiguous or levels != observed_levels(self.rows[right[0]]):
+            return None
+        values = _similarity(*args, allow_scroll=True)
+        if values and all((int(self.rows[i]["hash16"], 16) ^ int(self.rows[j]["hash16"], 16)).bit_count()
+                          <= NEAR_NEW_DISTANCE for i in left for j in right):
+            return values
 
     def _block_matrix(self, ids, region, *, projection=False):
         if projection:
@@ -196,7 +214,7 @@ class TitleIndex:
                     mask = np.ones((len(left), len(right)), dtype=bool)
                     if left_pos == right_pos:
                         mask = np.triu(mask)
-                    for region in range(3):
+                    for region in (0, 2):
                         # Numerical cushion only in prefilters; exact scalar
                         # check below decides all surviving pairs.
                         upper = left_proj[region] @ self._block_matrix(right, region, projection=True).T
@@ -206,7 +224,7 @@ class TitleIndex:
                     if not mask.any():
                         continue
                     if np.count_nonzero(mask) > max(8, mask.size // 12):
-                        for region in range(3):
+                        for region in (0, 2):
                             if region not in left_full:
                                 left_full[region] = self._block_matrix(left, region)
                             dots = left_full[region] @ self._block_matrix(right, region).T
@@ -388,11 +406,18 @@ def _infer(rows, master, title_index, direct, targets, chart_by_song_slot):
                     if song not in found and len(found) >= 2:
                         continue
                     entry = found.setdefault(song, {"count": 0, "samples": []})
-                    entry["count"] += len(indexes)
-                    for i in indexes[:EVIDENCE_LIMIT - len(entry["samples"])]:
+                    if source_slot in entry.setdefault("slots", set()):
+                        continue
+                    for i in indexes:
                         row = rows[i]
+                        if row["digest"] in entry.setdefault("digests", set()):
+                            continue
+                        entry["slots"].add(source_slot)
+                        entry["digests"].add(row["digest"])
+                        entry["count"] += 1
                         entry["samples"].append({"source": row["source"], "digest": row["digest"],
                                                  "similarities": similarities})
+                        break
 
     for a, b, similarities in title_index.pairs():
         collect(a, b, similarities)
@@ -409,14 +434,14 @@ def _infer(rows, master, title_index, direct, targets, chart_by_song_slot):
             continue
         song, entry = next(iter(found.items()))
         # A near legacy match for a different song must not be overridden.
-        if any(c["song"] != song and c["distance"] <= MAX_OLD_DISTANCE for c in row["candidates"]):
+        if any(c["song"] != song and c["distance"] <= MAX_OLD_DISTANCE for c in row["candidates"] + row["global_candidates"]):
             _add(rows, [i], "strong_legacy_conflict")
             continue
         key = chart_by_song_slot.get((song, row["slot"]))
         if key is None:
             _add(rows, [i], "inferred_chart_missing")
             continue
-        if tuple(row["levels"]) != _master_levels(master, song):
+        if not compatible(row, _master_levels(master, song)):
             _add(rows, [i], "inferred_level_mismatch")
             continue
         inferred[i] = (song, key)
@@ -478,6 +503,21 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
     rows.sort(key=lambda row: row["source"])
     legacy = _legacy_index(master, charts, exclude_songs)
     chart_by_song_slot = {(c["song"], c["slot"]): key for key, c in charts.items()}
+    buckets = defaultdict(list)
+    ambiguous = set()
+    names = set()
+    for song, info in master["titles"].items():
+        levels = _master_levels(master, song)
+        for prefix in (levels, levels[:3]):
+            identity = prefix, info[0].casefold()
+            if identity in names:
+                ambiguous.add(prefix)
+            names.add(identity)
+    for slot, entries in legacy.items():
+        for song, key, value in entries:
+            levels = _master_levels(master, song)
+            for prefix in (levels, levels[:3]):
+                buckets[slot, prefix].append((song, key, value))
     rank_cache, duplicate = {}, {}
     eligible, direct, legacy_reasons = set(), {}, {}
     for i, row in enumerate(rows):
@@ -496,9 +536,14 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
         if digest is not None:
             duplicate.setdefault(identity, row["source"])
         slot, observed = row.get("slot"), _hash_number(row.get("hash8"), 16)
-        cache_key = slot, observed
+        measured = observed_levels(row)
+        global_key = slot, observed
+        if global_key not in rank_cache:
+            rank_cache[global_key] = _ranking(legacy, slot, observed)
+        row["global_candidates"] = rank_cache[global_key]
+        cache_key = slot, observed, measured
         if cache_key not in rank_cache:
-            rank_cache[cache_key] = _ranking(legacy, slot, observed)
+            rank_cache[cache_key] = _ranking(buckets, (slot, measured), observed)
         candidates = [dict(c, title=charts[c["key"]]["title"], level=charts[c["key"]]["level"])
                       for c in rank_cache[cache_key]]
         gap = candidates[1]["distance"] - candidates[0]["distance"] if len(candidates) > 1 else None
@@ -514,6 +559,8 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
             _add(rows, [i], "levels_unavailable")
         elif slot in SLOTS and levels[list(SLOTS).index(slot)] is None:
             _add(rows, [i], "selected_level_blank")
+        if not measured:
+            _add(rows, [i], "levels_unavailable")
         if _feature_data(row.get("features")) is None:
             _add(rows, [i], "title_unavailable")
         if row.get("capture_only"):
@@ -522,12 +569,21 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
         if row.get("invalid") or row["reasons"]:
             continue
         eligible.add(i)
-        if not candidates:
+        global_top = row["global_candidates"]
+        # Keep strong contradictions visible, including exact legacy hashes
+        # shared by different songs across incompatible level buckets.
+        if global_top and global_top[0]["distance"] <= MAX_OLD_DISTANCE and (
+                not candidates or (global_top[0]["song"] != candidates[0]["song"]
+                and (global_top[0]["distance"] == 0 or
+                     candidates[0]["distance"] - global_top[0]["distance"] >= MIN_OLD_GAP))):
+            _add(rows, [i], "legacy_level_mismatch")
+        elif candidates and any(c["song"] != candidates[0]["song"] and c["distance"] == candidates[0]["distance"]
+                                for c in global_top if c["distance"] <= MAX_OLD_DISTANCE):
+            legacy_reasons[i] = "legacy_ambiguous"
+        elif not candidates:
             legacy_reasons[i] = "legacy_no_candidate"
         elif candidates[0]["distance"] > MAX_OLD_DISTANCE:
             legacy_reasons[i] = "legacy_distance"
-        elif tuple(levels) != _master_levels(master, candidates[0]["song"]):
-            _add(rows, [i], "legacy_level_mismatch")
         elif gap is None:
             legacy_reasons[i] = "legacy_no_runner_up"
         elif gap < MIN_OLD_GAP:
@@ -536,7 +592,7 @@ def propose(rows, master, charts, addon=None, condition=None, exclude_songs=()):
             direct[i] = candidates[0]["song"], candidates[0]["key"]
 
     _check_exceptions(rows, addon, condition)
-    index = TitleIndex(rows, sorted(eligible))
+    index = TitleIndex(rows, sorted(eligible), ambiguous)
     direct = {i: value for i, value in direct.items() if i in eligible and not rows[i]["reasons"]}
     _title_conflicts(rows, index, direct, eligible)
     _addon_conflicts(rows, charts, addon, direct)

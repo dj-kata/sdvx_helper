@@ -47,15 +47,12 @@ class ReviewFixture(unittest.TestCase):
         del data["decisions"][source]
         demo.write_json(path, data)
 
-    def test_r13_verified_root_need_not_have_individual_decision(self):
+    def test_single_verified_root_is_insufficient(self):
         s = self.create_demo()
         root, dep = "chart_A_nov", "chart_A_adv"
         self.approve_one(s, root)
-        s.approve_batch([dep])
-        s.save()
-        self.remove_root_decision(root)
-        restored = ReviewSession(s.inputs, self.work, resume=True)
-        self.assertEqual(restored.export(self.base / "out")[dep]["status"], "approved")
+        with self.assertRaises(ValueError):
+            s.approve_batch([dep])
 
     def test_r13_independently_confirmed_inference_not_batch(self):
         s = self.create_demo(unverified=True)
@@ -75,7 +72,7 @@ class ReviewFixture(unittest.TestCase):
         self.assertEqual(s.rows[dep]["status"], "inferred")
         self.assertIn(dep, s.batch_preview([dep])["excluded"])
         self.approve_one(s, root)
-        s.approve_batch([dep])
+        s.approve_batch([other, dep])
         s.save()
         confirmed = s.decisions.pop(root)
         with self.assertRaisesRegex(ValueError, "直接根拠"):

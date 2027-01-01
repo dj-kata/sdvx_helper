@@ -132,11 +132,12 @@ class ProposalMatchingTests(unittest.TestCase):
         self.assertEqual(out["status"], "review")
         self.assertIsNone(out["candidate_gap"])
 
-    def test_legacy_rank_before_level_and_phantom_append(self):
+    def test_global_rank_and_filtered_rank_and_phantom_append(self):
         m = master("0000000000000000", "000000000000000f")
         m["titles"]["A"][3] = 4
         out = propose([row("sample")], m)["sample"]
-        self.assertEqual(out["candidates"][0]["song"], "A")
+        self.assertEqual(out["global_candidates"][0]["song"], "A")
+        self.assertEqual(out["candidates"][0]["song"], "B")
         self.assertIn("legacy_level_mismatch", out["reasons"])
         self.assertIsNone(out["proposal_key"])
         m["titles"]["A"][6] = 0
@@ -285,7 +286,7 @@ class ProposalIndexTests(unittest.TestCase):
                 if captures[index.groups[a][0]]["levels"] != captures[index.groups[b][0]]["levels"]:
                     continue
                 valid = True
-                for x, y in zip(fa, fb):
+                for x, y in zip(fa[::2], fb[::2]):  # identical jackets permit artist scrolling
                     # Independent Python scalar integer comparison, not dot().
                     dot = sum(int(p)*int(q) for p, q in zip(x,y))
                     nx = sum(int(p)**2 for p in x)
