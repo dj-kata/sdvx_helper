@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from src.select_addon import parse
 from tools import select_propose as proposal
 from tools.select_progress import atomic
+from tools.select_propose_match import title_trace, title_components
 from tools.select_snapshot import Snapshot, recording
 
 
@@ -51,6 +52,7 @@ class Inputs:
     protected_paths: tuple
     _snapshot: Snapshot
     problem: str = ""
+    title_links: dict | None = None
 
     def __post_init__(self):
         self._memory = self._memory_hash()
@@ -61,7 +63,7 @@ class Inputs:
         return _canonical_hash(([str(path) for path in paths], self.condition,
                                 self.identity, self.rows, self.charts, self.header,
                                 self.master["titles"], self.master["jacket"], self.addon,
-                                proposal.SETTINGS, proposal.SIZES))
+                                self.title_links, proposal.SETTINGS, proposal.SIZES))
 
     @property
     def changed(self):
@@ -118,6 +120,11 @@ def load_inputs(root, report, calibration, *, addon=None, condition=None,
 
 
 def _verified(root, report, calibration, addon, condition, synthetic_master, trace, *, out=None):
+    with title_trace() as parents:
+        return _analyze(root, report, calibration, addon, condition, synthetic_master, trace, parents, out)
+
+
+def _analyze(root, report, calibration, addon, condition, synthetic_master, trace, parents, out):
     result = None
     if out is not None:
         result = proposal.run(root, out, calibration, addon=addon, condition=condition,
@@ -194,7 +201,8 @@ def _verified(root, report, calibration, addon, condition, synthetic_master, tra
         sorted((str(path), size, digest.hex()) for path, (size, digest) in snapshot.files.items())
     ])
     return Inputs(root, report, calibration, addon_path, condition, synthetic_master,
-                  rows, charts, master, header, addon_data, identity, protected, snapshot)
+                  rows, charts, master, header, addon_data, identity, protected, snapshot,
+                  title_links=title_components(parents))
 
 
 def _validate_destination(inputs, out, extra, *, new):

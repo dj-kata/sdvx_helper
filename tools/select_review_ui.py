@@ -1040,7 +1040,7 @@ def run_ui(session=None, *, loader=None):
                                     "訂正元: " + describe(session.effective_key(source), identity=True) +
                                     "\n訂正先: " + describe(key, identity=True) +
                                     "\nこの行だけを訂正します。他の枠への自動伝播・自動承認はありません。"):
-                self.apply_decision(source, key, "pending", manual=True, reason="個別に曲・枠を訂正")
+                self.apply_decision(source, key, "pending", manual=True, corrected=True, reason="個別に曲・枠を訂正")
 
         def approve_one(self):
             if self.row is None:
@@ -1056,10 +1056,19 @@ def run_ui(session=None, *, loader=None):
                     "\nこの撮影だけ通常承認します。競合や既知例外など解決できない警告が残る場合は中止します。")
             manual_only = bool(self.row.get("capture_only"))
             try:
+                resolving = session.needs_resolution(source)
+                comparisons = session.resolution_rows(source, key)
+                if resolving:
+                    for row, target in comparisons:
+                        name = row["source"]
+                        body += ("\n" + name + " → " + describe(target, identity=True) +
+                                 " / 実機表示名: " + (session.state["aliases"].get(name) or "なし") +
+                                 " / 元警告: " + "、".join(row["reasons"]))
                 accepted = confirmation(self, "撮影のみの個別紐付け" if manual_only else "個別の通常承認", body,
-                    checkbox=("確認可能な文字断片・原寸画像・実在枠・全レベル列・警告と自分の紐付け根拠を確認し、この撮影だけを確定する"
+                    checkbox=("全画像・曲名・別名・アーティスト・警告・左右のレベルを目視確認し、共通・無効画像でなく同一曲の別枠と判断した"
+                              if resolving else "確認可能な文字断片・原寸画像・実在枠・全レベル列・警告と自分の紐付け根拠を確認し、この撮影だけを確定する"
                               if manual_only else "画像・左右曲名・アーティスト・曲・実在枠・レベルを目視確認し、安定した通常画像だと判断した"),
-                    comparison_rows=[(self.row, key)])
+                    comparison_rows=comparisons)
             except (OSError, ValueError) as exc:
                 error(self, exc)
                 return
@@ -1072,7 +1081,7 @@ def run_ui(session=None, *, loader=None):
                         self.status.setText("根拠が未入力のため承認していません。")
                         return
                 self.apply_decision(source, key, "approved", stable_normal=True, manual=True,
-                                    reason=reason)
+                                    reason=reason, confirmed_same_song=resolving)
 
         def mark(self, status):
             if self.query_timer.isActive():

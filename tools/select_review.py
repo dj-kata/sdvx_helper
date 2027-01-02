@@ -25,6 +25,7 @@ STATUSES = {"pending", "approved", "rejected", "example", "reshoot"}
 HARD_REASONS = {"transition", "invalid_meta", "flat_jacket", "jacket_unavailable",
                 "known_exception", "right_conflict", "title_song_conflict",
                 "batch_near_other_song", "addon_near_other_song"}
+RESOLVABLE = {"batch_near_other_song", "title_song_conflict"}
 EXAMPLE_HINT = "先に『曲・枠を訂正』で曲と譜面を指定してください"
 NORMAL = {"direct", "inferred"}
 
@@ -60,6 +61,9 @@ class ReviewSession:
                 self._hash_sources[r['hash16']].append(r['source'])
             if r["status"] == "inferred":
                 self._dependents[r["proposal_song"]].add(r["source"])
+        self._title_members = defaultdict(set)
+        for source, root in (getattr(inputs, "title_links", None) or {}).items():
+            self._title_members[root].add(source)
         self._addon_hash_songs = defaultdict(set)
         for key, value in (inputs.addon or {}).get("normal", {}).items():
             self._addon_hash_songs[value].add(inputs.charts[key]["song"])
@@ -277,12 +281,86 @@ class ReviewSession:
                     return True
         return False
 
-    def _hard(self, source, key, *, example=False):
+    def needs_resolution(self, source):
+        return bool(RESOLVABLE.intersection(self.rows[source].get("reasons", ())))
+
+    def _related(self, source):
+        """Expand the union of actual title conflicts and all near jackets.
+
+        A connected component is a veto set, never evidence of identity.
+        More than four observations cannot be distinct slots of one song.
+        """
+        links = getattr(self.inputs, "title_links", None) or {}
+        seen, todo = set(), {source}
+        while todo:
+            current = todo.pop()
+            seen.add(current)
+            row = self.rows[current]
+            peers = set(self._title_members.get(links.get(current), ()))
+            if "title_song_conflict" in row["reasons"]:
+                require(peers - {current}, "曲名競合の根拠不足")
+            near = {s for h in self._near_values(row.get("hash16"))
+                    for s in self._hash_sources.get(h, ())}
+            if "batch_near_other_song" in row["reasons"]:
+                require(near - {current}, "近似競合の根拠不足")
+            peers.update(near)
+            peers.update(row.get("conflict_sources", ()))
+            require(peers <= self.rows.keys(), "競合相手が見つかりません")
+            todo.update(peers - seen)
+            require(len(seen) + len(todo) <= 4, "競合が4枠を超えています（共通画像・重複を確認）")
+        require(len(seen) >= 2, "競合相手が未確認です")
+        return [source, *sorted(seen - {source})]
+
+    def resolution_rows(self, source, key):
+        if not self.needs_resolution(source):
+            return [(self.rows[source], key)]
+        require(key in self.inputs.charts and key == self.effective_key(source),
+                "先に「曲・枠を訂正」で承認先を指定してください")
+        song = self.inputs.charts[key]["song"]
+        slots, result = set(), []
+        for other in self._related(source):
+            d = self.decisions.get(other, {})
+            row = self.rows[other]
+            k = d.get("key")
+            require(k in self.inputs.charts and not d["recheck"] and (
+                (d["status"] == "pending" and d["manual"] and d.get("corrected") is True)
+                or (d["status"] == "approved" and d["stable_normal"])),
+                f"{other}: 曲・枠を訂正して保留にしてください")
+            chart = self.inputs.charts[k]
+            require(chart["song"] == song and chart["slot"] not in slots,
+                    f"{other}: 別曲または同枠の競合")
+            slots.add(chart["slot"])
+            require(not row.get("capture_only") and valid_hash(row.get("digest"))
+                    and not row.get("duplicate_of") and self.digest_counts[row["digest"]] == 1
+                    and not {"same_slot_conflict", "addon_same_key_conflict"}.intersection(row["reasons"]),
+                    f"{other}: 重複または対象外の撮影")
+            failures = self._hard(other, k, resolving=True)
+            require(not failures, f"{other}: " + " / ".join(failures))
+            existing = (self.inputs.addon or {}).get("normal", {}).get(k)
+            require(existing in (None, row["hash16"]), "既存登録と別値")
+            result.append((row, k))
+        keys = {k for _, k in result}
+        members = {r["source"] for r, _ in result}
+        for other in self.rows:
+            if other not in members and self.effective_key(other) in keys:
+                require(self.decisions.get(other, {}).get("status") in {"rejected", "reshoot"},
+                        f"{other}: 訂正先の譜面が重複しています")
+        return result
+
+    def _resolution_stamp(self, source, key, reason):
+        evidence = [(r["source"], k, r["digest"], r["hash16"], r["reasons"],
+                     self.state["aliases"].get(r["source"]))
+                    for r, k in self.resolution_rows(source, key)]
+        return state_fingerprint(["same-song-v1", evidence, reason])
+
+    def _hard(self, source, key, *, example=False, resolving=False):
         r = self.rows[source]
         reasons = set(r.get("reasons", ()))
         if example:
             # A sample describes the conflict itself; it is not a normal approval.
             reasons -= {"known_exception", "batch_near_other_song", "addon_near_other_song"}
+        if resolving and not example:
+            reasons -= RESOLVABLE
         failures = sorted(reasons & HARD_REASONS)
         if r.get("invalid") or r["status"] == "invalid" or not valid_hash(r.get("hash16")):
             failures.append("無効・不安定な画像")
@@ -480,7 +558,17 @@ class ReviewSession:
                     and candidates.verified(self.rows[source], item), "invalid imported candidate")
         for source, d in self.decisions.items():
             require(source in self.rows and isinstance(d, dict), "unknown decision source")
-            require(set(d) == {"key", "status", "stable_normal", "manual", "reason", "recheck", "basis"}
+            extra = set()
+            if "corrected" in d:
+                require(d["corrected"] is True
+                        and d.get("status") == "pending" and d.get("manual") and d.get("key"),
+                        "invalid correction")
+                extra.add("corrected")
+            if "resolution" in d:
+                require(self.needs_resolution(source) and d.get("status") == "approved"
+                        and d.get("manual") and valid_hash(d["resolution"]), "invalid resolution")
+                extra.add("resolution")
+            require(set(d) - extra == {"key", "status", "stable_normal", "manual", "reason", "recheck", "basis"}
                     and d["status"] in STATUSES and (d["key"] is None or d["key"] in self.inputs.charts)
                     and type(d["stable_normal"]) is bool and type(d["manual"]) is bool
                     and type(d["recheck"]) is bool and isinstance(d["reason"], str) and (d["basis"] is None or isinstance(d["basis"], str)),
@@ -500,7 +588,12 @@ class ReviewSession:
         for source, d in self.decisions.items():
             if d["status"] != "approved":
                 continue
-            require(d["stable_normal"] and not d["recheck"] and d["basis"] == self._basis(source) and not self._hard(source, d["key"]),
+            resolved = self.needs_resolution(source)
+            if resolved:
+                require(d["manual"] and d.get("resolution") == self._resolution_stamp(
+                    source, d["key"], d["reason"]), "競合の確認内容が変わりました。先に承認を保留へ戻してください")
+            require(d["stable_normal"] and not d["recheck"] and d["basis"] == self._basis(source)
+                    and not self._hard(source, d["key"], resolving=resolved),
                     "unsafe approval")
             if d["manual"]:
                 require(bool(d["reason"].strip()), "individual confirmation required")
@@ -562,7 +655,8 @@ class ReviewSession:
             raise
         self.undo.clear()
 
-    def decide(self, source, key, status, *, stable_normal=False, manual=False, reason=""):
+    def decide(self, source, key, status, *, stable_normal=False, manual=False, reason="",
+               corrected=False, confirmed_same_song=False):
         self.check_memory()
         require(source in self.rows and status in STATUSES and
                 (key is None or key in self.inputs.charts), "unknown source/key/status")
@@ -571,7 +665,14 @@ class ReviewSession:
         require(status != "approved" or (manual and stable_normal and reason.strip()),
                 "個別承認には画像・曲・枠・警告・安定通常画像の明示確認が必要")
         require(status == "approved" or not stable_normal, "未承認の通常フラグ")
-        if status == "approved":
+        stamp = None
+        if status == "approved" and self.needs_resolution(source):
+            require(confirmed_same_song is True, "競合相手と同一曲の別枠であることを確認してください")
+            from tools.select_review_ui import approval_images
+            for row, _ in self.resolution_rows(source, key):
+                approval_images(self.inputs, row)
+            stamp = self._resolution_stamp(source, key, reason)
+        elif status == "approved":
             require(not self._hard(source, key), "承認不可: " + ", ".join(self._hard(source, key)))
         if status == "example":
             require(key is not None, EXAMPLE_HINT)
@@ -583,6 +684,11 @@ class ReviewSession:
         self._conflict_cache.clear()
         self.decisions[source] = self._entry(key, status, stable_normal, manual, reason, False, self._basis(source) if status == "approved" else None)
         row = self.rows[source]
+        if status == "pending" and (corrected is True or (
+                previous.get(source, {}).get("resolution") and previous[source]["key"] == key and manual)):
+            self.decisions[source]["corrected"] = True
+        if stamp:
+            self.decisions[source]["resolution"] = stamp
         # No propagation of the operator's corrected attribution. A changed
         # direct decision invalidates prior approvals of dependent rows.
         if row["status"] == "direct":
@@ -622,10 +728,20 @@ class ReviewSession:
         if alias == self.state["aliases"].get(source, ""):
             return
         require(not alias or can_alias(self, source), "同じ曲の1枠根拠による一括承認を先に解除してください")
+        for other, decision in self.decisions.items():
+            if other != source and decision.get("resolution") and source in self._related(other):
+                raise ValueError("競合相手の承認を保留に戻してから実機表示名を変更してください")
         if self.decisions.get(source, {}).get("status") in {"approved", "example"}:
             self.decide(source, self.effective_key(source), "pending", manual=True,
                         reason="実機表示名変更・再確認")
-        self.state["aliases"][source] = alias
+        aliases = self.state["aliases"]
+        previous = aliases.copy()
+        aliases[source] = alias
+        try:
+            self._validate()
+        except Exception:
+            self.state["aliases"] = previous
+            raise
 
     def save(self):
         self.check_memory(draft=True)
@@ -635,6 +751,18 @@ class ReviewSession:
             if not self.inputs.changed:
                 raise
         self._validate(draft=True)
+        from tools.select_review_ui import approval_images
+        checked = set()
+        for source, decision in self.decisions.items():
+            if decision.get("resolution") and not self.inputs.changed:
+                for other in self._related(source):
+                    if other not in checked:
+                        try:
+                            approval_images(self.inputs, self.rows[other])
+                        except (OSError, ValueError) as exc:
+                            self.mark_changed(exc)
+                            break
+                        checked.add(other)
         if self.inputs.changed:
             self.state["unverified"] = True
         if not self.dirty():

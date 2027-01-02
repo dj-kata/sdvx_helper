@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from heapq import nsmallest
 import re
@@ -275,6 +277,33 @@ class TitleIndex:
         self._cache = cache
 
 
+# Session-only side channel. Never trust the truncated report examples
+# as a complete list of title conflicts, or change the PR4 report format.
+_title_trace = ContextVar("title_trace", default=None)
+
+
+@contextmanager
+def title_trace():
+    parents = {}
+    token = _title_trace.set(parents)
+    try:
+        yield parents
+    finally:
+        _title_trace.reset(token)
+
+
+def _root(parents, source):
+    parents.setdefault(source, source)
+    while parents[source] != source:
+        parents[source] = parents[parents[source]]
+        source = parents[source]
+    return source
+
+
+def title_components(parents):
+    return {s: _root(parents, s) for s in parents}
+
+
 def _title_conflicts(rows, index, direct, eligible):
     by_group = []
     for group in index.groups:
@@ -292,6 +321,11 @@ def _title_conflicts(rows, index, direct, eligible):
         if left_seeds and right_seeds and len(left_seeds.keys() | right_seeds.keys()) > 1:
             li = [i for seed in left_seeds.values() for i in seed]
             ri = [i for seed in right_seeds.values() for i in seed]
+            parents = _title_trace.get()
+            if parents is not None:
+                root = _root(parents, rows[li[0]]["source"])
+                for i in li + ri:
+                    parents[_root(parents, rows[i]["source"])] = root
             _add(rows, li, "title_song_conflict", rows[ri[0]]["source"])
             _add(rows, ri, "title_song_conflict", rows[li[0]]["source"])
         for slot in left_slots.keys() & right_slots.keys():
