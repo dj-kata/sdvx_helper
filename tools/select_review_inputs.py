@@ -425,7 +425,7 @@ def _validate_state(inputs, state):
                      and all(isinstance(path, str) and isinstance(digest, str)
                              and re.fullmatch(r"[0-9a-f]{64}", digest)
                              for path, digest in state.get("candidate_files", {}).items())
-                     and set(state) - {"overview", "candidate_files", "unverified"} == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position", "individual"}
+                     and set(state) - {"overview", "candidate_files", "unverified", "reading_holds"} == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position", "individual"}
                      and isinstance(state["individual"], dict)
                      and isinstance(state["imports"], dict) and isinstance(state["aliases"], dict)
                      and type(state["position"]) is int and state["position"] >= 0
@@ -434,6 +434,12 @@ def _validate_state(inputs, state):
                      and type(state["revision"]) is int and state["revision"] >= 0
                      and isinstance(state["decisions"], dict),
                      "state does not match these verified inputs")
+    if "reading_holds" in state:
+        holds = state["reading_holds"]
+        sources = {row["source"] for row in inputs.rows}
+        proposal.require(isinstance(holds, list)
+                         and all(isinstance(s, str) and s in sources for s in holds)
+                         and len(holds) == len(set(holds)), "invalid reading holds")
     # Old drafts only contain the pixel fallback. Do not migrate on read:
     # the unchanged envelope is also used to detect concurrent edits.
     if "overview" in state:
