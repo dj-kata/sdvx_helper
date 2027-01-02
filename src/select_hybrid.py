@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass
 from heapq import nsmallest
 from pathlib import Path
 
+from src import select_addon
 from src.select_addon import SLOTS, read, require, valid_hash
 
 
@@ -25,13 +26,19 @@ class Limits:
 
 
 DEFAULT = Limits(8, 8, 10000)
-RADIUS = 16
+# Transitional adapter: main prior to #102 has no shared exception policy.
+RADIUS = getattr(select_addon, "EXCEPTION_RADIUS", 16)
+within_exception = getattr(select_addon, "within_exception", lambda distance: distance <= RADIUS)
+exception_applies = getattr(
+    select_addon, "exception_applies",
+    lambda group, condition: not condition or condition == "all" or group["condition"] in ("all", condition),
+)
 VERSION = "select-priority-v1"
 
 
 def candidate(index, report_sha, counts):
     return {
-        **index.header, "logic": VERSION, "state": "candidate",
+        **index.header, "approval_version": 1, "logic": VERSION, "state": "candidate",
         "condition": "jp", "source": "spout", "exception_radius": RADIUS,
         "report_sha256": report_sha,
         "slots": {slot: {"enabled": True, "limits": asdict(DEFAULT),
@@ -42,7 +49,10 @@ def candidate(index, report_sha, counts):
 def validate_approval(index, config):
     """Checks provenance bindings and counts, not human review or a signature."""
     require(index.condition == "jp", "wrong condition")
-    header = {**index.header, "logic": VERSION, "state": "approved",
+    require(isinstance(config, dict) and config.get("state") == "approved", "not approved")
+    require(valid_hash(index.header["master"]) and valid_hash(index.header["addon_sha256"]),
+            "invalid data identity")
+    header = {**index.header, "approval_version": 1, "logic": VERSION, "state": "approved",
               "condition": "jp", "source": "spout", "exception_radius": RADIUS}
     require(isinstance(config, dict) and set(config) == set(header) | {"slots", "report_sha256"}
             and all(type(config[k]) is type(v) and config[k] == v for k, v in header.items())
@@ -118,7 +128,7 @@ def evaluate(index, value, slot, margin, *, exclude_song=None):
     if valid:
         for name, group, samples in index.groups:
             distance = min((value ^ ref).bit_count() for ref in samples)
-            if distance <= RADIUS:
+            if within_exception(distance):
                 exceptions.append(dict(group=name, distance=distance,
                                        **{k: group[k] for k in ("kind", "condition", "songs", "incomplete")}))
     result = rank([((value ^ ref).bit_count(), key)
@@ -132,17 +142,26 @@ def evaluate(index, value, slot, margin, *, exclude_song=None):
 
 
 class Hybrid:
-    def __init__(self, index, path):
+    def __init__(self, index, path, *, approval=None):
         self.limits = {}
         self.coverage = {}
         for slot, total in index.totals.items():
             normal = len(index.slots.get(slot, {}))
             self.coverage[slot] = {"normal": normal, "verified_exception": 0, "missing": total - normal}
-        if path:
+        self.status = "absent"
+        if path or approval is not None:
             try:
-                self.limits = validate_approval(index, read(Path(path)))
-            except (OSError, ValueError, KeyError, TypeError, RecursionError):
-                pass
+                data = read(Path(path)) if path else approval
+                self.limits = validate_approval(index, data)
+                self.status = "validated"
+            except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+                # Don't print the external path or any content from untrusted inputs.
+                self.status = "invalid"
+                if isinstance(exc, ValueError) and str(exc) in {
+                        "not approved", "wrong condition", "stale approval", "invalid slots",
+                        "invalid rule", "unreviewed limits", "bad counts", "unqualified slot",
+                        "no approved slot", "invalid data identity"}:
+                    self.status = str(exc)
 
     def use_priority(self, source_ok, slot, margin):
         # Uncertain frames cannot establish that we are in an unapproved slot.

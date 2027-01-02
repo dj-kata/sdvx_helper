@@ -2,7 +2,7 @@
 
 正式承認でも配布版の起動でもない。ゲーム表示が日本語かどうかはUI言語から推測できないため、ゲーム自体を見て確認する。通常起動では「言語 → ゲーム画面は日本語（Spout・今回のみ）」は未確認が初期値。Spout以外では無効。送信元名や取得方式の変更で解除。同じ送信元名で別の言語に切り替える前は手動で外す。承認がない通常版はチェックしても新方式を採用しない。
 
-1. 通常版を終了。OBSのゲーム映像のみをSpoutで送る。配信、ポータル連携、外部送信、他アカウント切替、実データの取込はしない。ローカルの空き容量を数GB確保。Windows PowerShell 5.1でPR Dの**確認したHEADの作業ツリー直下**へ。Windows用uvの依存導入済み環境を利用。配布版にはこのランチャーを含めない。
+1. 通常版を終了。OBSのゲーム映像のみをSpoutで送る。配信、ポータル連携、外部送信、他アカウント切替、実データの取込はしない。ローカルの空き容量を数GB確保。Windows PowerShell 5.1でPR Dの**確認したHEADの作業ツリー直下**へ。Windows用uvの一時環境を利用。配布版にはこのランチャーを含めない。
 2. 下記で起動する。ゲームの言語が日本語でない場合は実行しない。各試行で指定した作業親の下に一意の select-test-* を作る。Gitの追跡対象だけを指定SHAから展開し、その app 内に新しい設定と空DBを作る。原本の設定やスコアをコピーしない。実行中にaddonは変更しない。
 
 ```powershell
@@ -16,7 +16,7 @@ $head = (Read-Host 'PR D 検証対象 HEAD 40桁').Trim()
 $addon = (Read-Host '検証用 addon.json のフルパス').Trim('"')
 $parent = (Read-Host '原本・アプリ外の作業親フォルダ（既存）').Trim('"')
 $sender = 'Spout_OBS_Filter' # 実際の送信元名に変更
-& $uv run --no-sync python -I -B tools/select_transition.py --head $head --japanese --addon $addon --parent $parent --sender $sender --seconds 600
+& $uv run --isolated --locked --python 3.12 python -I -B tools/select_transition.py --head $head --japanese --addon $addon --parent $parent --sender $sender --seconds 600
 if ($LASTEXITCODE) { throw '試験未完了' }
 ```
 

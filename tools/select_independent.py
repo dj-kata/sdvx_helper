@@ -16,6 +16,7 @@ import numpy as np
 
 from src.select_addon import SLOTS, parse, require, valid_hash
 from src.select_ahash16 import select_hash
+from src.select_hybrid import DEFAULT, RADIUS
 from tools import select_propose as io
 from tools.select_capture import capture_digest
 from tools.select_collection_capture import BOXES, Catalog, load_calibration
@@ -35,7 +36,8 @@ CHECKS = {
     "T6": ["isolated_same_decision", "title_slot_pb_jacket", "websocket", "manual",
            "held_no_auto_write", "unhide", "select_play_result", "legacy_result"],
 }
-CONDITIONS = dict(game="jp", source="spout", radius=16, distance=8, gap=8, tab=10000)
+CONDITIONS = dict(game="jp", source="spout", radius=RADIUS, distance=DEFAULT.max_distance,
+                  gap=DEFAULT.min_gap, tab=DEFAULT.min_tab_margin)
 
 
 def packed(obj):

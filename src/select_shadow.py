@@ -12,7 +12,7 @@ from time import perf_counter_ns
 from src.funcs import calc_chart_id
 from src.select_addon import catalog, exception_errors, parse, require, validate
 from src.select_ahash16 import ALGORITHM, select_hash
-from src.select_hybrid import Decision, Hybrid, evaluate, rank
+from src.select_hybrid import Decision, Hybrid, evaluate, exception_applies, rank
 
 # CLOSE_GAP is diagnostic only. Hybrid also holds known exceptions within this radius.
 CLOSE_GAP = 4
@@ -20,7 +20,9 @@ CLOSE_GAP = 4
 
 class Shadow:
     def __init__(self, master, titles, path, condition):
-        payload = path.read_bytes()
+        payload = path if isinstance(path, bytes) else path.read_bytes()
+        self.origin = "embedded" if isinstance(path, bytes) else "external"
+        self.source_path = None if isinstance(path, bytes) else path
         data = parse(payload)
         self.header = {
             "master": master,
@@ -51,7 +53,7 @@ class Shadow:
             require(
                 owners.keys().isdisjoint(group["samples"]), "exception used as normal"
             )
-            if condition and group["condition"] not in ("all", condition):
+            if not exception_applies(group, condition):
                 continue
             self.groups.append((name, group, [int(h, 16) for h in group["samples"]]))
         self.configure_log()
@@ -132,6 +134,7 @@ class Shadow:
             mode="hybrid" if self.hybrid else "shadow",
             decision=decision.reason, held=decision.held, switched=priority,
             selected_key=result["selected_key"] if priority else legacy_key,
+            approval=self.hybrid.status if self.hybrid else None,
             coverage=self.hybrid.coverage.get(slot) if self.hybrid else None,
         )
         self.last = {**record, "legacy_ns": legacy_ns, "shadow_ns": shadow_ns}
@@ -147,23 +150,23 @@ class Shadow:
         return decision
 
 
-def load_shadow(payload, titles, previous):
+def load_shadow(payload, titles, previous, *, embedded=None, approval=None):
+    """Consume #102's checked inner bytes/object. Never decode a distribution ZIP here."""
     mode = os.getenv("SDVXH_SELECT_MODE", "legacy")
     if mode not in ("shadow", "hybrid"):
         return None
     master = sha256(payload).hexdigest()
-    condition = os.getenv("SDVXH_SELECT_CONDITION", "")
+    external = "SDVXH_SELECT_ADDON" in os.environ
+    condition = os.getenv("SDVXH_SELECT_CONDITION", "jp" if not external and mode == "hybrid" else "")
+    path = Path(os.environ["SDVXH_SELECT_ADDON"]) if external else embedded
+    log = logging.getLogger("src.songinfo")
     try:
-        index = Shadow(
-            master, titles, Path(os.environ["SDVXH_SELECT_ADDON"]), condition
-        )
+        index = Shadow(master, titles, path, condition)
     except Exception as exc:  # noqa: BLE001 - isolate optional data from master reload
-        if os.getenv("SDVXH_SELECT_LOG") == "1":
-            logging.getLogger("src.songinfo").warning(
-                "select shadow: addon unavailable (%s)", type(exc).__name__
-            )
+        log.warning("select shadow: addon unavailable (%s, %s)",
+                    "external" if external else "embedded", type(exc).__name__)
         if (
-            previous
+            previous and external and previous.source_path == path
             and previous.header["master"] == master
             and previous.condition == condition
         ):
@@ -174,7 +177,13 @@ def load_shadow(payload, titles, previous):
             index.configure_log()
         else:
             return None
-    index.hybrid = (
-        Hybrid(index, os.getenv("SDVXH_SELECT_APPROVAL")) if mode == "hybrid" else None
-    )
+    index.hybrid = None
+    if mode == "hybrid":
+        # Do not inherit an old or external approval when only the envelope changes.
+        index.hybrid = (Hybrid(index, os.getenv("SDVXH_SELECT_APPROVAL")) if external
+                        else Hybrid(index, None, approval=approval))
+        log.info("select priority %s: %s; eligible slots=%s", index.origin,
+                 index.hybrid.status, sorted(index.hybrid.limits))
+        if not external and not index.hybrid.limits:
+            index.hybrid = None  # preserve #102's inactive embedded snapshot contract
     return index
