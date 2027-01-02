@@ -1,4 +1,6 @@
 """Versioned, slot-local select arbitration, independent of legacy search."""
+import json
+from hashlib import sha256
 from dataclasses import asdict, dataclass
 from heapq import nsmallest
 from pathlib import Path
@@ -29,14 +31,59 @@ DEFAULT = Limits(8, 8, 10000)
 VERSION = "select-priority-v2"
 
 
-def candidate(index, report_sha, counts):
-    return {
-        **index.header, "approval_version": 1, "logic": VERSION, "state": "candidate",
+OLD_ADDON = "04ebfe88f104af4b19b490a86a19e95437d878c9f7d4d6d826bc2f6d713271ff"
+NEW_ADDON = "c8e658e2260935ce0995ad67843de016b2a8ba28121e4015b9a5ab408c402bae"
+SHARED_C = ("イエルウタ", "カシオペアノヒカリ", "ステラレギア", "ハートシェイプ・スピカ",
+            "マーメイドペレパスィ", "メモリーズ")
+
+
+def limited_keys(index):
+    require(index.header["addon_sha256"] == NEW_ADDON and index.condition == "jp"
+            and index.header["master"] == "fe1dd343892f43cf2c89e998251a88bba96528a0eb7326f0ace63f611a3dc072",
+            "Wrong limited master")
+    group = next((g for name, g, _ in index.groups if name == "shared_c"), None)
+    require(group == dict(songs=list(SHARED_C), kind="shared", condition="all", incomplete=True,
+                          samples=["864a030063016ef024f2fcb3fcf2f09ef6fc1ee00fb17e737f203f2c07bf23be"]),
+            "Wrong shared_c definition")
+    keys = []
+    for song in SHARED_C:
+        for slot, suffix in SLOTS.items():
+            k = sha256((song+suffix).encode()).hexdigest()
+            chart = index.charts.get(k)
+            require(chart and chart["song"] == song and chart["slot"] == slot
+                    and k not in index.slots[slot], "Wrong shared_c chart")
+            keys.append(k)
+    return sorted(keys)
+
+
+def coverage_record(index, limited):
+    keys = limited_keys(index)
+    return dict(kind="shared_c_not_owned" if limited else "full",
+                not_owned_keys=keys if limited else [], physical=34 if limited else 58,
+                not_owned=24 if limited else 0, jpeg_auxiliary=6 if limited else 0,
+                unseen=18 if limited else 0, added_normal_jpeg=97, added_normal_reused=101)
+
+
+def _binding(config):
+    # Integrity check, not a signature. Candidate -> approved is the only state change.
+    fields = {k:v for k,v in config.items() if k not in ("state", "binding")}
+    return sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def candidate(index, report_sha, counts, *, limited=False):
+    current = index.header["addon_sha256"] == NEW_ADDON
+    require(current or not limited, "Wrong limited addon")
+    result = {
+        **index.header, "approval_version": 2 if current else 1, "logic": VERSION, "state": "candidate",
         "condition": "jp", "source": "spout", "exception_radius": RADIUS,
         "report_sha256": report_sha,
         "slots": {slot: {"enabled": True, "limits": asdict(DEFAULT),
                          "evaluation": counts[slot]} for slot in SLOTS},
     }
+    if current:
+        result["coverage"] = coverage_record(index, limited)
+        result["binding"] = _binding(result)
+    return result
 
 
 def validate_approval(index, config):
@@ -47,6 +94,13 @@ def validate_approval(index, config):
             "invalid data identity")
     header = {**index.header, "approval_version": 1, "logic": VERSION, "state": "approved",
               "condition": "jp", "source": "spout", "exception_radius": RADIUS}
+    if index.header["addon_sha256"] == NEW_ADDON:
+        record = config.get("coverage")
+        require(isinstance(record, dict) and record == coverage_record(
+            index, record.get("kind") == "shared_c_not_owned")
+            and all(type(record[k]) is int for k in record if k not in ("kind", "not_owned_keys"))
+            and config.get("binding") == _binding(config), "Wrong coverage")
+        header.update(approval_version=2, coverage=record, binding=config["binding"])
     require(isinstance(config, dict) and set(config) == set(header) | {"slots", "report_sha256"}
             and all(type(config[k]) is type(v) and config[k] == v for k, v in header.items())
             and valid_hash(config["report_sha256"]), "stale approval")

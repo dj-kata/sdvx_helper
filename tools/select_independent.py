@@ -17,7 +17,7 @@ from tools import select_truth as labels
 from src.select_addon import SLOTS, parse, require, valid_hash
 from src.select_ahash16 import select_hash
 from src.select_addon import EXCEPTION_RADIUS as RADIUS, exception_applies
-from src.select_hybrid import DEFAULT
+from src.select_hybrid import DEFAULT, OLD_ADDON, NEW_ADDON, limited_keys, coverage_record
 from tools import select_propose as io
 from tools.select_capture import capture_digest
 from tools.select_collection_capture import BOXES, Catalog, load_calibration
@@ -60,7 +60,9 @@ def load(path):
 def code_id():
     paths = [Path(__file__), Path(labels.__file__), io.REPO / "tools/select_truth_ui.py", *sorted((io.REPO / "src").glob("select_*.py")),
              io.REPO / "src/songinfo.py", io.REPO / "src/screen_reader.py",
-             io.REPO / "tools/select_propose_image.py"]
+             io.REPO / "tools/select_propose_image.py",
+             *[io.REPO / "tools" / f"select_{name}.py" for name in
+               ("migrate", "supplement", "levels", "collection_capture", "contributor", "propose")]]
     return digest(packed({p.name: digest(p.read_bytes()) for p in paths}))
 
 
@@ -88,12 +90,14 @@ def targets(index):
         if exception_applies(group, index.condition):
             for song in group["songs"]:
                 groups[song].append(name)
+    restricted = index.header["addon_sha256"] == NEW_ADDON
+    shared = set(limited_keys(index)) if restricted else set()
     targets = {}
     for key, chart in index.charts.items():
         song = chart["song"]
         registered = key in index.slots[chart["slot"]]
         candidates = sorted(groups[song]) if not registered else []
-        targets[key] = dict(chart, group=candidates[0] if candidates else None,
+        targets[key] = dict(chart, fixed_t3=restricted and bool(candidates), can_defer=key in shared, group=candidates[0] if candidates else None,
                             groups=candidates,
                             exception_scope="candidate" if candidates else None,
                             test="T3" if candidates else "T2" if song in FOCUS else "",
@@ -106,14 +110,21 @@ def validate_exception_scope(charts, scope):
     """Keys are independently confirmed by owner, not inferred from recognition."""
     require(isinstance(scope, dict) and all(
         k in charts and not charts[k]["registered"] and charts[k]["test"] == "T3"
-        and v in ("exception", "unregistered", "not_physical") for k, v in scope.items()),
+        and (v in ("exception", "unregistered", "not_physical")
+             or v == "not_owned" and charts[k].get("can_defer"))
+        and (not charts[k].get("fixed_t3") or v in ("exception", "not_owned"))
+        for k, v in scope.items()),
         "Invalid exception scope")
+    if "not_owned" in scope.values():
+        keys = {k for k,c in charts.items() if c.get("can_defer")}
+        require(len(keys) == 24 and keys == {k for k,v in scope.items() if v=="not_owned"},
+                "All 24 shared_c charts must be confirmed together")
     return scope
 
 
 def valid_truth_category(test, key, charts, scope):
     chart = charts[key]
-    if scope.get(key) == "not_physical":
+    if scope.get(key) in ("not_physical", "not_owned"):
         return False
     return (test == "T1"
             or test in ("T2", "T3") and chart["test"] == test
@@ -144,7 +155,7 @@ def capture_rows(root):
         yield source, test, stamp, seal, parts
 
 
-def reference(history, decisions, master, charts):
+def reference(history, decisions, master, charts, *, strict=False):
     refs = labels.References(master, charts)
     approved = load(decisions)
     manifest = decisions.with_name("export.json")
@@ -153,7 +164,13 @@ def reference(history, decisions, master, charts):
         export = load(manifest)
         require(export["decisions"] == approved, "Mismatched decision export")
         observations = export["observations"]
+        if strict:
+            require(export["synthetic"] is False and export["identity"]["master"]["master"] ==
+                    digest(io.MASTER.read_bytes()) and observations, "Wrong reference export")
     folders = sorted(io.discover(history))
+    if strict:
+        require(len(folders) == 7017 and len({f.name for f in folders}) == 7017,
+                "Old ALL is missing captures or has duplicate IDs")
     for i, folder in enumerate(folders, 1):
         progress("history", i, len(folders))
         refs.ids.add(folder.name)
@@ -169,27 +186,79 @@ def reference(history, decisions, master, charts):
         raw = {p.name: io.read_bytes(p, io.MAX_PNG_BYTES) for p in sorted(folder.glob("*.png"))}
         require(capture_digest(raw.items()) == row["digest"], "Prior approval source mismatch")
         parts = {k: io.decode_png(raw[k+".png"], io.SIZES[k+".png"]) for k in ("title", "title_right")}
+        if strict:
+            from tools.select_levels import matches, physical_levels
+            obs = observations[source]
+            chart = charts[row["key"]]
+            meta_path = folder/"meta.json"
+            require(not obs["invalid"] and obs["song"] == chart["song"] and obs["slot"] == chart["slot"]
+                    and matches(physical_levels(obs["slot"], obs["levels"], obs["blank_fourth"] is True),
+                                list(master["titles"][chart["song"]][3:7]))
+                    and (not obs.get("meta_sha256") or digest(io.read_bytes(meta_path, io.MAX_JSON_BYTES))
+                         == obs["meta_sha256"]), "Reference evidence mismatch")
         if observations:
             require(observations[source]["digest"] == row["digest"], "Alias source mismatch")
             row = dict(row, alias=observations[source].get("alias"))
         refs.add(source, row, parts)
-    require({s for s,d in approved.items() if d["status"]=="approved"} <= refs.files.keys(),
+    require({s for s,d in approved.items() if d["status"] in ("approved","example")} <= refs.files.keys(),
             "Approved capture missing")
     refs.freeze()
     refs.decision_id = labels.fingerprint(approved)
     return refs
 
 
+def original_hash(root, source):
+    folder = root/source
+    require(io.safe_path(folder).is_relative_to(io.safe_path(root)), "Invalid source")
+    return digest(packed({n:digest(io.read_bytes(folder/n, io.MAX_JSON_BYTES))
+                          for n in ["meta.json", *(key+".png" for key in BOXES)]}))
+
+
+def split_reference(args, index):
+    path = getattr(args, "reference_addon", None)
+    if path is None:
+        require(not getattr(args, "owner_scope", None), "Scope without reference")
+        return index
+    old = model(path)[1]
+    require(old.header["addon_sha256"] == OLD_ADDON and index.header["addon_sha256"] == NEW_ADDON
+            and old.header["master"] == index.header["master"] and old.charts == index.charts
+            and all(old.slots[k].items() <= index.slots[k].items() for k in SLOTS)
+            and all(g in index.groups for g in old.groups), "Incompatible reference and evaluation masters")
+    return old
+
+
 def prepare(args, master, index):
     start = perf_counter()
     charts = targets(index)
-    refs = reference(args.history, args.decisions, master, charts)
+    ref = split_reference(args, index)
+    ref_charts = targets(ref)
+    split = ref is not index
+    refs = reference(args.history, args.decisions, master, ref_charts, strict=split)
+    scope = getattr(args, "owner_scope", None)
+    if split:
+        manifest = args.decisions.with_name("export.json")
+        require(refs.complete and len(refs.ids)==7017
+                and {k for k,c in ref_charts.items() if c["registered"]} <= {v["key"] for v in refs.files.values()}
+                and len({c["song"] for c in ref_charts.values() if c["registered"] or c["group"]})==1895
+                and all(ref_charts[v["key"]]["registered"] or ref_charts[v["key"]]["group"]
+                        for v in refs.files.values()),
+                "Incomplete old ALL references or export")
+        if isinstance(scope, Path):
+            scope = load(scope)
+        require(isinstance(scope, dict) and scope.get("confirmed") is True and
+                isinstance(scope.get("sources"), dict), "Confirm old owner scope first")
     cal = load_calibration(args.calibration)
     order = load(args.all_order) if args.all_order else None
     if order is not None:
         require(isinstance(order,list) and order and all(s in master["titles"] for s in order),
                 "Unknown ALL order")
-    basis = labels.fingerprint([refs.files, refs.decision_id, sorted(refs.aliases), cal["identity"], order, index.header, code_id()])
+    basis_inputs = [refs.files, refs.decision_id, sorted(refs.aliases), cal["identity"], order, ref.header]
+    context = dict(reference=ref.header, evaluation=index.header, calibration=cal["identity"],
+                   decisions=refs.decision_id, order=order)
+    if split:
+        context.update(export_sha256=digest(io.read_bytes(manifest, io.MAX_JSON_BYTES)),
+                       owner_range="old_ALL", reference_count=7017)
+    basis = labels.fingerprint([*basis_inputs, context, code_id()])
     limits = None
     if args.rules:
         require(not args.practice, "Do not train and evaluate together")
@@ -201,11 +270,15 @@ def prepare(args, master, index):
             refs.ids.add(Path(source).name)
             refs.stamps.add(old["stamp"])
     rows = {}
+    originals = {}
     reference_seconds = perf_counter()-start
     for source, test, stamp, seal, parts in capture_rows(args.root):
         require(stamp not in refs.stamps and Path(source).name not in refs.ids, "Previous capture reused")
         require(not args.practice or test == "T1", "Practice uses T1 only")
+        originals[source] = original_hash(args.root, source)
         evidence = refs.measure(parts, cal)
+        if split and scope["sources"].get(source) != seal:
+            evidence["reasons"].append("outside_confirmed_owner_range")
         auto, hold = labels.decide(evidence, limits)
         if test != "T1" or args.practice:
             auto, hold = None, ["manual_required", *hold]
@@ -213,6 +286,12 @@ def prepare(args, master, index):
     labels.check_order(rows, order)
     plan = dict(header=index.header, code=code_id(), conditions=CONDITIONS, basis=basis,
                 practice=args.practice, limits=limits, references=refs.files, rows=rows)
+    plan.update(context=context, originals=originals,
+                rules_sha256=digest(packed(rules)) if args.rules else None)
+    if split:
+        plan["owner_scope"] = scope
+        if getattr(args, "legacy_code", None):
+            plan["legacy_basis"] = labels.fingerprint([*basis_inputs, args.legacy_code])
     sha = digest(packed(plan))
     summary = labels.summary(rows)
     summary.update(common_badge_levels_exact_ms=refs.common_ns/1e6,
@@ -251,6 +330,14 @@ def checked(args, index, charts):
             "Wrong plan or truth set")
     truth = labels.validate(plan, args.plan_sha, answer, charts)
     validate_exception_scope(charts, answer["scope"])
+    for source, key in truth.items():
+        if key:
+            require(valid_truth_category(plan["rows"][source]["test"], key, charts, answer["scope"]),
+                    "Captured chart contradicts scope")
+            if answer["rows"][source]["method"] == "auto" and "owner_scope" in plan:
+                require(plan["owner_scope"]["sources"].get(source) == plan["rows"][source]["seal"]
+                        and key in {r["key"] for r in plan["references"].values()},
+                        "Automatic label outside reference")
     return plan, answer, truth
 
 
@@ -340,6 +427,8 @@ def summarize(rows, charts, excluded, *, exception_scope=None):
         current = counts[slot]
         outcome = row["outcome"]
         if test == "T3":
+            if chart.get("fixed_t3") and row.get("slot", slot) != slot:
+                reasons.append("exception_slot_mismatch")
             scope = exception_scope.get(truth)
             if scope not in ("exception", "unregistered"):
                 reasons.append("unconfirmed_exception_scope")
@@ -352,6 +441,8 @@ def summarize(rows, charts, excluded, *, exception_scope=None):
                     reasons.append("exception_sample_not_detected")
             elif scope == "unregistered":
                 detected["unregistered"] += 1
+        if exception_scope.get(truth) in ("not_physical", "not_owned"):
+            reasons.append("captured_excluded_chart")
         if outcome == "wrong":
             reasons.append("wrong")
         if test == "T1" and chart["registered"]:
@@ -366,7 +457,7 @@ def summarize(rows, charts, excluded, *, exception_scope=None):
             covered[test].add(truth)
     for test in ("T2", "T3"):
         if not {k for k, v in charts.items() if v["test"] == test and
-                (v["registered"] if test == "T2" else exception_scope.get(k) != "not_physical")
+                (v["registered"] if test == "T2" else exception_scope.get(k) not in ("not_physical", "not_owned"))
                 } <= covered[test]:
             reasons.append("incomplete_"+test)
     if {k for k, v in charts.items() if v["test"] == "T3"} != set(exception_scope):
@@ -409,6 +500,59 @@ def exclusion(index):
                        reason=result["reason"], distance=result["distance"], gap=result["gap"])
 
 
+def check_list(report):
+    checks = {k:list(v) for k,v in CHECKS.items()}
+    if report.get("coverage"):
+        checks["T3"].append("shared_c_24_not_owned_list_and_jpeg6_confirmed"
+                            if report["coverage"]["not_owned"] else "shared_c_24_physical_verified")
+    return checks
+
+
+def coverage(index, scope, supplement):
+    limited = "not_owned" in scope.values()
+    require(limited == bool(supplement), "Supplement required only for not_owned")
+    if index.header["addon_sha256"] != NEW_ADDON:
+        require(not limited, "Wrong limited addon")
+        return None, None
+    record = coverage_record(index, limited)
+    if limited:
+        from tools.select_supplement import verify
+        require(record["not_owned_keys"] == sorted(k for k,v in scope.items() if v=="not_owned"),
+                "Unexpected limited scope")
+        return record, verify(supplement, index)
+    return record, None
+
+
+def verify_originals(args, report, index):
+    """Re-open the exact owner truth and captures, not only exported measurements."""
+    require(all(getattr(args, k, None) for k in ("plan","truth","root","plan_sha")),
+            "Supply original plan, plan-sha, truth and root")
+    plan, answer, truth = checked(args, index, targets(index))
+    require(not plan["practice"] and report["plan_sha256"] == args.plan_sha
+            and report["truth_sha256"] == digest(packed(answer))
+            and report["context"] == plan["context"] and report["exception_scope"] == answer["scope"]
+            and report["label_summary"] == labels.summary(plan["rows"], answer["rows"], charts=targets(index))
+            and report["manual"] == sum(r["method"]=="manual" for r in answer["rows"].values()),
+            "Changed evaluation inputs")
+    expected_missing = [c for c in targets(index).values() if c["test"]=="T2" and not c["registered"]]
+    require(report["missing_physical"] == expected_missing, "Changed T2 registration scope")
+    raw = io.read_bytes(args.report/"evaluation.csv", io.MAX_JSON_BYTES)
+    require(digest(raw) == report["files"]["evaluation.csv"], "Changed rows")
+    rows = {r["source"]:r for r in csv.DictReader(StringIO(raw.decode("utf-8-sig")))}
+    require(rows.keys() == truth.keys(), "Incomplete original set")
+    for source, test, stamp, seal, parts in capture_rows(args.root):
+        r = rows.pop(source)
+        _, tabs = tab_measure(parts["levels"])
+        sums = tabs["rgb_sums"]
+        require(r["seal"] == seal == plan["rows"][source]["seal"] and r["captured_at"] == stamp
+                and r["test"] == test and r["truth"] == truth[source]
+                and original_hash(args.root, source) == plan["originals"][source]
+                and r["hash16"] == format(select_hash(parts["jacket"]), "064x")
+                and r["slot"] == list(SLOTS)[sums.index(max(sums))]
+                and int(r["margin"]) == max(sums)-sorted(sums)[-2], "Changed capture inputs")
+    require(not rows, "Removed capture inputs")
+
+
 def run(args, master, index):
     from src.select_hybrid import evaluate
     from src.songinfo import SongDatabase
@@ -418,11 +562,13 @@ def run(args, master, index):
     exception_scope = answer["scope"]
     if args.exception_scope:
         require(load(args.exception_scope) == exception_scope, "Unbound exception scope")
+    record, auxiliary = coverage(index, exception_scope, getattr(args, "supplement", None))
     songs, _ = SongDatabase.__new__(SongDatabase)._build_song_cache(master)
     rows = []
     for source, test, stamp, seal, parts in capture_rows(args.root):
         r = plan["rows"][source]
-        require(r["seal"] == seal and r["test"] == test, "Capture changed since plan")
+        require(r["seal"] == seal and r["test"] == test
+                and plan["originals"][source] == original_hash(args.root, source), "Capture changed since plan")
         value, row = recognize(index, songs, parts)
         key = truth[source]
         excluded = {}
@@ -449,7 +595,8 @@ def run(args, master, index):
     leave_out = list(exclusion(index))
     wrong = Counter(r["slot"] for r in leave_out if r["selected_key"])
     report = summarize(rows, charts, wrong, exception_scope=exception_scope)
-    report.update(exception_scope=exception_scope, header=index.header, code=code_id(), commit=head(), conditions=CONDITIONS,
+    report.update(coverage=record, supplement=auxiliary, context=plan["context"],
+                  exception_scope=exception_scope, header=index.header, code=code_id(), commit=head(), conditions=CONDITIONS,
                   plan_sha256=args.plan_sha, truth_sha256=digest(packed(answer)),
                   label_summary=labels.summary(plan["rows"], answer["rows"], charts=charts),
                   manual=sum(r["manual"] for r in rows),
@@ -465,7 +612,7 @@ def run(args, master, index):
     report["files"] = {name: digest((args.out/name).read_bytes())
                        for name in ("evaluation.csv", "issues.csv", "leave_out.csv")}
     write(args.out/"evaluation.json", report)
-    checks = {k:dict.fromkeys(names, False) for k, names in CHECKS.items()}
+    checks = {k:dict.fromkeys(names, False) for k, names in check_list(report).items()}
     write(args.out/"checks.json", dict(checks=checks, notes="", report=digest(packed(report))))
     print(report["blockers"] or "Numeric checks passed; manual checks pending.")
     return int(bool(report["blockers"]))
@@ -537,14 +684,19 @@ def check_report(directory, index):
 def qualify(args, index):
     from src.select_hybrid import candidate, validate_approval
     report = check_report(args.report, index)
+    record, auxiliary = coverage(index, report["exception_scope"], getattr(args, "supplement", None))
+    require(packed(record) == packed(report["coverage"]) and packed(auxiliary) == packed(report["supplement"]),
+            "Changed supplemental evidence")
+    if record:
+        verify_originals(args, report, index)
     checks = load(args.checks)
-    require(checks["report"] == digest(packed(report)) and isinstance(checks["notes"], str)
+    require(set(checks) == {"report","notes","checks"} and checks["report"] == digest(packed(report)) and isinstance(checks["notes"], str)
             and checks["notes"].strip()
-            and packed(checks["checks"]) == packed({k:dict.fromkeys(v, True) for k, v in CHECKS.items()}),
+            and packed(checks["checks"]) == packed({k:dict.fromkeys(v, True) for k, v in check_list(report).items()}),
             "Manual checks incomplete or stale")
     final = dict(report, owner=checks)
     report_hash = digest(packed(final))
-    proposal = candidate(index, report_hash, final["counts"])
+    proposal = candidate(index, report_hash, final["counts"], limited=auxiliary is not None)
     accepted = dict(proposal, state="approved")
     validate_approval(index, accepted)
     if args.operation == "candidate":
@@ -572,9 +724,16 @@ def main(argv=None):
                        "approve": ["report", "checks", "review", "reviewed-sha"]}.items():
         p = sub.add_parser(op)
         if op == "prepare":
+            p.add_argument("--reference-addon", type=Path)
+            p.add_argument("--owner-scope", type=Path)
             p.add_argument("--rules", type=Path)
             p.add_argument("--practice", action="store_true")
             p.add_argument("--all-order", type=Path)
+        if op in ("candidate", "approve", "run"):
+            p.add_argument("--supplement", type=Path)
+        if op in ("candidate", "approve"):
+            for name in ("plan", "root", "truth", "plan-sha"):
+                p.add_argument("--"+name, type=str if name.endswith("-sha") else Path)
         if op == "run":
             p.add_argument("--exception-scope", type=Path)
         for field in [*fields, "addon", "out"]:
@@ -582,7 +741,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     # All output goes to a wholly new directory. A previous candidate cannot
     # be reused by retrying an earlier run directory in place.
-    root = getattr(args, "root", args.addon)
+    root = getattr(args, "root", None) or args.addon
     inputs = [io.safe_path(v) for k,v in vars(args).items() if k!="out" and isinstance(v, Path)]
     args.out = io.safe_path(args.out, missing=True)
     io.check_output(io.safe_path(root), args.out, inputs)

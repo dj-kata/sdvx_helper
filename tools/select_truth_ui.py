@@ -58,7 +58,7 @@ def review(args, plan, answer, charts, master):
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QLineEdit,
                                    QListWidget, QPushButton, QVBoxLayout, QWidget, QMessageBox)
-    from tools.select_independent import digest, packed, valid_truth_category
+    from tools.select_independent import digest, packed, valid_truth_category, validate_exception_scope
     from tools.select_truth import validate
     root, history = io.safe_path(args.root), io.safe_path(args.history)
     app = QApplication.instance() or QApplication([])
@@ -121,6 +121,7 @@ def review(args, plan, answer, charts, master):
     def refresh():
         nonlocal previous
         validate(plan, args.plan_sha, answer, charts)
+        validate_exception_scope(charts, answer["scope"])
         raw = packed(answer)
         if previous != raw:
             save(args.out/"truth.json", raw, previous)
@@ -229,6 +230,8 @@ def review(args, plan, answer, charts, master):
                 require(k is not None, "対象枠なし")
                 if category == "not_physical":
                     require(not any(d["key"]==k for d in decisions.values()), "撮影済みの枠です")
+                if charts[k].get("can_defer") and "not_owned" in answer["scope"].values():
+                    answer["scope"] = {i:v for i,v in answer["scope"].items() if v!="not_owned"}
                 answer["scope"][k] = category
             else:
                 s = selected()
@@ -259,6 +262,27 @@ def review(args, plan, answer, charts, master):
         buttons.addWidget(button)
         button.clicked.connect(lambda _, k=kind: commit(category=k))
         button.setEnabled(scope.count()>0 and not plan["practice"])
+    def mark_unowned():
+        keys = [k for k,c in charts.items() if c.get("can_defer")]
+        if any(d["key"] in keys for d in decisions.values()) or any(
+                answer["scope"].get(k) == "exception" for k in keys):
+            QMessageBox.warning(window, "停止", "撮影・確認済みの枠と矛盾します")
+            return
+        if QMessageBox.question(window, "未所持24枠を確認（JPEG補助6・未撮影18、実機合格ではありません）",
+                                "\n".join(descriptions[k] for k in keys),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            before = answer["scope"].copy()
+            try:
+                answer["scope"].update(dict.fromkeys(keys, "not_owned"))
+                refresh()
+            except Exception as exc:
+                answer["scope"] = before
+                QMessageBox.warning(window, "保存停止", str(exc))
+
+    if not plan["practice"] and any(c.get("can_defer") for c in charts.values()):
+        unowned = QPushButton("shared_c 24枠の未所持を確認…")
+        buttons.addWidget(unowned)
+        unowned.clicked.connect(mark_unowned)
     accept.clicked.connect(lambda: commit(shown[options.currentRow()]) if options.currentRow() >= 0 else None)
     hold.clicked.connect(lambda: commit())
     sources.currentRowChanged.connect(show_row)

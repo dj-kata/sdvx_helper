@@ -1,8 +1,107 @@
 # PR D：所有者による独立評価（日本語版・Spout）
 
-評価CLIの --addon は通常起動の設定とは別。検証済みv4から取り出した内側addon原本を指定する。統合後の固定HEADで plan を新規作成し、旧 truth・rules は流用しない。
+評価CLIの --addon は通常起動の設定とは別。検証済みv4から取り出した内側addon原本を指定する。統合後の固定HEADで plan を新規作成し、旧 truth・rules の直接転用は禁止。下記の照合移行のみ可。
 
 正式承認・マージ・配布はまだ行わない。通常アプリを終了し、固定HEADの試験専用チェックアウトと空のローカル作業先を使う。既存DB、設定、登録原本、承認下書きはコピー先にも書き戻さない。撮影は[既存収集手順](select_collection.md)に従い、異常時はF9。個人画像、校正、承認履歴、ログをGitHubに掲載しない。
+
+## #107 への移行（旧手順より優先）
+
+#106 の登録台帳は補助評価にのみ使用する。旧評価の出力を上書きしない。指定版の別クリーンcloneで、Windows版uv・PowerShell 5.1を使用。通常アプリは閉じる。失敗時は停止し、原本を修正せず、新規の出力名でその段階から再試行する。個人パス、画像、正解表、計測ログ、台帳、候補は公開禁止。
+
+### 入力の固定
+
+以下はWindowsでリポジトリ直下から実行。WUVの指定は下記1節を参照。作業親は既存データ・Gitツリーと分離。旧版はfc479d0の履歴が必要。標準出力のバイナリリダイレクトは使わない。
+
+~~~powershell
+$ErrorActionPreference='Stop'
+$env:GIT_PAGER='cat'
+$w=Join-Path (Read-Host '作業親') ('eval-'+[guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $w | Out-Null
+$oldAddon=Join-Path $w 'old.json'
+$addon=Join-Path $w 'new.json'
+function Run-D {
+  & $uv run --isolated --locked --python 3.12 python -B -u @args
+  if ($LASTEXITCODE -ne 0) { throw 'STOP: 入力と出力先を確認' }
+}
+Run-D -m tools.select_independent leave-out --help
+$extract=@'
+import sys,subprocess,pathlib
+from src.musiclist_v4 import verify,digest
+from src.select_hybrid import OLD_ADDON,NEW_ADDON
+file='resources/musiclistv4.sdvxh'
+old=verify(subprocess.check_output(['git','show','fc479d06735c49605549281eff20d07ac9ce97cd:'+file]))
+new=verify(pathlib.Path(file).read_bytes())
+assert old.sha=='a53c96f0d9a02fafd04e6616bcd7f349944cead013890d9ad1cc7b8e3aa88a5e'
+assert new.sha=='9c1869315e296c5959affd92ccfc10b5dd564bb04fd8d55ba629512132f04547'
+assert old.v3==new.v3==pathlib.Path('resources/musiclistv3.sdvxh').read_bytes()
+for item,name,expected in zip([old,new],sys.argv[1:],[OLD_ADDON,NEW_ADDON],strict=True):
+    assert item.approval is None and digest(item.addon)==expected
+    with open(name,'xb') as f: f.write(item.addon)
+    print(expected,item.counts)
+'@
+Run-D -c $extract $oldAddon $addon
+Run-D -m tools.select_independent leave-out --addon $addon --out "$w\registered"
+~~~
+
+### 旧ラベル移行と確認
+
+旧校正・本試験の各撮影ルートはT1の親。旧ALLは7,017件、decisions.jsonと同じ場所に対応export.jsonが必要。旧1,886通常曲＋9例外曲の範囲を本人が確認したときだけ --confirm-old-scope を指定。新規54通常曲の文字は旧集合から確定できない。所有範囲の証言を機械判定では代替できない。不確かな場合は別途新規prepareで目視する。
+
+~~~powershell
+$historyD=Read-Host '旧ALLルート'
+$decisionsD=Read-Host '旧ALL decisions.json'
+$calD=Read-Host '校正JSON'
+$practiceRoot=Read-Host '旧校正ルート'
+$practicePlan=Read-Host '校正 plan.json'
+$practiceTruth=Read-Host '校正の目視済み truth.json'
+$rulesD=Read-Host '旧rules.json'
+$newD=Read-Host '本試験ルート'
+$oldPlan=Read-Host '本試験 plan.json'
+$oldSHA=Read-Host '当時控えた本試験plan SHA256'
+$finalTruth=Read-Host '本人の最終保存済み truth.json'
+$migration=Join-Path $w 'migration'
+if ((Read-Host '両撮影は旧所持範囲内で最終保存を確認済み YES') -cne 'YES') { throw 'STOP' }
+Run-D -m tools.select_migrate --reference-addon $oldAddon --addon $addon --history $historyD --decisions $decisionsD --calibration $calD --practice-root $practiceRoot --practice-plan $practicePlan --practice-truth $practiceTruth --rules $rulesD --root $newD --plan $oldPlan --plan-sha $oldSHA --truth $finalTruth --confirm-old-scope --out $migration
+$plan="$migration\final\plan.json"
+$planSHA=(Get-FileHash -LiteralPath $plan).Hash.ToLowerInvariant()
+$reviewed=Join-Path $w 'reviewed'
+Run-D -m tools.select_independent review --addon $addon --root $newD --history $historyD --plan $plan --plan-sha $planSHA --truth "$migration\final\migrated.json" --out $reviewed
+~~~
+
+使用時のみ旧 --all-order を同じ入力で追加。旧sealはmetaの内容と5画像の画素を検査し、今回から元バイトも固定。旧判断の本人性は署名では保証しない。
+practice/changes.jsonで停止した場合は同じreviewをpracticeのルート・plan・migrated.jsonで行い、元の目視結果と同一の場合のみ --reviewed-practice に再確認したtruth.jsonを指定して別の移行先で再実行する。校正だけで再fit。本試験の結果を校正に使わない。migration.jsonの件数・旧新キー・理由・T3区分を確認。旧手動を候補で置き換えない。seed-only.jsonは移行結果ではない。
+旧34譜面は実機「例外見本対象」。追加の24枠は全実機確認するか、未所持ならGUIの一覧を確認して一括指定。全件実機経路は以下のJPEG段階を省略し、$extra=@() とする。未所持は枠なしでも実機合格でもない。
+
+### 限定経路：登録時の切り出しを使用
+
+~~~powershell
+$supplement=Join-Path $w 'supplement'
+Run-D -m tools.select_supplement --root (Read-Host '協力者用 captures') --csv (Read-Host 'review.csv') --calibration (Read-Host '登録時の右欄校正JSON') --ledger (Read-Host 'reuse.json') --export (Read-Host '実写のexport.json') --old-addon $oldAddon --addon $addon --out $supplement
+$extra=@('--supplement',$supplement)
+~~~
+
+results.jsonの6曲各NOVでshared_c・title_required・誤採用0、静的最小距離23/42/66/74/86/102/118を確認。登録JPEG由来の補助資料であって独立評価ではない。未撮影18枠・個別曲名や追加通常198枠の実機動作は保証しない。
+
+### 正式評価・候補・別途承認
+
+~~~powershell
+$original=@('--root',$newD,'--plan',$plan,'--truth',"$reviewed\truth.json",'--plan-sha',$planSHA,'--addon',$addon)+$extra
+Run-D -m tools.select_independent run @original --out "$w\result"
+~~~
+
+下記3節の基準と[T5/T6](select_transition.md)を確認。実施者とメモをnotesに記載し確認した項目だけtrueにする。限定では未所持一覧とJPEG6件を、全件経路では実機58件を確認する。checks.jsonはUTF-8 BOMなし。候補・承認の両段階で同じ原本を必要とする。
+
+~~~powershell
+$proof=$original+@('--report',"$w\result",'--checks',"$w\result\checks.json")
+Run-D -m tools.select_independent candidate @proof --out "$w\candidate"
+~~~
+
+候補は無効。ここで停止。本人による別のレビュー後のみ、approve に @proof、--review "$w\candidate"、--reviewed-sha と本人照合した評価SHA、--out と未使用の出力先を指定。承認はaddon原本に束縛し、承認同梱後に変わるv4全体のSHAでは判定しない。照合用ハッシュは電子署名ではない。
+
+
+---
+
+以下は新規収集の基本手順。#107では上記の原本指定と追加確認を優先する。
 
 ## 1. 事前準備（Windows PowerShell 5.1）
 
@@ -121,7 +220,7 @@ Compress-Archive -LiteralPath "$w\result" -DestinationPath "$w\review.zip"
 review.zip の内容を確認し、非公開で共有。画像、登録済みデータ、秘密情報は含めない。最終判定はC統合後の同一条件で行う。全試験合格時のみ次を実行。再照合で数分を見込む。
 
 ```powershell
-EvalD candidate --report "$w\result" --checks "$w\result\checks.json" --out "$w\candidate"
+EvalD candidate --root $new --plan "$w\labels\plan.json" --truth "$reviewed\truth.json" --plan-sha $planSHA --report "$w\result" --checks "$w\result\checks.json" --out "$w\candidate"
 ```
 
 candidate/evaluation.json と approval.candidate.json を別途非公開で共有。承認候補は本番で無効。**ここで停止**。本人が対象レポートを確認し明示承認した後だけ、同じ入力に対し approve サブコマンドの --review に candidate フォルダ、--reviewed-sha に最終レポートSHA、--out に未使用フォルダを渡し対話確認する。生成と組込みは別。再評価時は旧候補を破棄し、添付したレポートのSHAも必ず照合する。
