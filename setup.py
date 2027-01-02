@@ -88,7 +88,7 @@ except ImportError:
 
 # v2 stays on main for pre-migration clients, never in a new upgrade ZIP.
 for resource in sorted(Path("resources").iterdir()):
-    if resource.name.casefold() != "musiclistv2.sdvxh":
+    if resource.name.casefold() not in {"musiclistv2.sdvxh", "musiclistv3.sdvxh"}:
         include_files.append((str(resource), resource.as_posix()))
 add_if_exists(include_files, "template", "template")
 add_if_exists(include_files, "version.txt", "version.txt")
@@ -226,8 +226,11 @@ class build_exe(cx_build_exe):
         super().run()
         assert_private_files_absent(src)
         verify_bundled_profile(src / BUNDLED_PROFILE_NAME)
-        master = Path("resources/musiclistv3.sdvxh")
-        if (src / "resources/musiclistv2.sdvxh").exists() or (src / master).read_bytes() != master.read_bytes():
+        master = Path("resources/musiclistv4.sdvxh")
+        from src.musiclist_v4 import bounded, verify
+        verify(bounded(master))
+        if (any((src / "resources" / name).exists() for name in ("musiclistv2.sdvxh", "musiclistv3.sdvxh"))
+                or bounded(src / master) != bounded(master)):
             raise RuntimeError("Unexpected bundled music master")
         if spout_package:
             package = src / "lib" / "SpoutGL"

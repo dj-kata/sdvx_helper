@@ -16,7 +16,8 @@ from tools import select_truth as labels
 
 from src.select_addon import SLOTS, parse, require, valid_hash
 from src.select_ahash16 import select_hash
-from src.select_hybrid import DEFAULT, RADIUS, exception_applies
+from src.select_addon import EXCEPTION_RADIUS as RADIUS, exception_applies
+from src.select_hybrid import DEFAULT
 from tools import select_propose as io
 from tools.select_capture import capture_digest
 from tools.select_collection_capture import BOXES, Catalog, load_calibration

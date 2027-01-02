@@ -41,7 +41,7 @@ from src.account_dialog import AccountDialog, confirm_restart
 from src.classes import detect_mode, clear_lamp
 from src.funcs import calc_chart_id, get_title_with_chart, escape_for_filename
 from src.obs_websocket_manager import OBSWebSocketManager
-from src.songinfo import SongDatabase, update_musiclist_from_remote
+from src.songinfo import MasterUnavailable, SongDatabase, update_musiclist_from_remote
 from src.screen_reader import ScreenReader
 from src.result import OneResult
 from src.result_database import BatchRecoveryError, ResultDatabase
@@ -106,7 +106,7 @@ def check_auto_update():
 class MainWindow(MainWindowUI):
     """メインウィンドウクラス - 制御ロジックを担当"""
 
-    musiclist_update_finished = Signal(bool)
+    musiclist_update_finished = Signal(object)
     select_score_register_requested = Signal()
     save_image_requested = Signal()
 
@@ -130,7 +130,7 @@ class MainWindow(MainWindowUI):
 
         self.song_database = SongDatabase()
         self.result_database = ResultDatabase(config=self.config, account_paths=self._account_paths,
-                                              start_services=False)
+                                              start_services=False, song_database=self.song_database)
         if self.accounts.path.exists():
             clear_active_outputs(self.accounts.root)
         account_restart.trace("stores-open")
@@ -726,19 +726,33 @@ class MainWindow(MainWindowUI):
         import threading
 
         def _fetch():
-            ok = update_musiclist_from_remote()
+            candidate = update_musiclist_from_remote(self.song_database)
             account_restart.trace("music-check-finished")
-            self.musiclist_update_finished.emit(ok)
+            if candidate is not None and not self._account_closing:
+                try:
+                    self.musiclist_update_finished.emit(candidate)
+                except RuntimeError:
+                    logger.info("v4: window already closed")
 
         threading.Thread(target=_fetch, daemon=True, name="SDVXAccountJob").start()
 
-    @Slot(bool)
-    def _on_musiclist_update_finished(self, ok: bool):
-        """楽曲DB更新後、参照中のDBを再読み込みする。"""
-        if not ok:
+    @Slot(object)
+    def _on_musiclist_update_finished(self, candidate):
+        """One GUI-thread swap for both the screen reader and results."""
+        if (candidate is None or self._account_closing or self._restart is not None
+                or self._account_pending_registry is not None):
             return
-        self.song_database.load()
-        self.result_database.song_database.load()
+        # Approval-only changes can revoke or replace the active slot policy.
+        invalidate = self.current_mode == detect_mode.select and any(
+            index and index.hybrid and index.hybrid.limits
+            for index in (self.song_database._snapshot.shadow, candidate.shadow)
+        )
+        self.song_database.publish(candidate, "update")
+        if invalidate:
+            self._select_frame_source = None
+            self.screen_reader.select_edit_token = None
+            self.screen_reader.select_held = True
+            self._hold_select(None)
         self.result_database.broadcast_vf_data()
         self.result_database.broadcast_stats_data()
         logger.info(f"楽曲DB再読み込み完了: {len(self.song_database)} 曲")
@@ -2447,6 +2461,9 @@ def main():
         logger.error("Account startup failed: %s", type(exc).__name__)
         if _resume_digest:
             account_restart.report_startup(_resume_ticket, "failed")
+            return
+        if isinstance(exc, MasterUnavailable):
+            QMessageBox.critical(None, "SDVX Helper", str(exc))
             return
         QMessageBox.critical(None, "SDVX Helper",
                              "起動できません。登録・設定・DBを確認し手動で起動してください。保存済みの選択は変更しません。 / "

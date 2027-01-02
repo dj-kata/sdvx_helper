@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass
 from heapq import nsmallest
 from pathlib import Path
 
-from src import select_addon
+from src.select_addon import EXCEPTION_RADIUS as RADIUS, exception_applies, within_exception
 from src.select_addon import SLOTS, read, require, valid_hash
 
 
@@ -26,13 +26,6 @@ class Limits:
 
 
 DEFAULT = Limits(8, 8, 10000)
-# Transitional adapter: main prior to #102 has no shared exception policy.
-RADIUS = getattr(select_addon, "EXCEPTION_RADIUS", 16)
-within_exception = getattr(select_addon, "within_exception", lambda distance: distance <= RADIUS)
-exception_applies = getattr(
-    select_addon, "exception_applies",
-    lambda group, condition: not condition or condition == "all" or group["condition"] in ("all", condition),
-)
 VERSION = "select-priority-v2"
 
 

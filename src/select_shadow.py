@@ -10,11 +10,13 @@ from pathlib import Path
 from time import perf_counter_ns
 
 from src.funcs import calc_chart_id
-from src.select_addon import catalog, exception_errors, parse, require, validate
+from src.select_addon import (
+    catalog, exception_applies, exception_errors, parse, require, validate,
+)
 from src.select_ahash16 import ALGORITHM, select_hash
-from src.select_hybrid import Decision, Hybrid, evaluate, exception_applies, rank
+from src.select_hybrid import Decision, Hybrid, evaluate, rank
 
-# CLOSE_GAP is diagnostic only. Hybrid also holds known exceptions within this radius.
+# Comparison diagnostic only; not the priority gap or exception radius.
 CLOSE_GAP = 4
 
 

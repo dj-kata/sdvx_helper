@@ -11,8 +11,8 @@
 - SDVXH_SELECT_MODE 未指定または legacy は従来の8×8のみ。復帰には legacy で再起動。
 - shadow は従来結果を返し、新方式の仮判定を shadow.selected_key と shadow.reason に記録。
   SDVXH_SELECT_LOG=1 の比較ログは同一内容をまとめるので遷移試験の原本にはしない。
-- hybrid は SDVXH_SELECT_CONDITION=jp、外部 SDVXH_SELECT_ADDON と
-  SDVXH_SELECT_APPROVAL の整合、日本語ゲーム画面の本人申告と実際のSpout利用がすべて必要。
+- hybrid は内蔵addonと内蔵の正式承認を使用（条件未指定は jp）。外部 SDVXH_SELECT_ADDON を指定した場合は SDVXH_SELECT_CONDITION=jp と外部 SDVXH_SELECT_APPROVAL が必要。内蔵への代替なし。
+  いずれも日本語ゲーム画面の本人申告と実際のSpout利用が必要。
   本体のUI言語は根拠にしない。「ゲーム画面は日本語」はセッション限定で、入力変更時に再確認。
   認識枠が明瞭で承認外なら従来方式、対象枠が不明瞭なら保留。対象フレームで旧検索を実行しない。
 
@@ -45,4 +45,4 @@
 全枠停止（明示hybridでも従来方式）。取消しはnull。更新ごとに承認と索引を作り直す。
 hybridの内蔵版は外部の承認ファイルを混ぜない。日本語ゲーム表示の確認とSpout利用は必須。
 正式承認後の生成はCのCLIで --approval を使い、内側2原本が変わっていないことを確認。
-C未マージの段階では外部addonで試験し、取り込み後に結合試験と再評価を実施する。
+統合後の固定HEADで再評価する。承認のみの更新でも選曲中の旧優先結果を破棄し、次フレームを待つ。

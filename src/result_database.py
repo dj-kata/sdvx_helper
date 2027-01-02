@@ -84,8 +84,9 @@ class BatchRecoveryError(RuntimeError):
 class ResultDatabase:
     """全リザルトを保存・検索するクラス。SQLite3 をバックエンドに使用。"""
 
-    def __init__(self, config=None, *, account_paths: AccountPaths | None = None, start_services=True):
-        self.song_database = SongDatabase()
+    def __init__(self, config=None, *, account_paths: AccountPaths | None = None,
+                 start_services=True, song_database=None):
+        self.song_database = SongDatabase() if song_database is None else song_database
         self.account_paths = account_paths
         self._legacy_store = account_paths is None or account_paths.account.store_id == DEFAULT_ID
         self._strict_load = account_paths is not None
