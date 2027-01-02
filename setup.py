@@ -229,6 +229,8 @@ class build_exe(cx_build_exe):
         master = Path("resources/musiclistv4.sdvxh")
         from src.musiclist_v4 import bounded, verify
         verify(bounded(master))
+        from src.result_badge import read_templates
+        read_templates(src / "resources/result_badges.rgb")
         if (any((src / "resources" / name).exists() for name in ("musiclistv2.sdvxh", "musiclistv3.sdvxh"))
                 or bounded(src / master) != bounded(master)):
             raise RuntimeError("Unexpected bundled music master")
