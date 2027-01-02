@@ -15,10 +15,18 @@ def fingerprint(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
 
-def resolve(item, titles, keys):
-    if not (isinstance(item, dict) and set(item) == FIELDS
+EXTERNAL = FIELDS | {"external_jpeg", "chart_key", "hash16"}
+
+
+def external(item):
+    return isinstance(item, dict) and set(item) == EXTERNAL and item["external_jpeg"] is True
+
+
+def resolve(item, titles, keys, *, jpeg=False):
+    if not (isinstance(item, dict) and (external(item) if jpeg else set(item) == FIELDS)
             and all(isinstance(item[k], str) and item[k] for k in ("source", "song", "slot"))
-            and fingerprint(item["digest"]) and fingerprint(item["meta_sha256"])
+            and fingerprint(item["digest"])
+            and (item["meta_sha256"] is None if jpeg else fingerprint(item["meta_sha256"]))
             and type(item["individual"]) is bool and type(item["all_no"]) is int
             and item["all_no"] > 0 and item["slot"] in SLOTS and item["song"] in titles
             and isinstance(item["levels"], list)):
@@ -26,14 +34,21 @@ def resolve(item, titles, keys):
     # Preliminary catalogue check only. The actual blank must be measured below.
     levels = item["levels"]
     measured = physical_levels(item["slot"], levels, len(levels) == 4 and levels[3] is None)
+    if jpeg and measured != tuple(n for n in titles[item["song"]][3:7] if n):
+        return None
     if not matches(measured, titles[item["song"]][3:7]):
         return None
-    return keys.get((item["song"], item["slot"]))
+    key = keys.get((item["song"], item["slot"]))
+    if jpeg and (item["chart_key"] != key or not fingerprint(item["hash16"])):
+        return None
+    return key
 
 
 def verified(row, item):
     right = row.get("right_check") or {}
-    return (not row.get("capture_only") and not row.get("invalid")
+    return ((not external(item) or (row.get("hash16") == item["hash16"]
+                                    and "meta_sha256" in row and row["meta_sha256"] is None))
+            and not row.get("capture_only") and not row.get("invalid")
             and row["status"] != "invalid" and not row.get("exception_matches")
             and all(row.get(k) == item[k] for k in ("source", "digest", "meta_sha256", "slot", "levels"))
             and compatible(row, item["levels"]) and right.get("status") == "match"
@@ -48,11 +63,18 @@ def weak_only(row, song):
 
 
 def preview(session, data):
-    require(isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == 1
+    require(isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] in (1, 2)
             and fingerprint(data.get("origin_master_sha256")) and isinstance(data.get("rows"), list),
             "候補表の形式が不正です")
     items = data["rows"]
-    keys = [resolve(item, session.inputs.master["titles"], session.chart_keys) for item in items]
+    jpeg = data["schema"] == 2
+    if jpeg:
+        require(data.get("origin") == "external_jpeg" and fingerprint(data.get("csv_sha256")) and
+                data["origin_master_sha256"] == session.inputs.header["master"],
+                "外部画像の出所またはマスタが不一致です")
+        session.inputs.revalidate()
+    keys = [resolve(item, session.inputs.master["titles"], session.chart_keys, jpeg=jpeg)
+            for item in items]
     counts = Counter(keys)
     sources = Counter(i["source"] for i in items if isinstance(i, dict) and isinstance(i.get("source"), str))
     digests = Counter(i["digest"] for i in items if isinstance(i, dict) and fingerprint(i.get("digest")))
@@ -66,7 +88,8 @@ def preview(session, data):
         source = i["source"] if key else None
         r = session.rows.get(source)
         current = session.effective_key(source) if r else None
-        if not key or not r or not verified(r, i):
+        if (not key or not r or not verified(r, i)
+                or jpeg and not external_folder(session.inputs, source)):
             verdict = "無効"
         elif (counts[key] > 1 or sources[source] > 1 or digests[i["digest"]] > 1
               or session.digest_counts[r["digest"]] > 1 or existing[key] > int(current == key)
@@ -84,3 +107,9 @@ def preview(session, data):
             verdict = "新規"
         results.append((verdict, key))
     return results
+
+
+def external_folder(inputs, source):
+    from tools.select_propose import SIZES, safe_path
+    folder = safe_path(inputs.root / source)
+    return {p.name for p in folder.iterdir()} == set(SIZES)

@@ -33,9 +33,11 @@ NORMAL = {"direct", "inferred"}
 class ReviewSession:
     def __init__(self, inputs, work, *, resume=False):
         self.inputs = inputs
+        self._reading_holds = set(inputs.identity.get("contributor_holds", ()))
         self.work = Path(work).absolute()
         self.rows = {r["source"]: r for r in inputs.rows}
         self.state = load_state(inputs, self.work) if resume else create_work(inputs, self.work)
+        self._reading_holds.update(self.state.get("reading_holds", ()))
         self.decisions = self.state["decisions"]
         # Keep a legacy unlinked sample verbatim, never as an exportable decision.
         # Its original on-disk fingerprint still protects against concurrent edits.
@@ -90,7 +92,19 @@ class ReviewSession:
 
     def _sheet_fingerprint(self):
         return state_fingerprint([self.state.get(k, {}) for k in
-                                  ("imports", "individual", "candidate_files")])
+                                  ("imports", "individual", "candidate_files", "reading_holds")])
+
+    def _add_reading_holds(self, data):
+        if isinstance(data, dict) and data.get("schema") == 2:
+            sources = data.get("held_sources", [])
+            require(isinstance(sources, list) and all(
+                isinstance(s, str) and s in self.rows for s in sources), "読取保留一覧が不正です")
+            self._reading_holds.update(sources)
+
+    def _require_no_reading_holds(self):
+        require(not self._reading_holds,
+                f"読取保留 {len(self._reading_holds)} 件のため登録用の書き出しはできません。"
+                "校正・参照画像を確認し、新しい作業先で再解析してください。")
 
     def _check_sheets(self):
         require(self._sheets == self._sheet_fingerprint(), "候補表の取込結果が変化しました")
@@ -103,7 +117,9 @@ class ReviewSession:
                         and location.suffix.lower() == ".json", "候補表パス不正")
                 raw = read_bytes(location, 16 * 1024 * 1024)
                 require(sha256(raw).hexdigest() == digest, "候補表の指紋不一致")
-                available.update(state_fingerprint(row) for row in parse(raw)["rows"])
+                data = parse(raw)
+                self._add_reading_holds(data)
+                available.update(state_fingerprint(row) for row in data["rows"])
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.mark_changed(f"候補表の変更・読込失敗: {path}")
                 raise ValueError(self.inputs.problem) from exc
@@ -130,6 +146,7 @@ class ReviewSession:
 
     def _latest(self):
         self.check_memory()
+        self._require_no_reading_holds()
         require(self._saved_fingerprint == state_fingerprint(self.state)
                 == state_fingerprint(load_state(self.inputs, self.work)), "保存または再開して最新状態を確認してください")
 
@@ -145,8 +162,14 @@ class ReviewSession:
         data = deepcopy(data)
         require(candidates.preview(self, data) == preview, "候補が変化しました")
         old_files = self.state.get("candidate_files")
+        prior_holds = self._reading_holds.copy()
+        saved_holds = self.state.get("reading_holds")
         prior = self.decisions.copy(), self.state["imports"].copy(), self.state["individual"].copy()
         try:
+            self._add_reading_holds(data)
+            # Also persist restrictions for an in-memory sheet without a linked file.
+            if self._reading_holds:
+                self.state["reading_holds"] = sorted(self._reading_holds)
             for index, (item, (status, key)) in enumerate(zip(data["rows"], preview, strict=True)):
                 progress("候補表取込", index, len(preview))
                 if (status in {"一致済み", "個別確認"} and item["individual"]
@@ -164,6 +187,11 @@ class ReviewSession:
             self._validate()
             progress("候補表取込", len(preview), len(preview))
         except Exception:
+            self._reading_holds = prior_holds
+            if saved_holds is None:
+                self.state.pop("reading_holds", None)
+            else:
+                self.state["reading_holds"] = saved_holds
             if old_files is None:
                 self.state.pop("candidate_files", None)
             else:
@@ -481,10 +509,12 @@ class ReviewSession:
             keys[key] = (value, source)
             hashes[value] = song
 
-    def _batch_eligibility_reasons(self, source, selected=(), imported=False):
+    def _batch_eligibility_reasons(self, source, selected=(), imported=False, *, historical=False):
         r = self.rows[source]
         key = self.effective_key(source)
         failures = self._hard(source, key)
+        if source in self._reading_holds and not historical:
+            failures.append("外部画像の読取保留・再解析が必要です")
         item = self.state["imports"].get(source)
         if imported:
             if (not item or source in self.state["individual"] or item["individual"]
@@ -551,10 +581,12 @@ class ReviewSession:
         for source, alias in self.state["aliases"].items():
             require(source in self.rows and isinstance(alias, str), "invalid display alias")
         for source, item in self.state["individual"].items():
-            require(source in self.rows and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
+            require(source in self.rows and candidates.resolve(
+                        item, self.inputs.master["titles"], self.chart_keys, jpeg=candidates.external(item))
                     and item["individual"] and candidates.verified(self.rows[source], item), "invalid individual flag")
         for source, item in self.state["imports"].items():
-            require(source in self.decisions and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
+            require(source in self.decisions and candidates.resolve(
+                        item, self.inputs.master["titles"], self.chart_keys, jpeg=candidates.external(item))
                     and candidates.verified(self.rows[source], item), "invalid imported candidate")
         for source, d in self.decisions.items():
             require(source in self.rows and isinstance(d, dict), "unknown decision source")
@@ -610,7 +642,9 @@ class ReviewSession:
                             raise
             else:
                 imported = source in self.state["imports"]
-                reasons = self._batch_eligibility_reasons(source, imported=imported)
+                # A later sheet can quarantine an old approval. Keep its history
+                # editable, but never export a session with unresolved readings.
+                reasons = self._batch_eligibility_reasons(source, imported=imported, historical=True)
                 require((imported or d["key"] == self.rows[source].get("proposal_key")) and not reasons,
                         "approval requires fresh individual confirmation: " + " / ".join(reasons))
         self._check_collisions(self.decisions)
@@ -660,6 +694,9 @@ class ReviewSession:
         self.check_memory()
         require(source in self.rows and status in STATUSES and
                 (key is None or key in self.inputs.charts), "unknown source/key/status")
+        require(source not in self._reading_holds or status not in {"approved", "example"},
+                "読取保留のため承認・追加見本指定はできません。"
+                "校正・参照画像を確認し、新しい作業先で再解析してください。")
         require(type(stable_normal) is bool and type(manual) is bool and isinstance(reason, str),
                 "invalid decision")
         require(status != "approved" or (manual and stable_normal and reason.strip()),
@@ -778,6 +815,7 @@ class ReviewSession:
         self.state["revision"] = saved["revision"]
 
     def _export_decisions(self):
+        self._require_no_reading_holds()
         self._validate()
         warning = self.example_warning()
         require(not warning, warning)
@@ -872,6 +910,20 @@ class ReviewSession:
         return build_ledger(self.inputs, self.decisions, exported=exported, registration=registration)
 
 
+def contributor_inputs(inputs, path):
+    """Block even a plausible direct match to a different chart before sheet import."""
+    from dataclasses import replace
+    from tools.select_contributor import build, raw
+    table, _ = build(inputs, raw(path))
+    inputs.revalidate()
+    if not table["held_sources"]:
+        return inputs
+    # A partial review may not be reopened as an ordinary, unrestricted session.
+    identity = dict(inputs.identity, contributor_holds=table["held_sources"],
+                    contributor_csv=table["csv_sha256"])
+    return replace(inputs, identity=identity)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -882,6 +934,7 @@ def main():
     parser.add_argument("--condition")
     parser.add_argument("--synthetic-master", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--contributor-csv", type=Path, help="候補表取込前から外部画像の読取保留を一括承認から除外")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--export", type=Path, help="明示的な保存済み状態の書き出し（新規先）")
     actions.add_argument("--ledger-out", type=Path, help="私用台帳の書き出し（新規先）")
@@ -894,6 +947,8 @@ def main():
         progress("提案の独立再検証")
         inputs = load_inputs(args.root, args.report, args.calibration, addon=args.addon,
                              condition=args.condition, synthetic_master=args.synthetic_master)
+        if args.contributor_csv:
+            inputs = contributor_inputs(inputs, args.contributor_csv)
         return ReviewSession(inputs, args.work, resume=args.resume)
 
     try:
