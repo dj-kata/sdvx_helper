@@ -18,14 +18,19 @@ class TraceTests(unittest.TestCase):
         with TemporaryDirectory() as home:
             root = Path(home)
             trace = Trace(root, 2)
-            for _ in range(2):
-                trace.record("select", image=Image.new("RGB", (1080, 1920)), sample=(2, 10))
+            # Windows monotonic readings can tie during a fast crop/PNG write.
+            with patch("tools.select_transition.time") as clock:
+                t = trace.start
+                clock.monotonic.side_effect = (t, t, t + .25, t + .375)
+                clock.time_ns.return_value = 100
+                for _ in range(2):
+                    trace.record("select", image=Image.new("RGB", (1080, 1920)), sample=(2, 10))
             data = [json.loads(x) for x in (root / "trace.jsonl").read_text().splitlines()]
             self.assertEqual([r["event"] for r in data], [1, 2])
             self.assertNotEqual(data[0]["image"], data[1]["image"])
             with Image.open(root / data[0]["image"]) as sheet:
                 self.assertLess(sheet.width, 1080)
-            self.assertGreater(data[1]["record_ms"], 0)
+            self.assertEqual([r["record_ms"] for r in data], [0.0, 125.0])
             with patch.object(Path, "open", side_effect=OSError("full")):
                 trace.record("tick")
             self.assertTrue(trace.stopped)

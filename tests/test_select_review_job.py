@@ -31,8 +31,14 @@ class ReviewJobs(unittest.TestCase):
 
     def test_progress_safety_and_atomic_commit(self):
         job = Job("開始")
-        job.record("解析", 5, 100)
-        label, locked = job.display()
+        # Two consecutive Windows clock reads may be identical. Exercise
+        # both the zero-duration sample and a measured interval explicitly.
+        with patch("tools.select_review_job.monotonic", return_value=10.0) as clock:
+            job.record("解析", 5, 100)
+            self.assertNotIn("件/s", job.display()[0])
+            clock.return_value = 11.0
+            label, locked = job.display()
+            self.assertIn("5.0件/s", label)
         self.assertFalse(locked)
         for word in ("解析", "経過", "5/100", "件/s", "残り"):
             self.assertIn(word, label)
