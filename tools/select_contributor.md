@@ -48,12 +48,29 @@ $report = "$w\analysis\proposals.json"
 $work = "$w\work"
 $export = "$w\export"
 $common = @('--root',$root,'--report',$report,'--csv',$csv,'--calibration',$cal,'--addon',$addon)
-$gui = @($root,$report,$work,'--calibration',$cal,'--addon',$addon,'--condition','jp')
+$gui = @($root,$report,$work,'--calibration',$cal,'--addon',$addon,'--condition','jp','--contributor-csv',$csv)
 RunPy -m tools.select_propose $root "$w\analysis" --calibration $cal --addon $addon --condition jp
 RunPy -m tools.select_contributor @common --out "$w\table"
 ```
 
-inventory.json は実写と未撮影の区分表。candidates.json は通常実写のみ。schema 2 / external_jpeg でのみメタなしの実ファイル5枚を許し、all_no はCSV行番号（撮影順ではない）。JPEGの原本指紋は追跡用で元JPEG自体の一致は検証しない。照合失敗時はCSV行番号と理由、proposals.jsonの該当sourceを確認。CSV値を実測値に代用しない。入力や校正を直す場合は新規作業先で最初から。
+inventory.json は実写と未撮影の区分表。candidates.json は読取済みの通常実写のみ。schema 2 / external_jpeg でのみメタなしの実ファイル5枚を許し、all_no はCSV行番号（撮影順ではない）。JPEGの原本指紋は追跡用で元JPEG自体の一致は検証しない。照合失敗時はCSV行番号と理由、proposals.jsonの該当sourceを確認。CSV値を実測値に代用しない。入力や校正を直す場合は新規作業先で最初から。
+
+### 2a. 台帳不整合と読取保留を分ける
+
+- 台帳不整合は停止。CSVに現れる各曲の全実在枠をマスタと突き合わせる。通常・共通とも、未撮影や意図的に流用しない枠も削らず、後者は手順4の --exclude で指定。欠落は行番号なしで曲名・枠・正式キーを表示。曲ごとCSVと画像から抜けた場合は検出できないため元の対象曲一覧とも照合する。原本欠損・改変、不正meta、重複も停止。
+- 読取保留は候補生成成功でも**統合不可**。共通実写の表示件数は読取済みのみ。全件保留でも holds.json は残る。以下で全件の理由と左右の実測を確認する。
+
+```powershell
+$holds = @(Get-Content "$w\table\holds.json" -Encoding UTF8 -Raw | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+Write-Host "読取保留:" $holds.Count
+foreach ($r in $holds) {
+    Write-Host $r.line $r.source $r.song $r.slot ($r.hold.reasons -join ',')
+    $r.hold.expected | ConvertTo-Json -Depth 5
+    $r.hold.measured | ConvertTo-Json -Depth 8
+}
+```
+
+左 level_status の blank は空欄。uncertain / partial / uncalibrated は読取不能で、空欄ではない。右 right_check の status / reason / matched_slot / matched_level と各部の詳細を確認する。診断を編集・削除しても再計算される。読取保留と流用一覧の held（未撮影の本人確認待ち）は別。
 
 **ここで停止。以下は本人が実データ確認を開始するときだけ。**
 
@@ -64,6 +81,8 @@ RunPy -m tools.select_review @gui
 # 保存して閉じた後、再開する場合だけ
 # RunPy -m tools.select_review @gui --resume
 ```
+
+保留がある場合、正常行の閲覧・仮取込・途中保存と再開まで可能。上記 $gui の --contributor-csv を初回・再開とも必ず付ける。保留行は候補表取込前でも直接・推定・手動案の一括対象外。候補が空なら先に入力と校正を点検する。保留が1件でもあれば書出し・手順4以降へ進まない。正しい右欄校正・参照画像・入力を確認し、手順1で新しい $w を作り直して再解析。旧判断・候補表・プレビューをコピーしない。診断の削除、--exclude、過去の承認では解除できない。
 
 1. [既存GUI](select_review.md)で「複数曲一覧・候補取込」→「候補表を読む」から table 内の candidates.json。原本と候補表を移動しない。一致済みは保持、取込だけでは未承認。今回の通常97は候補数であり自動承認数ではない。
 2. 画像・左右曲名・アーティスト・難易度・全レベルと第4枠空欄を確認。既存提案と「手動案」を分けてチェックし「一括承認…」。競合・個別確認は詳細へ。未解決なら停止。

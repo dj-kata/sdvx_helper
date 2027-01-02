@@ -1,6 +1,8 @@
 """Generated images only. Patch both trusted master locations, not GUI checks."""
 import bz2
 import csv
+from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -11,7 +13,7 @@ from unittest.mock import patch
 
 from tools import demo_select_propose as demo, select_contributor as cli
 from tools.select_review_inputs import load_inputs
-from tools.select_review import ReviewSession
+from tools.select_review import ReviewSession, contributor_inputs
 
 
 class Contributor(unittest.TestCase):
@@ -229,7 +231,147 @@ class Contributor(unittest.TestCase):
                 "--addon", str(self.base), "--out", str(self.b/"via_cli")]):
             cli.main()
         source = self.inputs.rows[0]
-        for changes in ({"capture_only": True}, {"right_check": {}}, {"levels": [3, 8, 14, None]},
+        with patch.dict(source, capture_only=True), self.assertRaises(ValueError):
+            cli.build(self.inputs, self.csv.read_bytes())
+        for changes in ({"right_check": {}}, {"levels": [3, 8, 14, None]},
                         {"levels": [3, 9, 14, 17]}, {"slot": "adv"}):
-            with patch.dict(source, changes), self.assertRaises(ValueError):
-                cli.build(self.inputs, self.csv.read_bytes())
+            with patch.dict(source, changes):
+                table, records = cli.build(self.inputs, self.csv.read_bytes())
+                self.assertIn("hold", records[self.lines[0][7]])
+                self.assertNotIn(source["source"], [r["source"] for r in table["rows"]])
+
+    def test_catalog_set_including_uncaptured_and_shared(self):
+        lines = self.lines
+        for missing in ((1,), (8,), (2, 3, 5, 8, 10), (0, 7)):
+            self.lines = [line for i, line in enumerate(lines) if i not in missing]
+            self.write()
+            with self.assertRaisesRegex(ValueError, "台帳不整合") as caught:
+                cli.run(self.inputs, self.csv, self.b/"blocked")
+            for i in missing:
+                line = lines[i]
+                self.assertIn(f"不足 {line[1]} / {line[3]} / {line[7]}", str(caught.exception))
+            self.assertNotIn("CSV ", str(caught.exception))
+        self.lines.append(lines[0][:7]+["bad"]+lines[0][8:])
+        self.write()
+        with self.assertRaises(ValueError) as caught:
+            cli.build(self.inputs, self.csv.read_bytes())
+        self.assertIn("bad", str(caught.exception))
+        self.assertIn(lines[7][7], str(caught.exception))
+
+    def test_missing_after_valid_preview(self):
+        self.review()
+        self.run_plan("pre")
+        path = self.b/"pre/preview.json"
+        before = path.read_bytes()
+        del self.lines[1]
+        self.write()
+        for options in ({}, dict(preview=path, apply=sha256(before).hexdigest(), official=True)):
+            with patch.object(cli, "plan") as plan, self.assertRaisesRegex(ValueError, "不足"):
+                self.run_plan("bad", **options)
+            plan.assert_not_called()
+            self.assertFalse((self.b/"bad").exists())
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_collect_all_and_resume(self):
+        rows = deepcopy(self.inputs.rows)
+        rows[1].update(right_check=dict(status="unverified", reason="right_uncertain"), reasons=[])
+        rows[2].update(right_check=dict(status="conflict", reason="right_conflict",
+                                        matched_slot="adv", matched_level=8))
+        rows[3]["levels"][1] = None
+        rows[3]["level_details"][1]["status"] = "uncertain"
+        rows[4]["slot"] = None
+        self.inputs = replace(self.inputs, rows=rows)
+        out = self.b/"mixed"
+        self.assertEqual(cli.run(self.inputs, self.csv, out), 1)
+        holds = cli.parse((out/"holds.json").read_bytes())
+        self.assertEqual(len(holds), 4)
+        self.assertIn("right_uncertain", holds[0]["hold"]["reasons"])
+        self.assertEqual(holds[0]["hold"]["measured"]["level_status"][3], "blank")
+        self.assertEqual(holds[1]["hold"]["measured"]["right_check"]["matched_slot"], "adv")
+        self.assertEqual(holds[2]["hold"]["measured"]["level_status"][1], "uncertain")
+        self.assertEqual(holds[3]["hold"]["expected"]["slot"], "nov")
+        self.assertTrue(all(r["line"] and r["source"] and r["song"] for r in holds))
+        path = out/"candidates.json"
+        data = cli.parse(path.read_bytes())
+        inputs = contributor_inputs(self.inputs, self.csv)
+        session = ReviewSession(inputs, self.work)
+        session.apply_candidates(data, cli.sheet.preview(session, data), path=path)
+        self.assertEqual(session.decisions[rows[0]["source"]]["status"], "pending")
+        session.approve_batch([rows[0]["source"]], imported=True)
+        session.save()
+        restored = ReviewSession(inputs, self.work, resume=True)
+        self.assertEqual(restored.decisions[rows[0]["source"]]["status"], "approved")
+        with self.assertRaises(ValueError):
+            ReviewSession(self.inputs, self.work, resume=True)
+        for imported in (True, False):
+            self.assertFalse(restored.batch_preview(data["held_sources"], imported=imported)["eligible"])
+
+    def test_even_plausible_direct_and_inferred_blocked(self):
+        # Both sides could match NOV perfectly while CSV expects ADV.
+        a, b = self.lines[:2]
+        a[5], b[5] = b[5], a[5]
+        a[8:], b[8:] = b[8:], a[8:]
+        self.write()
+        for status in ("direct", "inferred"):
+            rows = deepcopy(self.inputs.rows)
+            row = rows[0]
+            row.update(status=status, proposal_key=a[7], proposal_song=a[1], reasons=[])
+            inputs = contributor_inputs(replace(self.inputs, rows=rows), self.csv)
+            session = ReviewSession(inputs, self.b/status)
+            source = row["source"]
+            failures = session.batch_preview([source])["excluded"][source]
+            self.assertTrue(any("読取保留" in r for r in failures))
+            with self.assertRaises(ValueError):
+                session.approve_batch([source])
+
+    def test_all_held_no_plan_even_after_diagnostic_edit(self):
+        self.review()
+        self.run_plan("pre")
+        path = self.b/"pre/preview.json"
+        options = dict(preview=path, apply=sha256(path.read_bytes()).hexdigest(), official=True)
+        self.run_plan("success", **options)
+        kept = self.b/"success/addon.json"
+        original = kept.read_bytes()
+        rows = deepcopy(self.inputs.rows)
+        for row in rows:
+            row.update(right_check=dict(status="unverified", reason="right_uncertain"))
+        self.inputs = replace(self.inputs, rows=rows)
+        out = self.b/"all"
+        self.assertEqual(cli.run(self.inputs, self.csv, out), 0)
+        diag = out/"holds.json"
+        self.assertEqual(len(cli.parse(diag.read_bytes())), 8)
+        for attempt in ({}, options):
+            if attempt:
+                diag.unlink()
+            else:
+                demo.write_json(diag, [])
+            with patch.object(cli, "plan") as plan, self.assertRaisesRegex(ValueError, "読取保留 8"):
+                self.run_plan("blocked", exclude=[3], **attempt)
+            plan.assert_not_called()
+            self.assertFalse((self.b/"blocked").exists())
+        self.assertEqual(kept.read_bytes(), original)
+
+    def test_actual_reanalysis_after_missing_right_calibration(self):
+        cal = self.b/"calibration.json"
+        saved = cal.read_bytes()
+        demo.write_json(cal, cli.parse(saved) | {"right": []})
+
+        def fresh(name):
+            report = self.b/name
+            cli.io.run(self.root, report, cal, addon=self.base, condition="jp")
+            return load_inputs(self.root, report/"proposals.json", cal, addon=self.base, condition="jp")
+
+        self.inputs = fresh("uncertain")
+        out = self.b/"diagnostic"
+        self.assertEqual(cli.run(self.inputs, self.csv, out), 0)
+        holds = cli.parse((out/"holds.json").read_bytes())
+        self.assertEqual(len(holds), 8)
+        self.assertIn("right_calibration_missing", holds[0]["hold"]["reasons"])
+        cal.write_bytes(saved)
+        self.inputs = fresh("corrected")
+        self.review()
+        self.run_plan("pre", exclude=[3])
+        p = self.b/"pre/preview.json"
+        result = self.run_plan("final", exclude=[3], preview=p,
+                               apply=sha256(p.read_bytes()).hexdigest(), official=True)
+        self.assertEqual((result["excluded"], result["reused"]), (1, 4))

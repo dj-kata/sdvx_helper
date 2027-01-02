@@ -19,25 +19,70 @@ def raw(path):
     return io.read_bytes(path, 64 * 1024 * 1024)
 
 
-def build(inputs, payload):
-    """Bind each explicit CSV attribution to a freshly reanalysed physical record."""
+def complete_rows(inputs, payload):
     reader = csv.DictReader(StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
     require(reader.fieldnames == HEADER, "CSV header mismatch")
+    rows, songs, keys, errors = [], set(), set(), []
+    for line in reader:
+        n = reader.line_num
+        require(None not in line and None not in line.values(), f"CSV {n}: column count")
+        key, song, slot = line["chart_key"], line["曲名"], line["枠"]
+        songs.add(song)
+        chart = inputs.charts.get(key)
+        if not chart or (song, slot, line["マスタLv"]) != (
+                chart["song"], chart["slot"], str(chart["level"])):
+            errors.append(f"CSV {n}: 余分または不一致 {song} / {slot} / {key}")
+        elif key in keys:
+            errors.append(f"CSV {n}: 重複 {song} / {slot} / {key}")
+        else:
+            keys.add(key)
+            rows.append((n, line, chart))
+    for key, chart in inputs.charts.items():
+        if chart["song"] in songs and key not in keys:
+            errors.append(f"不足 {chart['song']} / {chart['slot']} / {key}")
+    require(not errors, "台帳不整合:\n" + "\n".join(errors))
+    return rows
+
+
+def reading(row, chart, levels):
+    right = row.get("right_check") or {}
+    details = row.get("level_details") or []
+    states = [d.get("status") for d in details]
+    expected = [n or None for n in levels]
+    reasons = []
+    if row.get("slot") != chart["slot"] or (row.get("slot_details") or {}).get("status") != "matched":
+        reasons.append("left_slot_mismatch")
+    if (observed_levels(row) != tuple(n for n in expected if n) or
+            states != ["recognized" if n else "blank" for n in expected]):
+        reasons.append("left_levels_or_blank_mismatch")
+    if right.get("status") != "match":
+        reasons.append(right.get("reason") or "right_unverified")
+    if right.get("matched_slot") != chart["slot"]:
+        reasons.append("right_slot_missing_or_mismatch")
+    if right.get("matched_level") != chart["level"]:
+        reasons.append("right_level_missing_or_mismatch")
+    if reasons:
+        return dict(expected=dict(slot=chart["slot"], level=chart["level"], levels=expected),
+                    measured=dict(slot=row.get("slot"), slot_details=row.get("slot_details"),
+                                  levels=row.get("levels"), level_status=states,
+                                  right_check={k: right.get(k) for k in (
+                                      "status", "reason", "matched_slot", "matched_level",
+                                      "slot_details", "level_details")}),
+                    reasons=list(dict.fromkeys(reasons + row["reasons"])))
+
+
+def build(inputs, payload):
+    """Structural errors abort; uncertain readings never substitute CSV labels."""
     captures = {r["source"]: r for r in inputs.rows}
     records, rows, seen, digests = {}, [], set(), set()
     originals = set()
-    for line in reader:
-        where = f"CSV {reader.line_num}: "
-        require(None not in line and None not in line.values(), where+"column count")
+    for n, line, chart in complete_rows(inputs, payload):
+        where = f"CSV {n}: "
         key = line["chart_key"]
-        chart = inputs.charts.get(key)
-        require(chart and key not in records and line["曲名"] == chart["song"]
-                and line["枠"] == chart["slot"] and line["マスタLv"] == str(chart["level"]),
-                where+"unknown/duplicate chart, song, slot or level mismatch")
         require(line["撮影"] in ("実写", "未撮影") and
                 line["照合候補"] in ("通常候補", "共通ジャケット候補"), where+"classification")
         shared = line["照合候補"] == "共通ジャケット候補"
-        rec = records[key] = dict(line=reader.line_num, key=key, song=chart["song"],
+        rec = records[key] = dict(line=n, key=key, song=chart["song"],
                                   slot=chart["slot"], level=chart["level"], shared=shared)
         if line["撮影"] == "未撮影":
             require(not any(line[k] for k in HEADER[8:]), where+"unexpected capture evidence")
@@ -57,16 +102,21 @@ def build(inputs, payload):
         seen.add(source)
         digests.add(row["digest"])
         item = dict(source=source, song=chart["song"], slot=chart["slot"], levels=row["levels"],
-                    meta_sha256=None, digest=row["digest"], individual=False, all_no=reader.line_num,
+                    meta_sha256=None, digest=row["digest"], individual=False, all_no=n,
                     external_jpeg=True, chart_key=key, hash16=row["hash16"])
-        expected = tuple(n for n in inputs.master["titles"][chart["song"]][3:7] if n)
-        require(observed_levels(row) == expected and sheet.verified(row, item),
-                where+"slot/levels/blank/right/exception: "+str(row["reasons"]))
+        require(not row.get("invalid") and row["status"] != "invalid"
+                and not row.get("exception_matches"), where+"invalid capture or existing exception")
         rec.update(source=source, digest=row["digest"], jpeg=line["JPEG_SHA256"], value=row["hash16"])
+        hold = reading(row, chart, inputs.master["titles"][chart["song"]][3:7])
+        if hold:
+            rec["hold"] = hold
+            continue
+        require(sheet.verified(row, item), where+"candidate verification failed")
         if not shared:
             rows.append(item)
     require(records and seen == set(captures), "CSV/capture set mismatch")
     return dict(schema=2, origin="external_jpeg", origin_master_sha256=inputs.header["master"],
+                held_sources=[r["source"] for r in records.values() if "hold" in r],
                 csv_sha256=sha256(payload).hexdigest(), rows=rows), records
 
 
@@ -163,6 +213,7 @@ def run(inputs, csv_path, out, *, work=None, export=None, group=None, exclude=()
     require(not inputs.synthetic and inputs.addon is not None and inputs.condition == "jp", "fixed master and existing addon required")
     payload = raw(csv_path)
     table, records = build(inputs, payload)
+    holds = [r for r in records.values() if "hold" in r]
     extra = [csv_path]
     inputs.revalidate()
 
@@ -177,9 +228,14 @@ def run(inputs, csv_path, out, *, work=None, export=None, group=None, exclude=()
 
     if not work:
         require(not any((export, group, exclude, preview, apply, official)), "unexpected registration options")
-        save_new_output(inputs, out, {"candidates.json": table, "inventory.json": list(records.values())},
+        shared = sum(r["shared"] and "source" in r and "hold" not in r for r in records.values())
+        files = {"candidates.json": table, "inventory.json": list(records.values()), "holds.json": holds}
+        save_new_output(inputs, out, files,
                         extra=extra, success_marker="candidates.json", final_check=current)
+        print(f"正常候補 {len(table['rows'])} / 共通実写（読取済） {shared} / 読取保留 {len(holds)}")
+        print("診断: 指定出力先の holds.json", "統合不可・要再解析" if holds else "未承認")
         return len(table["rows"])
+    require(not holds, f"読取保留 {len(holds)} 件。統合不可。新規先で再解析してください")
     require(export and len(set(exclude)) == len(exclude), "export or duplicate exclusions")
     extra.extend([work, export])
     session = ReviewSession(inputs, work, resume=True)
