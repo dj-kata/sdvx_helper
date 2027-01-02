@@ -19,6 +19,7 @@ import imagehash
 import numpy as np
 from PIL import Image
 
+from src import result_badge
 from src.classes import (
     difficulty,
     clear_lamp,
@@ -726,21 +727,10 @@ class ScreenReader:
                 return difficulty[matches.pop()]
         return None
 
-    def _read_difficulty_from_result(self, img: Image.Image) -> difficulty:
-        """リザルト画面の難易度バッジからRGB合計値で難易度を判定する。
-        バッジ左70pxのR/G/B合計を見て NOV(青)/ADV(黄)/EXH(赤)/APPEND を判別。
-        """
-        arr = np.array(img.crop(RECT_RESULT_DIFF).crop((0, 0, 70, 30)), dtype=int)
-        rsum = int(arr[:, :, 0].sum())
-        gsum = int(arr[:, :, 1].sum())
-        bsum = int(arr[:, :, 2].sum())
-        if rsum < 190000 and gsum < 180000 and bsum > 300000:
-            return difficulty.novice
-        if rsum > 300000 and gsum > 260000 and bsum < 180000:
-            return difficulty.advanced
-        if rsum > 300000 and gsum < 180000 and bsum < 180000:
-            return difficulty.exhaust
-        return difficulty.maximum
+    def _read_difficulty_from_result(self, img: Image.Image) -> Optional[difficulty]:
+        """共有バッジの枠・レベル数字を除き、文字領域だけを原寸で照合する。"""
+        x, y = RECT_RESULT_DIFF[:2]
+        return result_badge.identify(img.crop((x + 11, y + 5, x + 73, y + 26)))
 
     # ─── EXスコア有無 ─────────────────────────────────────────────────────────
 
@@ -1007,7 +997,7 @@ class ScreenReader:
             return None
 
         try:
-            title = self._song_db.identify_jacket(jacket_img, diff)
+            title = self._song_db.identify_jacket(jacket_img, diff) if diff is not None else None
         except Exception:
             logger.error(f"リザルトの曲名認識失敗:\n{traceback.format_exc()}")
             title = None

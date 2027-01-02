@@ -84,7 +84,10 @@ class _DiscordTestSendWorker(QThread):
         with Image.open(latest_path) as img:
             screen = img.copy()
 
-        result, artist = self._read_result_image(screen)
+        parsed = self._read_result_image(screen)
+        if parsed is None:
+            return False, "Unknown result difficulty"
+        result, artist = parsed
         ok = post_result_to_discord(
             self.config,
             result,
@@ -120,14 +123,16 @@ class _DiscordTestSendWorker(QThread):
                 logger.debug(f"Discordテスト送信候補をスキップ: {path}\n{traceback.format_exc()}")
         return None
 
-    def _read_result_image(self, screen: Image.Image) -> tuple[OneResult, str]:
+    def _read_result_image(self, screen: Image.Image) -> tuple[OneResult, str] | None:
         song_db = SongDatabase()
         reader = self._make_reader(song_db)
         reader.update_screen(expand_result_info_area(screen))
         data = reader.read_from_result() or {}
 
         title = data.get('title') or 'UNKNOWN'
-        diff = data.get('difficulty') or difficulty.maximum
+        diff = data.get('difficulty')
+        if diff is None:
+            return None
         lamp = data.get('lamp') or clear_lamp.played
         score = data.get('score')
         exscore = data.get('exscore')

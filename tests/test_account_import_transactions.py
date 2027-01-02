@@ -234,6 +234,17 @@ class WorkerBatchTest(unittest.TestCase):
         self.assertEqual(finished, [(1, 2)])
         self.assertEqual([r.score for r in self.db.results], [9100000, 9500000])
 
+    def test_image_unknown_badge_does_not_create_a_chart(self):
+        worker = self.worker("image")
+        worker.screen_reader.read_from_result.side_effect = [
+            dict(title=self.title, difficulty=None, lamp=clear_lamp.clear, score=9800000),
+            dict(title=None, difficulty=None, lamp=clear_lamp.clear, score=9900000)]
+        finished, errors = self.observe(worker)
+        worker.run()
+        self.assertEqual(errors, [])
+        self.assertEqual(finished, [(0, 2)])
+        self.assertEqual(self.snapshot(self.db), self.baseline)
+
     def test_image_ocr_error_still_skipped(self):
         worker = self.worker("image")
         worker.screen_reader.read_from_result.side_effect = [

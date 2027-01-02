@@ -297,7 +297,7 @@ class ImageImportWorker(QThread):
                                 title   = data.get('title')
                                 diff    = data.get('difficulty')
 
-                                if score is None or lamp is None:
+                                if diff is None or score is None or lamp is None:
                                     continue
                                 if self._cancelled or file_identity(
                                     f, cancelled=lambda: self._cancelled

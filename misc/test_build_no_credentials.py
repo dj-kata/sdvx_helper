@@ -31,7 +31,8 @@ class FakeFreezeCommand:
         (stage / "public-file.txt").write_text("built", encoding="utf-8")
         shutil.copyfile(SOURCE_PROFILE_PATH, stage / BUNDLED_PROFILE_NAME)
         (stage / "resources").mkdir()
-        shutil.copyfile("resources/musiclistv4.sdvxh", stage / "resources/musiclistv4.sdvxh")
+        for name in ("musiclistv4.sdvxh", "result_badges.rgb"):
+            shutil.copyfile(Path("resources") / name, stage / "resources" / name)
 
 
 class BuildWithoutCredentialsTest(unittest.TestCase):
@@ -39,7 +40,8 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
         (root / "resources").mkdir()
         (root / "resources/musiclistv2.sdvxh").write_bytes(b"old")
         (root / "resources/musiclistv3.sdvxh").write_bytes(b"previous")
-        shutil.copyfile(SETUP.parent / "resources/musiclistv4.sdvxh", root / "resources/musiclistv4.sdvxh")
+        for name in ("musiclistv4.sdvxh", "result_badges.rgb"):
+            shutil.copyfile(SETUP.parent / "resources" / name, root / "resources" / name)
         package = ModuleType("cx_Freeze")
         package.setup = Mock()
         package.Executable = Mock()
@@ -67,8 +69,10 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
             root = Path(directory)
             module, options = self.setup_module(root)
             master = Path("resources/musiclistv4.sdvxh")
+            badges = Path("resources/result_badges.rgb")
             self.assertEqual(options["include_files"], [(str(SOURCE_PROFILE_PATH), BUNDLED_PROFILE_NAME),
-                                                        (str(master), master.as_posix())])
+                                                        (str(master), master.as_posix()),
+                                                        (str(badges), badges.as_posix())])
             self.assertTrue({"src.portal_secret", "src.credentials", "src.credentials_encrypted"}
                             <= set(options["excludes"]))
             self.assertNotIn("src.storage", options["includes"])
@@ -79,6 +83,15 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
             verify_bundled_profile(root / "sdvx_helper" / BUNDLED_PROFILE_NAME)
             self.assertFalse((root / "build/portal_secret.txt").exists())
             self.assertFalse((root / "build/jacket_webhooks.env").exists())
+
+    def test_changed_result_badges_refused_before_publish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module, _ = self.setup_module(root)
+            (root / "resources/result_badges.rgb").write_bytes(b"wrong")
+            with chdir(root), self.assertRaisesRegex(ValueError, "Invalid result badge"):
+                module["build_exe"]().run()
+            self.assertFalse((root / "sdvx_helper").exists())
 
     def test_stale_private_build_or_destination_refused_and_not_erased(self):
         for path in (

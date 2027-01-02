@@ -1416,6 +1416,7 @@ class MainWindow(MainWindowUI):
         elif old.is_result_screen() and not new.is_result_screen():
             # 一時的な認識外れでは同じプレーとして扱い、読み取りだけ確認し直す。
             self.result_data_pre = None
+            self._unknown_badge_pre = None
 
     def _reset_result_capture(self):
         """起動時と新しいプレー画面の検出時にリザルトの処理状態を初期化する。"""
@@ -1423,6 +1424,9 @@ class MainWindow(MainWindowUI):
         self._result_spout_token = None
         self.result_timestamp: int | None = None
         self.result_data_pre: tuple | None = None
+        self._unknown_badge_pre = None
+        self._unknown_badge_saved = False
+        self._replace_badge_preview = False
         self._result_registered = False
         self._result_image_path: Path | None = None
         self._session_result_image_id: str | None = None
@@ -1670,7 +1674,13 @@ class MainWindow(MainWindowUI):
         data = self.screen_reader.read_from_result()
         detected = data or {}
         observed_key = self._result_data_key(detected)
-        stable = (detected.get('score') is not None and detected.get('lamp') is not None
+        diff = detected.get('difficulty')
+        previous_unknown = self.__dict__.get("_unknown_badge_pre")
+        self._unknown_badge_pre = None
+        if diff is None:
+            # Invalidate even if later image preparation or observation fails.
+            self.result_data_pre = None
+        stable = (diff is not None and detected.get('score') is not None and detected.get('lamp') is not None
                   and observed_key == self.result_data_pre)
         diagnostic = self.__dict__.get("_chart_detect_diagnostics")
         if diagnostic is not None and diagnostic.result_enabled:
@@ -1710,30 +1720,33 @@ class MainWindow(MainWindowUI):
         cached_current_frame = False
         # Do not create another image before deciding if the changed source
         # is only looking at the already handled result.
+        clear_preview = diff is None and not self.__dict__.get("_replace_badge_preview")
         if ((handled_key is None or stable) and self.config.result_image_cache_enabled
-                and self._session_result_image_id is None):
+                and (self._session_result_image_id is None or clear_preview)):
             screen = self.screen_reader.current_image
             if screen is not None:
                 snapshot = OneResult(
-                    title=detected.get('title') or self.current_title or "Unknown result",
-                    difficulty=detected.get('difficulty') or self.current_diff,
+                    title=(detected.get('title') or self.current_title or "Unknown result")
+                          if diff is not None else "Unknown result",
+                    difficulty=diff,
                     lamp=detected.get('lamp'),
                     score=detected.get('score'),
                     exscore=detected.get('exscore'),
                     timestamp=self.result_timestamp,
                     detect_mode=self.current_mode,
                 )
-                self._session_result_image_id = self.result_database.cache_session_result_image(
-                    snapshot, prepare_result_image(
-                        screen, crop=self.config.autosave_result_info_area_only,
-                    ),
-                )
+                preview = prepare_result_image(screen, crop=self.config.autosave_result_info_area_only)
+                if self._session_result_image_id is None:
+                    self._session_result_image_id = self.result_database.cache_session_result_image(snapshot, preview)
+                else:
+                    self.result_database.update_session_result_image(self._session_result_image_id, snapshot, preview)
                 cached_current_frame = self._session_result_image_id is not None
+                self._replace_badge_preview = diff is None
         if not data:
             self.result_data_pre = None
             return
 
-        recognized_title = data.get('title')
+        recognized_title = data.get('title') if diff is not None else None
 
         score      = data.get('score')
         lamp       = data.get('lamp')
@@ -1755,6 +1768,18 @@ class MainWindow(MainWindowUI):
             )
             return
 
+        if diff is None:
+            # Unidentified images have a separate debounce, never an episode
+            # settlement or a path to attach to a later recognized chart.
+            self._unknown_badge_pre = observed_key
+            if (handled_key is None and previous_unknown == observed_key
+                    and self.config.autosave_image and not self._unknown_badge_saved):
+                screen = self._current_result_screen()
+                if screen is not None:
+                    self._capture_result_summary_from_current_screen(self.result_timestamp, screen=screen)
+                    self._unknown_badge_saved = bool(self.save_image(screen=screen, unidentified=True))
+            return
+
         # 同一内容を2回連続で読み取ったら確定。
         if not stable:
             self.result_data_pre = observed_key
@@ -1773,8 +1798,7 @@ class MainWindow(MainWindowUI):
             )
 
         title = recognized_title or self.current_title
-        diff = data.get('difficulty') or self.current_diff
-        if not title or diff is None:
+        if not title:
             screen = self._current_result_screen()
             self._capture_result_summary_from_current_screen(self.result_timestamp, screen=screen)
             if self.config.autosave_image and screen is not None and self._result_image_path is None:
@@ -1814,7 +1838,8 @@ class MainWindow(MainWindowUI):
             rows = self._result_rival_rows(result)
             prepared = (
                 prepare_result_image(screen, crop=self.config.autosave_result_info_area_only, rival_rows=rows)
-                if screen is not None and (rows or self._result_spout_token is not None and not cached_current_frame)
+                if screen is not None and (rows or self.__dict__.get("_replace_badge_preview")
+                                           or self._result_spout_token is not None and not cached_current_frame)
                 else None
             )
             self.result_database.update_session_result_image(self._session_result_image_id, result, prepared)
@@ -2119,7 +2144,7 @@ class MainWindow(MainWindowUI):
         )
         return rows if any(not row["is_me"] for row in rows) else []
 
-    def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None):
+    def save_image(self, score=None, exscore=None, lamp=None, screen=None, *, result=None, unidentified=False):
         """現在の画面キャプチャを保存する"""
         if self.__dict__.get("_account_closing", False):
             return False
@@ -2128,13 +2153,24 @@ class MainWindow(MainWindowUI):
             if image_format not in ('png', 'jpg'):
                 image_format = 'png'
 
+            if screen is None and self.obs_manager.is_capture_ready():
+                self.obs_manager.screenshot()
+            screen = screen or self._current_result_screen()
+            on_result = (result is not None or unidentified or self.screen_reader.is_onresult()
+                         or detect_mode.is_result(self.current_mode))
+            title, diff = self.current_title, self.current_diff
+            if result is not None:
+                title, diff = result.title, result.difficulty
+            elif on_result:
+                data = {} if unidentified else self.screen_reader.read_from_result() or {}
+                diff = data.get('difficulty')
+                title = (data.get('title') or self.current_title) if diff is not None else None
+                if self.config.save_result_rivals and title and diff is not None:
+                    result = OneResult(title, diff, data.get('lamp'), score=data.get('score'),
+                                       exscore=data.get('exscore'))
             date_str = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-            if self.current_title and self.current_diff:
-                parts = [
-                    "sdvx",
-                    self.current_title,
-                    str(self.current_diff),
-                ]
+            if title and diff is not None:
+                parts = ["sdvx", title, str(diff)]
                 if score is not None:
                     parts.append(str(score//10000))
                 if exscore is not None:
@@ -2152,22 +2188,8 @@ class MainWindow(MainWindowUI):
             if getattr(self.config, "account_id", DEFAULT_ID) != DEFAULT_ID:
                 full_path = full_path.with_stem(full_path.stem + "_" + self.config.account_id)
 
-            if screen is None and self.obs_manager.is_capture_ready():
-                self.obs_manager.screenshot()
-
-            # 回転補正済み画像を優先、なければ生キャプチャ
-            screen = screen or self._current_result_screen()
             if screen is not None:
-                if result is not None or self.screen_reader.is_onresult():
-                    if result is None and self.config.save_result_rivals:
-                        data = self.screen_reader.read_from_result() or {}
-                        title = data.get('title') or self.current_title
-                        diff = data.get('difficulty') or self.current_diff
-                        if title and diff is not None:
-                            result = OneResult(
-                                title, diff, data.get('lamp'), score=data.get('score'),
-                                exscore=data.get('exscore'),
-                            )
+                if on_result:
                     screen = prepare_result_image(
                         screen,
                         crop=self.config.autosave_result_info_area_only,

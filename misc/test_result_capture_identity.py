@@ -205,8 +205,120 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         if first:
             self.assertEqual(self.app._broadcast_nowplaying.call_args.args[1:3],
                              (first["title"], first["difficulty"]))
-        if not expected:
+        if diff is None:
+            self.assertFalse(self.app._result_registered)
+            self.assertFalse(self.app._send_unknown_discord_result_once.called)
+            self.globals["post_unknown_result_jacket"].assert_not_called()
+            # A known result difficulty still permits the original title fallback.
+            for _ in range(2):
+                self.result(None, diff=difficulty.maximum)
+            self.assertEqual(self.rows(), [("Chart A", 3, 9123456)])
+            self.assertEqual(len(self.sink.confirmed()), int(api_on))
+        elif not expected:
             self.assertTrue(self.app._send_unknown_discord_result_once.called)
+
+    def test_unknown_badge_no_settlement_or_stale_rival(self):
+        self.start()
+        self.tick(Mode.play)
+        self.cfg.autosave_image = self.cfg.save_result_rivals = True
+        self.cfg.image_save_path = "snapshots"
+        self.app.save_image = partial(self.window.save_image, self.app)
+        self.app._current_result_screen.return_value = self.reader.current_image
+        self.assertEqual(self.app.current_diff, difficulty.maximum)
+        self.db.get_cursong_rival_items = Mock(return_value=[])
+        for _ in range(4):
+            self.result(None, diff=None)
+        self.assertEqual(self.rows(), [])
+        self.assertIsNone(self.app.result_data_pre)
+        self.assertFalse(self.app._result_registered)
+        self.assertEqual(self.app._portal_pending_results, [])
+        self.assertEqual(self.sink.confirmed(), [])
+        self.globals["post_unknown_result_jacket"].assert_not_called()
+        self.app._send_unknown_discord_result_once.assert_not_called()
+        self.assertFalse(self.db._jacket_file_exists(calc_chart_id("Chart A",difficulty.maximum)))
+        self.assertIsNone(self.app._result_image_path)
+        self.assertFalse(self.db.results)
+        cache = self.db._session_images[self.app._session_result_image_id]
+        self.assertIsNone(cache.difficulty)
+        self.assertIsNone(cache.chart_id)
+        self.assertEqual(cache.title, "Unknown result")
+        self.assertEqual(len(list(Path("snapshots").glob("*.png"))),1)
+        manual = self.app.save_image(screen=self.reader.current_image)
+        self.assertRegex(manual.name, r"^sdvx_\d{8}_\d{6}\.png$")
+        self.db.get_cursong_rival_items.assert_not_called()
+        self.tick(Mode.init)
+        self.assertEqual(self.rows(), [])
+        # The next play must not attach that anonymous file to its history.
+        self.tick(Mode.play)
+        self.cfg.save_result_rivals = False
+        self.cfg.autosave_image = False
+        self.result("Chart B", diff=difficulty.exhaust)
+        self.result("Chart B", diff=difficulty.exhaust)
+        self.assertEqual(self.rows(), [("Chart B", 2, 9123456)])
+        self.assertIsNone(self.db.results[-1].image_path)
+
+    def test_interrupted_badge_requires_two_new_frames(self):
+        self.start()
+        self.tick(Mode.play)
+        self.result("Chart B",diff=difficulty.exhaust)
+        self.result(None,diff=None)
+        cache = self.db._session_images[self.app._session_result_image_id]
+        self.assertIsNone(cache.difficulty)
+        self.result("Chart B",diff=difficulty.exhaust)
+        self.assertEqual(self.rows(), [])
+        for _ in range(3):
+            self.result("Chart B",diff=difficulty.exhaust)
+        self.assertEqual(self.rows(), [("Chart B",2,9123456)])
+        self.assertEqual(len(self.sink.confirmed()),1)
+        self.assertEqual(len(self.app._portal_pending_results),1)
+        self.assertEqual(self.db._session_images[self.app._session_result_image_id].difficulty,
+                         difficulty.exhaust)
+        self.globals["post_unknown_result_jacket"].assert_not_called()
+
+    def test_same_level_result_identity_both_displays(self):
+        import numpy as np
+        from src import result_badge
+        from src.classes import result_score_display_mode as Display
+        from src.screen_reader import ScreenReader
+        self.start()
+        self.app.song_database.get_song_info.return_value.get_level.return_value = 15
+        self.cfg.autosave_image = True
+        self.cfg.image_save_path = "snapshots"
+        self.app.save_image = partial(self.window.save_image, self.app)
+        title = "Same level"
+        for i,(mode, display, idx, diff) in enumerate([
+                (Mode.result,Display.score,2,difficulty.exhaust),
+                (Mode.result_exscore,Display.exscore,4,difficulty.maximum)]):
+            self.tick(Mode.play)
+            self.app.result_timestamp = 1797800123+i
+            db = Mock()
+            db.identify_jacket.return_value = title
+            sr = ScreenReader(db)
+            sr._img = Image.new("RGB",(1080,1920))
+            pixels = result_badge.templates()[idx].reshape(21,62,3).astype(np.uint8)
+            sr._img.paste(Image.fromarray(pixels),(66,875))
+            sr._detect_result_score_display_mode = Mock(return_value=display)
+            sr._read_lamp_from_result = Mock(return_value=clear_lamp.clear)
+            sr._read_score_8digit = Mock(return_value=9123456)
+            sr._read_digits_as_int = Mock(return_value=2345 if not i else 9123456)
+            sr._read_digits_as_int_allow_leading_blanks = Mock(return_value=2345)
+            self.reader.read_from_result.side_effect = sr.read_from_result
+            self.reader.current_image = sr._img
+            self.app._current_result_screen.return_value = sr._img
+            for _ in range(3):
+                self.tick(mode)
+            self.assertEqual(db.identify_jacket.call_count,2)
+            self.assertEqual(db.identify_jacket.call_args.args[1],diff)
+            self.assertEqual(len(self.sink.confirmed()), i+1)
+            data = self.sink.confirmed()[-1]["data"]
+            self.assertEqual(data["music"]["difficulty"], str(diff))
+            self.assertEqual((data["score"],data["ex_score"],data["lamp"],data["score_display"]),
+                             (9123456,2345,"clear",("score","ex_score")[i]))
+            self.assertIn(f"_{diff}_",self.app._result_image_path.name)
+            self.assertTrue(self.app._result_image_path.is_file())
+        self.assertEqual([tuple(r) for r in self.db.db.execute(
+            "SELECT title,difficulty,score,exscore,lamp,level FROM personal_results ORDER BY id")],
+            [(title,d,9123456,2345,clear_lamp.clear.value,15) for d in (2,3)])
 
     def test_failed_decision_retry_does_not_change_database_api_on(self):
         self.check_decision_retry_isolation(api_on=True, first=None, title=None,
@@ -216,15 +328,15 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.check_decision_retry_isolation(api_on=False, first=None, title=None,
                                             diff=difficulty.exhaust, expected=[])
 
-    def test_unmatched_first_chart_keeps_legacy_save_api_on(self):
+    def test_unmatched_first_chart_waits_for_badge_api_on(self):
         first = dict(title="Chart A", difficulty=difficulty.maximum, difficulty_hash_matched=False)
         self.check_decision_retry_isolation(api_on=True, first=first, title=None, diff=None,
-                                            expected=[("Chart A", difficulty.maximum.value, 9123456)])
+                                            expected=[])
 
-    def test_unmatched_first_chart_keeps_legacy_save_api_off(self):
+    def test_unmatched_first_chart_waits_for_badge_api_off(self):
         first = dict(title="Chart A", difficulty=difficulty.maximum, difficulty_hash_matched=False)
         self.check_decision_retry_isolation(api_on=False, first=first, title=None, diff=None,
-                                            expected=[("Chart A", difficulty.maximum.value, 9123456)])
+                                            expected=[])
 
     def test_result_recognized_chart_has_priority_api_on(self):
         self.check_decision_retry_isolation(api_on=True, first=None, title="Chart Y",
@@ -319,6 +431,10 @@ class ResultCaptureIdentityTests(unittest.TestCase):
         self.assertEqual(self.sink.last_play()["data"]["music"]["title"], "Chart B")
         self.result(None, diff=None)
         self.result(None, diff=None)
+        self.assertEqual(self.rows(), [])
+        self.assertFalse(self.app._result_registered)
+        self.result(None, diff=difficulty.exhaust)
+        self.result(None, diff=difficulty.exhaust)
         self.assertEqual(self.rows(), [("Chart B", difficulty.exhaust.value, 9123456)])
 
     def verify_no_mirrored_duplicate(self, *, api_on=True, obs=False):
