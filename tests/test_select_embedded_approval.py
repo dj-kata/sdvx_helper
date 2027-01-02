@@ -61,7 +61,11 @@ class Embedded(unittest.TestCase):
         self.c.reader.read_from_select()
         self.assertFalse(index.last["switched"])
         os.environ.pop("SDVXH_SELECT_MODE")
-        self.assertIsNone(self.install(self.approved))
+        automatic = self.install(self.approved)
+        self.assertEqual(set(automatic.hybrid.limits), {"nov"})
+        self.assertEqual(self.c.reader.read_from_select()["title"], "A")
+        self.assertFalse(automatic.last["switched"])
+        self.assertIsNone(self.install(None))
         self.assertEqual(self.c.reader.read_from_select()["title"], "A")
 
     def test_v4_remote_approval_cycle_and_cache(self):

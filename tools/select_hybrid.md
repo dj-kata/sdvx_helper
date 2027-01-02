@@ -1,6 +1,10 @@
-# 選曲16×16の採否（独立評価中）
+# 選曲16×16の採否（日本語Spout限定）
 
-通常の既定は legacy。正式承認まで変更しない。選曲以外の認識・VF・スコアDBは変更しない。
+内蔵承認版2（select_ahash16_v1、select / jp / spout）で4枠を承認済み。
+「言語 → ゲーム画面は日本語（Spout・今回のみ）」は起動時OFF。入力方式・送信元変更で解除。同じ送信元で言語を切り替える前にもOFFにする。
+shared_c_not_owned：未所持24譜面も例外判定対象。登録由来JPEG 6枚は補助評価、残り18譜面は未撮影。24譜面とも独立実機では未検証。
+追加通常198譜面（JPEG 97・同曲内流用101）は独立実機の評価数に含めない。
+選曲以外の認識・VF・スコアDBは変更しない。
 [新規撮影評価](select_independent.md)と[隔離動作試験](select_transition.md)を先に行う。
 実機結果の確認と明示承認は別の作業。合格候補を本体は承認として読めない。
 
@@ -8,7 +12,7 @@
 
 試験時は専用ランチャーを使う。通常起動で選べるモードは次の3つだけ。
 
-- SDVXH_SELECT_MODE 未指定または legacy は従来の8×8のみ。復帰には legacy で再起動。
+- SDVXH_SELECT_MODE 未指定は正式な内蔵承認が有効なときのみ hybrid。外部addon、承認なし・無効時は従来方式。明示 legacy は従来の8×8のみ。復帰には legacy で再起動。
 - shadow は従来結果を返し、新方式の仮判定を shadow.selected_key と shadow.reason に記録。
   SDVXH_SELECT_LOG=1 の比較ログは同一内容をまとめるので遷移試験の原本にはしない。
 - hybrid は内蔵addonと内蔵の正式承認を使用（条件未指定は jp）。外部 SDVXH_SELECT_ADDON を指定した場合は SDVXH_SELECT_CONDITION=jp と外部 SDVXH_SELECT_APPROVAL が必要。内蔵への代替なし。

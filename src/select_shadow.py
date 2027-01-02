@@ -154,11 +154,16 @@ class Shadow:
 
 def load_shadow(payload, titles, previous, *, embedded=None, approval=None):
     """Consume #102's checked inner bytes/object. Never decode a distribution ZIP here."""
-    mode = os.getenv("SDVXH_SELECT_MODE", "legacy")
+    external = "SDVXH_SELECT_ADDON" in os.environ
+    mode = os.getenv("SDVXH_SELECT_MODE")
+    automatic = mode is None
+    if automatic:
+        if external or embedded is None or approval is None:
+            return None
+        mode = "hybrid"
     if mode not in ("shadow", "hybrid"):
         return None
     master = sha256(payload).hexdigest()
-    external = "SDVXH_SELECT_ADDON" in os.environ
     condition = os.getenv("SDVXH_SELECT_CONDITION", "jp" if not external and mode == "hybrid" else "")
     path = Path(os.environ["SDVXH_SELECT_ADDON"]) if external else embedded
     log = logging.getLogger("src.songinfo")
@@ -187,5 +192,7 @@ def load_shadow(payload, titles, previous, *, embedded=None, approval=None):
         log.info("select priority %s: %s; eligible slots=%s", index.origin,
                  index.hybrid.status, sorted(index.hybrid.limits))
         if not external and not index.hybrid.limits:
+            if automatic:
+                return None  # invalid approval: legacy, not implicit shadow
             index.hybrid = None  # preserve #102's inactive embedded snapshot contract
     return index
