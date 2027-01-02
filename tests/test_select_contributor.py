@@ -375,3 +375,111 @@ class Contributor(unittest.TestCase):
         result = self.run_plan("final", exclude=[3], preview=p,
                                apply=sha256(p.read_bytes()).hexdigest(), official=True)
         self.assertEqual((result["excluded"], result["reused"]), (1, 4))
+
+    def assert_export_blocked(self, session, count):
+        out = self.b/"blocked-export"
+        with self.assertRaisesRegex(ValueError, f"読取保留 {count} 件.*再解析"):
+            session.export(out)
+        self.assertFalse(out.exists())
+        with self.assertRaisesRegex(ValueError, "読取保留"):
+            session._export_decisions()
+
+    def test_missing_right_cannot_approve_or_export(self):
+        cal = self.b/"calibration.json"
+        demo.write_json(cal, cli.parse(cal.read_bytes()) | {"right": []})
+        report = self.b/"no-right"
+        cli.io.run(self.root, report, cal, addon=self.base, condition="jp")
+        inputs = load_inputs(self.root, report/"proposals.json", cal, addon=self.base, condition="jp")
+        s = ReviewSession(contributor_inputs(inputs, self.csv), self.work)
+        source, key = "chart_import_000", self.lines[0][7]
+        self.assertEqual(len(s._reading_holds), 8)
+        self.assertFalse(s.batch_preview([source])["eligible"])
+        self.assert_export_blocked(s, 8)
+        for status in ("approved", "example"):
+            with self.assertRaisesRegex(ValueError, "読取保留.*再解析"):
+                s.decide(source, key, status, manual=True, stable_normal=status=="approved",
+                         reason="synthetic test")
+            self.assertEqual(s.decisions, {})
+        s.decide(source, self.lines[1][7], "pending", manual=True, corrected=True, reason="correction")
+        before = deepcopy(s.decisions)
+        with self.assertRaisesRegex(ValueError, "読取保留"):
+            s.decide(source, self.lines[1][7], "approved", manual=True, stable_normal=True,
+                     confirmed_same_song=True, reason="reviewed")
+        self.assertEqual(s.decisions, before)
+        s.save()
+        self.assert_export_blocked(s, 8)
+
+    def mixed_sheet(self):
+        a, b = self.lines[:2]
+        a[5], b[5] = b[5], a[5]
+        a[8:], b[8:] = b[8:], a[8:]
+        self.write()
+        out = self.b/"mixed-table"
+        cli.run(self.inputs, self.csv, out)
+        path = out/"candidates.json"
+        return path, cli.parse(path.read_bytes())
+
+    def test_partial_export_independent_of_decision_and_diagnostics(self):
+        path, data = self.mixed_sheet()
+        inputs = contributor_inputs(self.inputs, self.csv)
+        s = ReviewSession(inputs, self.work)
+        self.assert_export_blocked(s, 1)
+        s.apply_candidates(data, cli.sheet.preview(s, data), path=path)
+        good, held = "chart_import_001", "chart_import_000"
+        s.approve_batch([good], imported=True)
+        s.decide("chart_import_002", self.lines[7][7], "example", manual=True, reason="verified")
+        s.save()
+        self.assertNotIn(held, s.decisions)
+        expected = deepcopy(s.decisions)
+        self.assert_export_blocked(s, 1)
+        demo.write_json(path.with_name("holds.json"), [])
+        s = ReviewSession(inputs, self.work, resume=True)
+        self.assertEqual(s.decisions, expected)
+        with self.assertRaisesRegex(ValueError, "読取保留"):
+            s.decide(held, self.lines[0][7], "approved", manual=True,
+                     stable_normal=True, reason="attempt")
+        self.assertEqual(s.decisions, expected)
+        self.assert_export_blocked(s, 1)
+        path.with_name("holds.json").unlink()
+        for status in ("pending", "rejected", "reshoot"):
+            s.decide(held, self.lines[0][7], status, manual=True, reason="not approved")
+            s.save()
+            s = ReviewSession(inputs, self.work, resume=True)
+            self.assertEqual(s.decisions[held]["status"], status)
+            self.assertEqual(s.decisions[good], expected[good])
+            self.assert_export_blocked(s, 1)
+
+    def test_late_sheet_quarantines_existing_batch_or_manual_without_erasing(self):
+        path, data = self.mixed_sheet()
+        for linked in (True, False):
+            with self.subTest(linked=linked):
+                work = self.b/str(linked)
+                s = ReviewSession(self.inputs, work)
+                held, key = "chart_import_000", self.lines[0][7]
+                if linked:
+                    s.decide(held, key, "approved", manual=True, stable_normal=True,
+                             reason="confirmed before import")
+                else:
+                    # The old source was provisionally mapped by an earlier sheet.
+                    a, b = self.lines[:2]
+                    a[5], b[5] = b[5], a[5]
+                    a[8:], b[8:] = b[8:], a[8:]
+                    self.write()
+                    prior, _ = cli.build(self.inputs, self.csv.read_bytes())
+                    s.apply_candidates(prior, cli.sheet.preview(s, prior))
+                    s.approve_batch([held], imported=True)
+                s.save()
+                success = self.b/("original-"+str(linked))
+                s.export(success)
+                original = {p.name: p.read_bytes() for p in success.iterdir()}
+                before = deepcopy(s.decisions[held])
+                s.apply_candidates(data, cli.sheet.preview(s, data), path=path if linked else None)
+                self.assertEqual(s.decisions[held], before)
+                self.assert_export_blocked(s, 1)
+                s.save()
+                resumed = ReviewSession(self.inputs, work, resume=True)
+                self.assertEqual(resumed.decisions[held], before)
+                self.assert_export_blocked(resumed, 1)
+                with self.assertRaisesRegex(ValueError, "読取保留"):
+                    resumed.export(success)
+                self.assertEqual(original, {p.name: p.read_bytes() for p in success.iterdir()})

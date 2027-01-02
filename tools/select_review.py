@@ -37,6 +37,7 @@ class ReviewSession:
         self.work = Path(work).absolute()
         self.rows = {r["source"]: r for r in inputs.rows}
         self.state = load_state(inputs, self.work) if resume else create_work(inputs, self.work)
+        self._reading_holds.update(self.state.get("reading_holds", ()))
         self.decisions = self.state["decisions"]
         # Keep a legacy unlinked sample verbatim, never as an exportable decision.
         # Its original on-disk fingerprint still protects against concurrent edits.
@@ -91,7 +92,7 @@ class ReviewSession:
 
     def _sheet_fingerprint(self):
         return state_fingerprint([self.state.get(k, {}) for k in
-                                  ("imports", "individual", "candidate_files")])
+                                  ("imports", "individual", "candidate_files", "reading_holds")])
 
     def _add_reading_holds(self, data):
         if isinstance(data, dict) and data.get("schema") == 2:
@@ -99,6 +100,11 @@ class ReviewSession:
             require(isinstance(sources, list) and all(
                 isinstance(s, str) and s in self.rows for s in sources), "読取保留一覧が不正です")
             self._reading_holds.update(sources)
+
+    def _require_no_reading_holds(self):
+        require(not self._reading_holds,
+                f"読取保留 {len(self._reading_holds)} 件のため登録用の書き出しはできません。"
+                "校正・参照画像を確認し、新しい作業先で再解析してください。")
 
     def _check_sheets(self):
         require(self._sheets == self._sheet_fingerprint(), "候補表の取込結果が変化しました")
@@ -140,6 +146,7 @@ class ReviewSession:
 
     def _latest(self):
         self.check_memory()
+        self._require_no_reading_holds()
         require(self._saved_fingerprint == state_fingerprint(self.state)
                 == state_fingerprint(load_state(self.inputs, self.work)), "保存または再開して最新状態を確認してください")
 
@@ -156,9 +163,13 @@ class ReviewSession:
         require(candidates.preview(self, data) == preview, "候補が変化しました")
         old_files = self.state.get("candidate_files")
         prior_holds = self._reading_holds.copy()
+        saved_holds = self.state.get("reading_holds")
         prior = self.decisions.copy(), self.state["imports"].copy(), self.state["individual"].copy()
         try:
             self._add_reading_holds(data)
+            # Also persist restrictions for an in-memory sheet without a linked file.
+            if self._reading_holds:
+                self.state["reading_holds"] = sorted(self._reading_holds)
             for index, (item, (status, key)) in enumerate(zip(data["rows"], preview, strict=True)):
                 progress("候補表取込", index, len(preview))
                 if (status in {"一致済み", "個別確認"} and item["individual"]
@@ -177,6 +188,10 @@ class ReviewSession:
             progress("候補表取込", len(preview), len(preview))
         except Exception:
             self._reading_holds = prior_holds
+            if saved_holds is None:
+                self.state.pop("reading_holds", None)
+            else:
+                self.state["reading_holds"] = saved_holds
             if old_files is None:
                 self.state.pop("candidate_files", None)
             else:
@@ -494,11 +509,11 @@ class ReviewSession:
             keys[key] = (value, source)
             hashes[value] = song
 
-    def _batch_eligibility_reasons(self, source, selected=(), imported=False):
+    def _batch_eligibility_reasons(self, source, selected=(), imported=False, *, historical=False):
         r = self.rows[source]
         key = self.effective_key(source)
         failures = self._hard(source, key)
-        if source in self._reading_holds:
+        if source in self._reading_holds and not historical:
             failures.append("外部画像の読取保留・再解析が必要です")
         item = self.state["imports"].get(source)
         if imported:
@@ -627,7 +642,9 @@ class ReviewSession:
                             raise
             else:
                 imported = source in self.state["imports"]
-                reasons = self._batch_eligibility_reasons(source, imported=imported)
+                # A later sheet can quarantine an old approval. Keep its history
+                # editable, but never export a session with unresolved readings.
+                reasons = self._batch_eligibility_reasons(source, imported=imported, historical=True)
                 require((imported or d["key"] == self.rows[source].get("proposal_key")) and not reasons,
                         "approval requires fresh individual confirmation: " + " / ".join(reasons))
         self._check_collisions(self.decisions)
@@ -677,6 +694,9 @@ class ReviewSession:
         self.check_memory()
         require(source in self.rows and status in STATUSES and
                 (key is None or key in self.inputs.charts), "unknown source/key/status")
+        require(source not in self._reading_holds or status not in {"approved", "example"},
+                "読取保留のため承認・追加見本指定はできません。"
+                "校正・参照画像を確認し、新しい作業先で再解析してください。")
         require(type(stable_normal) is bool and type(manual) is bool and isinstance(reason, str),
                 "invalid decision")
         require(status != "approved" or (manual and stable_normal and reason.strip()),
@@ -795,6 +815,7 @@ class ReviewSession:
         self.state["revision"] = saved["revision"]
 
     def _export_decisions(self):
+        self._require_no_reading_holds()
         self._validate()
         warning = self.example_warning()
         require(not warning, warning)
