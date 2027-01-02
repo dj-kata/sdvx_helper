@@ -667,10 +667,10 @@ class ScreenReader:
         """選曲画面の難易度タブから現在選択されている難易度を判定する。
         NOV/ADV/EXH タブを HASH_DIFFICULTY と比較し、一致しなければ APPEND (MXM) とみなす。
         """
-        sum_nov = np.array(img.crop(RECT_SELECT_NOV)).sum()
-        sum_adv = np.array(img.crop(RECT_SELECT_ADV)).sum()
-        sum_exh = np.array(img.crop(RECT_SELECT_EXH)).sum()
-        sum_append = np.array(img.crop(RECT_SELECT_APPEND)).sum()
+        sum_nov = np.array(img.crop(RECT_SELECT_NOV).convert("RGB")).sum()
+        sum_adv = np.array(img.crop(RECT_SELECT_ADV).convert("RGB")).sum()
+        sum_exh = np.array(img.crop(RECT_SELECT_EXH).convert("RGB")).sum()
+        sum_append = np.array(img.crop(RECT_SELECT_APPEND).convert("RGB")).sum()
         max_sum = max(sum_nov, sum_adv, sum_exh, sum_append)
         runner_up = sorted((sum_nov, sum_adv, sum_exh, sum_append))[-2]
         self._select_margin = int(max_sum - runner_up)
@@ -789,7 +789,8 @@ class ScreenReader:
                     marker.update(img.crop(box).tobytes())
                 self.select_edit_token = marker.digest()
             title = decision.title
-            diff = self._normalize_detected_difficulty(title, diff)
+            if decision.reason != "adopt":
+                diff = self._normalize_detected_difficulty(title, diff)
             lamp = self._read_lamp_from_select(img)
             # 選曲画面は large/small ともに同一テンプレートを使用
             score = self._read_digits_as_int(
@@ -810,6 +811,9 @@ class ScreenReader:
                 "exscore": exscore,
             }
         except Exception:
+            failed = getattr(self._song_db, "select_frame_failed", None)
+            if callable(failed) and failed() is True:
+                self.select_held = True
             logger.error(f"read_from_select 失敗:\n{traceback.format_exc()}")
             return None
 

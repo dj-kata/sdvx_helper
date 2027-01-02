@@ -481,6 +481,7 @@ def run(root, work, inputs=(), assign=None):
                 # Only an actual bound capture identifies a chart, not a
                 # group's song labels (which may cover only some slots).
                 if capture.get("key") and capture["status"] in {"example", "approved"}:
+                    require(capture["key"] in charts, "invalid exception chart key")
                     confirmed[capture["key"]] = name
                 capture.setdefault("exceptions", []).append(name)
                 capture["status"] = "exception"

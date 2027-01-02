@@ -599,6 +599,10 @@ class MainWindow(MainWindowUI):
             return
 
         try:
+            if "select_japanese" in self.__dict__ and self.__dict__.get("_select_frame_source") != (
+                    capture_input_key(self.config), self.select_japanese.isChecked()):
+                self.statusBar().showMessage("選曲画面の再取得を待ってください", 3000)
+                return
             data = self.screen_reader.read_from_select()
             if self.screen_reader.select_held:
                 self._hold_select(data)
@@ -738,7 +742,17 @@ class MainWindow(MainWindowUI):
         if (candidate is None or self._account_closing or self._restart is not None
                 or self._account_pending_registry is not None):
             return
+        # Approval-only changes can revoke or replace the active slot policy.
+        invalidate = self.current_mode == detect_mode.select and any(
+            index and index.hybrid and index.hybrid.limits
+            for index in (self.song_database._snapshot.shadow, candidate.shadow)
+        )
         self.song_database.publish(candidate, "update")
+        if invalidate:
+            self._select_frame_source = None
+            self.screen_reader.select_edit_token = None
+            self.screen_reader.select_held = True
+            self._hold_select(None)
         self.result_database.broadcast_vf_data()
         self.result_database.broadcast_stats_data()
         logger.info(f"楽曲DB再読み込み完了: {len(self.song_database)} 曲")
@@ -1248,13 +1262,30 @@ class MainWindow(MainWindowUI):
                 or self._rival_storage_blocks_results() is True):
             return
         api = self.__dict__.get("_developer_api_state")
+
+        def lost_selection():
+            if (self.current_mode == detect_mode.select and "select_japanese" in self.__dict__
+                    and self.song_database.select_frame_failed() is True):
+                self.screen_reader.select_held = True
+                self.screen_reader.select_edit_token = None
+                self._hold_select(None)
+
         try:
             # OBS controls can change the shared capture config in a modal
             # dialog while Qt timers still run. Notice it before reading pixels.
             self._sync_result_capture_input()
             if api is not None:
                 api.sync_capture_input(self.config)
+            if "select_japanese" in self.__dict__:
+                self._select_frame_source = None
+                source = capture_input_key(self.config)
+                if source != self.__dict__.get("_select_source", source):
+                    lost_selection()
+                    self.select_japanese.setChecked(False)
+                self._select_source = source
+                self.select_japanese.setEnabled(source[0] == "spout")
             if not self.obs_manager.is_capture_ready():
+                lost_selection()
                 if api is not None:
                     api.frame(False)
                 return
@@ -1262,13 +1293,18 @@ class MainWindow(MainWindowUI):
             track_spout = self.obs_manager.is_spout_capture()
             capture_started = monotonic() if api is not None and not track_spout else None
             token = None
-            if track_spout:
-                self.obs_manager.screenshot(track_sample=True)
-                token = self.obs_manager.capture_sample
-                self._sync_result_spout_sample(token)
-            else:
-                self.obs_manager.screenshot()
+            try:
+                if track_spout:
+                    self.obs_manager.screenshot(track_sample=True)
+                    token = self.obs_manager.capture_sample
+                    self._sync_result_spout_sample(token)
+                else:
+                    self.obs_manager.screenshot()
+            except Exception:
+                lost_selection()
+                raise
             if self.obs_manager.screen is None:
+                lost_selection()
                 if api is not None:
                     api.frame(False, token)
                 return
@@ -1329,6 +1365,10 @@ class MainWindow(MainWindowUI):
 
             # 各モード処理
             if self.current_mode == detect_mode.select:
+                if "select_japanese" in self.__dict__:
+                    japanese = self.select_japanese.isChecked()
+                    self.song_database.set_select_source(spout=track_spout, japanese=japanese)
+                    self._select_frame_source = (source, japanese)
                 self._process_select()
                 # A held selection on hybrid-capable readers must not leave
                 # the previous chart in the API snapshot or play candidate.
@@ -1448,6 +1488,16 @@ class MainWindow(MainWindowUI):
                 edit_token=self.screen_reader.select_edit_token,
             )
 
+        # Clear both retained snapshots, not only the API. An OBS/browser
+        # reconnect during a hold must not restore the previous chart.
+        db = self.__dict__.get("result_database")
+        if db is not None and getattr(db, "selection_blocked", False) is not True:
+            db.selection_blocked = True
+            ws = getattr(db, "ws_server", None)
+            if ws is not None:
+                ws.clear_selection()
+            self._write_obs_text("")
+
     def _process_select(self):
         """選曲画面の処理: OBSテキスト更新 & スコアビューワ編集パネル更新。
         DB への登録はスコアビューワの「自動登録」モード有効時のみ行う。
@@ -1479,6 +1529,7 @@ class MainWindow(MainWindowUI):
                 api.selection()
             return
 
+        self.result_database.selection_blocked = False
         # OBSテキストに曲情報を書く
         info = self.song_database.get_song_info(title)
         level = info.get_level(diff) if info else None
@@ -1596,6 +1647,7 @@ class MainWindow(MainWindowUI):
         if attempt > 1:
             return
 
+        self.result_database.selection_blocked = False
         # OBSテキストに曲情報を書く
         lv_str = f"Lv.{level}" if level else ""
         self._write_obs_text(f"{title}\n{diff} {lv_str}")
@@ -1870,6 +1922,7 @@ class MainWindow(MainWindowUI):
                 self.score_viewer._refresh_song_row(title, diff)
 
             # WebSocket配信
+            self.result_database.selection_blocked = False
             self.result_database.broadcast_today_results_data(self.start_time_with_offset)
             self.result_database.broadcast_vf_data()
             self.result_database.broadcast_cursong_data(title, diff)

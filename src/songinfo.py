@@ -299,12 +299,31 @@ class SongDatabase:
         """
         return self._match(self._songs, jacket_img, diff)
 
+    def set_select_source(self, *, spout, japanese):
+        self._select_source_ok = spout is True and japanese is True
+
+    def select_frame_failed(self):
+        shadow = self._snapshot.shadow
+        if shadow and shadow.hybrid and shadow.hybrid.limits and getattr(self, "_select_source_ok", False):
+            shadow.last = dict(held=True, decision="frame_error", selected_key=None)
+            return True
+        return False
+
     def identify_select(self, screen, jacket_img, diff, margin) -> Decision:
         snapshot = self._snapshot
         shadow = snapshot.shadow
         if shadow is None:
             return Decision(self.identify_jacket(jacket_img, diff), "legacy")
 
+        shadow.last = None
+        if shadow.hybrid and shadow.hybrid.limits and getattr(self, "_select_source_ok", False):
+            try:
+                if shadow.hybrid.use_priority(True, diff.to_db_key(), margin):
+                    return shadow.compare(screen, diff, margin, None, (), 0, priority=True)
+            except Exception as exc:
+                shadow.last_error = type(exc).__name__
+                shadow.last = dict(held=True, decision="frame_error", selected_key=None)
+                return Decision(None, "frame_error", True)
         scores = []
         start = perf_counter_ns()
         title = self._match(snapshot.songs, jacket_img, diff, scores)
