@@ -551,10 +551,12 @@ class ReviewSession:
         for source, alias in self.state["aliases"].items():
             require(source in self.rows and isinstance(alias, str), "invalid display alias")
         for source, item in self.state["individual"].items():
-            require(source in self.rows and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
+            require(source in self.rows and candidates.resolve(
+                        item, self.inputs.master["titles"], self.chart_keys, jpeg=candidates.external(item))
                     and item["individual"] and candidates.verified(self.rows[source], item), "invalid individual flag")
         for source, item in self.state["imports"].items():
-            require(source in self.decisions and candidates.resolve(item, self.inputs.master["titles"], self.chart_keys)
+            require(source in self.decisions and candidates.resolve(
+                        item, self.inputs.master["titles"], self.chart_keys, jpeg=candidates.external(item))
                     and candidates.verified(self.rows[source], item), "invalid imported candidate")
         for source, d in self.decisions.items():
             require(source in self.rows and isinstance(d, dict), "unknown decision source")

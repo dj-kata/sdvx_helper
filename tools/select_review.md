@@ -95,6 +95,7 @@ Invoke-ReviewPython -m tools.select_review @common --resume
   3領域それぞれ0.999以上、実機全枠に重複・競合・保留のない同曲の提案が揃う場合です。
   根拠が承認済みか今回承認されることが必須です。推定は直接提案に変えません。
   詳細のチェックによる一括は従来どおり表示グループ内です。
+- 協力者のJPEG切出し専用の [schema 2 と流用台帳](select_contributor.md) は別経路です。通常撮影の要件は変更しません。
 - 「候補表を読む」はローカルJSON（schema 1、origin_master_sha256、rows）を事前検証します。
   各行に source、digest、meta_sha256、song（DBキー）、slot、levels、all_no、individual が必要です。
   番号・順序を照合には使いません。調査元と現在のマスタの差、無効・競合を確認してから反映します。
