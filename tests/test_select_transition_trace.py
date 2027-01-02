@@ -103,3 +103,33 @@ class InputChecks(unittest.TestCase):
         case.cfg.spout_sender_name = "another"
         case.tick(detect_mode.select)
         setter.assert_called_with(spout=True, japanese=False)
+
+    def test_priority_frame_loss_and_changed_sender_clear_before_next_read(self):
+        from functools import partial
+        from misc import test_result_capture_identity as fixture
+        from src.classes import detect_mode
+        case = fixture.ResultCaptureIdentityTests()
+        case.setUpClass()
+        self.addCleanup(case.doCleanups)
+        case.start(spout=True)
+        app = case.app
+        app.select_japanese = Mock()
+        app.select_japanese.isChecked.return_value = True
+        app.song_database.select_frame_failed.return_value = True
+        app._hold_select = partial(case.window._hold_select, app)
+        app.score_viewer = Mock()
+        case.tick(detect_mode.select)
+        app.current_title = "prior"
+        app.obs_manager.is_capture_ready.return_value = False
+        case.tick(detect_mode.select)
+        self.assertIsNone(app.current_title)
+        self.assertTrue(case.db.selection_blocked)
+        self.assertTrue(app.score_viewer.update_select_data.call_args.kwargs["held"])
+        self.assertIsNone(app._select_frame_source)
+        app.obs_manager.is_capture_ready.return_value = True
+        app.score_viewer.reset_mock()
+        case.cfg.spout_sender_name = "new"
+        app._process_select.side_effect = lambda: self.assertTrue(
+            app.score_viewer.update_select_data.called)
+        case.tick(detect_mode.select)
+        app._process_select.assert_called()

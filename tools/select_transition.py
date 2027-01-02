@@ -135,7 +135,7 @@ def launch(app, trace, args):
         owner = self.__dict__.get("_trace_window")
         if owner is not None:
             shadow = self._song_db._snapshot.shadow
-            output.record("select", image=self.current_image, sample=getattr(owner.obs_manager, "capture_sample", None),
+            output.record("select", mode=owner.current_mode.name, image=self.current_image, sample=getattr(owner.obs_manager, "capture_sample", None),
                           read_ns=duration, held=self.select_held,
                           title=(data or {}).get("title"),
                           comparison=shadow.last if shadow and (data or self.select_held) else None)

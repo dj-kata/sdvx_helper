@@ -1248,6 +1248,14 @@ class MainWindow(MainWindowUI):
                 or self._rival_storage_blocks_results() is True):
             return
         api = self.__dict__.get("_developer_api_state")
+
+        def lost_selection():
+            if (self.current_mode == detect_mode.select and "select_japanese" in self.__dict__
+                    and self.song_database.select_frame_failed() is True):
+                self.screen_reader.select_held = True
+                self.screen_reader.select_edit_token = None
+                self._hold_select(None)
+
         try:
             # OBS controls can change the shared capture config in a modal
             # dialog while Qt timers still run. Notice it before reading pixels.
@@ -1258,10 +1266,12 @@ class MainWindow(MainWindowUI):
                 self._select_frame_source = None
                 source = capture_input_key(self.config)
                 if source != self.__dict__.get("_select_source", source):
+                    lost_selection()
                     self.select_japanese.setChecked(False)
                 self._select_source = source
                 self.select_japanese.setEnabled(source[0] == "spout")
             if not self.obs_manager.is_capture_ready():
+                lost_selection()
                 if api is not None:
                     api.frame(False)
                 return
@@ -1269,16 +1279,18 @@ class MainWindow(MainWindowUI):
             track_spout = self.obs_manager.is_spout_capture()
             capture_started = monotonic() if api is not None and not track_spout else None
             token = None
-            if track_spout:
-                self.obs_manager.screenshot(track_sample=True)
-                token = self.obs_manager.capture_sample
-                self._sync_result_spout_sample(token)
-            else:
-                self.obs_manager.screenshot()
+            try:
+                if track_spout:
+                    self.obs_manager.screenshot(track_sample=True)
+                    token = self.obs_manager.capture_sample
+                    self._sync_result_spout_sample(token)
+                else:
+                    self.obs_manager.screenshot()
+            except Exception:
+                lost_selection()
+                raise
             if self.obs_manager.screen is None:
-                if (self.current_mode == detect_mode.select and "select_japanese" in self.__dict__
-                        and self.song_database.select_frame_failed()):
-                    self._hold_select(None)
+                lost_selection()
                 if api is not None:
                     api.frame(False, token)
                 return
