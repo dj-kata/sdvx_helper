@@ -249,14 +249,14 @@ def _verify_registration(inputs, decisions, exported, registration):
         # on group labels. No application startup or mode switch is needed.
         # Batch the detector (which builds the exception Hamming index).
         from tools.select_propose_match import _check_exceptions
-        from src.select_hybrid import Hybrid
+        from src.select_hybrid import exception_hold
         _check_exceptions(evidence_rows, addon, condition)
         for evidence in evidence_rows:
             matches = [item for item in evidence["exception_matches"]
                        if item["name"] in evidence["groups"]]
             if matches and "known_exception" in evidence["reasons"]:
                 key = evidence["key"]
-                decision = Hybrid.decide(None, {"exceptions": matches}, inputs.charts[key]["title"])
+                decision = exception_hold(matches)
                 if decision.held and decision.title is None:
                     verified_exceptions.add(key)
     pending = {r["key"] for r in records.values()
