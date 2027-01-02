@@ -23,9 +23,9 @@ from src.select_addon import (
     validate,
 )
 from src.select_ahash16 import ALGORITHM, registration_hash
-from tools.select_capture import capture_digest
+from tools.select_levels import physical_levels, matches
+from tools.select_capture import MASTER, capture_digest
 
-MASTER = (Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh")
 NEAR = 16
 
 
@@ -214,7 +214,9 @@ def approved(rows, decisions, charts):
                     and isinstance(d.get("reason"), str) and d["reason"].strip()
                     and row.get("digest") is not None
                     and row.get("observed_slot") == chart["slot"]
-                    and row.get("observed_levels") == [levels.get(slot) for slot in SLOTS],
+                    and matches(physical_levels(chart["slot"], row.get("observed_levels"),
+                                                row.get("blank_fourth", False)),
+                                [levels.get(slot) for slot in SLOTS]),
                     "manual capture requires individual approval and exact chart")
         else:
             require("capture_only" not in d and "manual" not in d,
@@ -400,6 +402,44 @@ def run(root, work, inputs=(), assign=None):
     rows = scan(root, work)
     decision_file = work / "decisions.json"
     decisions = read(decision_file) if decision_file.exists() else {}
+    manifest = work / "export.json"
+    require(manifest.exists() or not any(
+        d.get("status") == "example" and ("alias" in d or "reason" in d) for d in decisions.values()
+    ), "review examples require export.json")
+    if manifest.exists():
+        export = read(manifest)
+        require(export["identity"]["master"]["master"] == header["master"]
+                and header["version"] == "1" and export["synthetic"] is False
+                and json.dumps(export["decisions"], sort_keys=True) == json.dumps(decisions, sort_keys=True),
+                "stale review master or decisions")
+        from src.select_addon import SLOTS
+        levels = defaultdict(dict)
+        for chart in charts.values():
+            levels[chart["song"]][chart["slot"]] = chart["level"]
+        captures = {r["source"]: r for r in rows}
+        for source, decision in decisions.items():
+            if decision["status"] not in ("approved", "example"):
+                continue
+            observed = export["observations"][source]
+            if decision["status"] == "example":
+                reason = observed.get("reason")
+                require(isinstance(reason, str) and reason.strip()
+                        and not decision.get("stable_normal")
+                        and decision.get("reason", reason) == reason
+                        and decision.get("alias", observed.get("alias")) == observed.get("alias"),
+                        "missing or inconsistent example confirmation")
+            chart = charts[decision["key"]]
+            blank = observed["blank_fourth"] is True
+            require(not observed["invalid"] and observed["digest"] == decision["digest"] and observed["slot"] == chart["slot"]
+                    and observed["song"] == chart["song"]
+                    and matches(physical_levels(observed["slot"], observed["levels"], blank),
+                                [levels[chart["song"]].get(slot) for slot in SLOTS]),
+                    "review chart/level mismatch")
+            captures[source]["blank_fourth"] = blank
+            if not captures[source].get("capture_only"):
+                meta = root / source / "meta.json"
+                require((sha256(meta.read_bytes()).hexdigest() if meta.exists() else None)
+                        == observed["meta_sha256"], "review metadata changed")
     values = list(approved(rows, decisions, charts))
     history = read(ledger) if ledger.exists() else {}
     previous = {}
@@ -423,6 +463,12 @@ def run(root, work, inputs=(), assign=None):
             samples = set()
             for source, digest in sources.items():
                 capture = captures[source]
+                if manifest.exists():
+                    require(decisions.get(source, {}).get("status") == "example"
+                            and not export["observations"][source]["invalid"]
+                            and (group["kind"] == "no_image" or
+                                 export["observations"][source]["song"] in group["songs"]),
+                            "exception source requires individually reviewed example")
                 require(
                     capture["digest"] == digest and "hash" in capture
                     and not capture.get("capture_only"),

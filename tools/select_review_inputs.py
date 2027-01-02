@@ -15,6 +15,9 @@ from tempfile import NamedTemporaryFile
 
 from src.select_addon import parse
 from tools import select_propose as proposal
+from tools.select_progress import atomic
+from tools.select_propose_match import title_trace, title_components
+from tools.select_snapshot import Snapshot, recording
 
 
 STATE_SCHEMA = "select-jacket-review-v1"
@@ -47,28 +50,86 @@ class Inputs:
     addon: dict | None
     identity: dict
     protected_paths: tuple
+    _snapshot: Snapshot
+    problem: str = ""
+    title_links: dict | None = None
+
+    def __post_init__(self):
+        self._memory = self._memory_hash()
+
+    def _memory_hash(self):
+        paths = (self.root, self.report, self.calibration, self.addon_path,
+                 self.synthetic_master, *self.protected_paths, proposal.MASTER)
+        return _canonical_hash(([str(path) for path in paths], self.condition,
+                                self.identity, self.rows, self.charts, self.header,
+                                self.master["titles"], self.master["jacket"], self.addon,
+                                self.title_links, proposal.SETTINGS, proposal.SIZES))
+
+    @property
+    def changed(self):
+        return bool(self.problem)
+
+    def mark_changed(self, reason):
+        self.problem = str(reason) or "原本を再確認してください"
+
+    def image_bytes(self, path):
+        try:
+            path = Path(path)
+            proposal.require(path.is_relative_to(self.root) and path.name in proposal.SIZES,
+                             f"撮影画像ではありません: {path}")
+            return self._snapshot.read(path)
+        except (OSError, ValueError) as exc:
+            self.mark_changed(exc)
+            raise
+
+    def check_memory(self, *, draft=False):
+        proposal.require(self._memory == self._memory_hash(),
+                         "解析結果または判定設定の変更。再解析してください")
+        if not draft:
+            proposal.require(not self.changed, self.problem)
 
     @property
     def synthetic(self):
         return self.synthetic_master is not None
 
     def revalidate(self):
-        fresh = load_inputs(self.root, self.report, self.calibration,
-                            addon=self.addon_path, condition=self.condition,
-                            synthetic_master=self.synthetic_master)
-        proposal.require(_canonical_hash(fresh.identity) == _canonical_hash(self.identity)
-                         and _canonical_hash(fresh.rows) == _canonical_hash(self.rows)
-                         and _canonical_hash(fresh.charts) == _canonical_hash(self.charts)
-                         and _canonical_hash(fresh.master["titles"]) == _canonical_hash(self.master["titles"])
-                         and _canonical_hash(fresh.master["jacket"]) == _canonical_hash(self.master["jacket"])
-                         and _canonical_hash(fresh.header) == _canonical_hash(self.header)
-                         and _canonical_hash(fresh.addon) == _canonical_hash(self.addon),
-                         "inputs changed; regenerate proposals and start a new review")
-        return fresh
+        self.check_memory(draft=True)
+        try:
+            self._snapshot.verify(self.root)
+            self.check_memory(draft=True)
+        except (ValueError, OSError) as exc:
+            self.mark_changed(exc)
+            raise
+        self.problem = ""
+        return self
+
+
+def generate_inputs(root, out, calibration, *, addon=None, condition=None,
+                    synthetic_master=None):
+    """Only our own synchronous PR4 execution can hand off a calculation."""
+    root = proposal.safe_path(root)
+    with recording(root) as trace:
+        return _verified(root, None, calibration, addon, condition, synthetic_master, trace, out=out)
 
 
 def load_inputs(root, report, calibration, *, addon=None, condition=None,
                 synthetic_master=None):
+    root = proposal.safe_path(root)
+    with recording(root) as trace:
+        return _verified(root, report, calibration, addon, condition, synthetic_master, trace)
+
+
+def _verified(root, report, calibration, addon, condition, synthetic_master, trace, *, out=None):
+    with title_trace() as parents:
+        return _analyze(root, report, calibration, addon, condition, synthetic_master, trace, parents, out)
+
+
+def _analyze(root, report, calibration, addon, condition, synthetic_master, trace, parents, out):
+    result = None
+    if out is not None:
+        result = proposal.run(root, out, calibration, addon=addon, condition=condition,
+                              synthetic_master=synthetic_master)
+        report = Path(out) / "proposals.json"
     root, report, calibration = map(proposal.safe_path, (root, report, calibration))
     addon_path = proposal.safe_path(addon) if addon is not None else None
     synthetic_master = (proposal.safe_path(synthetic_master)
@@ -95,8 +156,9 @@ def load_inputs(root, report, calibration, *, addon=None, condition=None,
     # features in the fresh PR4 run.
     report_hash = sha256(raw).hexdigest()
     del given, given_master, settings, raw
-    result = proposal.calculate(root, calibration, synthetic_master=synthetic_master,
-                                addon_path=addon_path, condition=condition)
+    if result is None:
+        result = proposal.calculate(root, calibration, synthetic_master=synthetic_master,
+                                    addon_path=addon_path, condition=condition)
     proposal.require(_canonical_hash(result) == given_hash,
                      "stale/edited/incomplete PR4 report; regenerate proposals")
     # Keep JSON-compatible rows (PR4 in-memory objects may contain tuples).
@@ -132,8 +194,15 @@ def load_inputs(root, report, calibration, *, addon=None, condition=None,
     # Detect report replacement before presenting any initial state.
     proposal.require(sha256(proposal.read_bytes(report, MAX_REPORT_BYTES)).hexdigest() == report_hash,
                      "report changed during verification")
+    snapshot = Snapshot(root, *trace)
+    # A fresh process must find the same tree, including ignored auxiliary files.
+    identity["source_tree"] = _canonical_hash([
+        sorted(snapshot.names),
+        sorted((str(path), size, digest.hex()) for path, (size, digest) in snapshot.files.items())
+    ])
     return Inputs(root, report, calibration, addon_path, condition, synthetic_master,
-                  rows, charts, master, header, addon_data, identity, protected)
+                  rows, charts, master, header, addon_data, identity, protected, snapshot,
+                  title_links=title_components(parents))
 
 
 def _validate_destination(inputs, out, extra, *, new):
@@ -217,7 +286,7 @@ def _encoded(value):
         value.encode("utf-8") if isinstance(value, str) else _json_bytes(value))
 
 
-def _publish_directory(inputs, out, files, extra, marker):
+def _publish_directory(inputs, out, files, extra, marker, *, final_check=None):
     proposal.require(marker in files, "success marker required")
     # File names are fixed, flat, local and exclusive. No user-derived path
     # components, Windows alternate data streams, or device name escapes.
@@ -259,6 +328,16 @@ def _publish_directory(inputs, out, files, extra, marker):
                 stream.write(payloads[name])
                 stream.flush()
                 os.fsync(stream.fileno())
+            if final_check is not None:
+                final_check()
+                # Hashing a large collection leaves time for external edits.
+                # Re-check each staged product before exposing the marker.
+                for item, expected_id in written.items():
+                    payload = payloads[marker if item == staged else item.name]
+                    info = proposal.safe_path(item).lstat()
+                    proposal.require(info.st_nlink == 1 and _file_identity(info) == expected_id
+                                     and proposal.read_bytes(item, len(payload)) == payload,
+                                     f"出力の変更: {item}")
             proposal.require(_same_dir(out, identity)
                              and _file_identity(proposal.safe_path(staged).lstat()) == file_id
                              and not path.exists() and not path.is_symlink(),
@@ -266,10 +345,11 @@ def _publish_directory(inputs, out, files, extra, marker):
             # Our exclusively created directory is unshared by this tool.
             # A staged, fully written file takes the success name atomically.
             # On Windows os.rename also refuses to replace an existing marker.
-            if os.name == "nt":
-                os.rename(staged, path)
-            else:
-                os.replace(staged, path)
+            with atomic():
+                if os.name == "nt":
+                    os.rename(staged, path)
+                else:
+                    os.replace(staged, path)
             written[path] = file_id
             written.pop(staged)
         _sync_dir(out)
@@ -303,7 +383,7 @@ def _registration_safe_root(root):
                                  "linked/non-ordinary capture tree; use a clean copy and regenerate proposals")
 
 
-def save_new_output(inputs, out, files, *, extra=(), success_marker="decisions.json"):
+def save_new_output(inputs, out, files, *, extra=(), success_marker="decisions.json", final_check=None):
     """Create a new isolated, completed result; never touch an old export."""
     check_new_output(inputs, out, extra)
     if inputs.synthetic:
@@ -313,14 +393,19 @@ def save_new_output(inputs, out, files, *, extra=(), success_marker="decisions.j
                          and all(name.lower() != "decisions.json" for name in files)
                          and success_marker != "DEMO",
                          "synthetic master requires DEMO and non-registration decisions")
-    inputs.revalidate()
-    _registration_safe_root(inputs.root)
-    return _publish_directory(inputs, out, files, extra, success_marker)
+
+    def verify():
+        inputs.revalidate()
+        if final_check is not None:
+            final_check()
+
+    inputs.check_memory(draft=True)
+    return _publish_directory(inputs, out, files, extra, success_marker, final_check=verify)
 
 
 def create_work(inputs, work):
     state = {"schema": STATE_SCHEMA, "identity": inputs.identity,
-             "revision": 0, "decisions": {}}
+             "revision": 0, "decisions": {}, "imports": {}, "aliases": {}, "position": 0, "individual": {}}
     _publish_directory(inputs, work, {LOCK_NAME: b"\0", STATE_NAME: state}, (), STATE_NAME)
     return state
 
@@ -335,12 +420,29 @@ def _state_file(work):
 
 def _validate_state(inputs, state):
     proposal.require(isinstance(state, dict)
-                     and set(state) == {"schema", "identity", "revision", "decisions"}
+                     and type(state.get("unverified", False)) is bool
+                     and isinstance(state.get("candidate_files", {}), dict)
+                     and all(isinstance(path, str) and isinstance(digest, str)
+                             and re.fullmatch(r"[0-9a-f]{64}", digest)
+                             for path, digest in state.get("candidate_files", {}).items())
+                     and set(state) - {"overview", "candidate_files", "unverified"} == {"schema", "identity", "revision", "decisions", "imports", "aliases", "position", "individual"}
+                     and isinstance(state["individual"], dict)
+                     and isinstance(state["imports"], dict) and isinstance(state["aliases"], dict)
+                     and type(state["position"]) is int and state["position"] >= 0
                      and state["schema"] == STATE_SCHEMA
                      and _canonical_hash(state["identity"]) == _canonical_hash(inputs.identity)
                      and type(state["revision"]) is int and state["revision"] >= 0
                      and isinstance(state["decisions"], dict),
                      "state does not match these verified inputs")
+    # Old drafts only contain the pixel fallback. Do not migrate on read:
+    # the unchanged envelope is also used to detect concurrent edits.
+    if "overview" in state:
+        view = state["overview"]
+        proposal.require(isinstance(view, dict) and set(view) == {"filter", "query", "source", "offset"}
+                         and isinstance(view["filter"], str) and isinstance(view["query"], str)
+                         and (view["source"] is None or isinstance(view["source"], str))
+                         and type(view["offset"]) is int and view["offset"] >= 0,
+                         "invalid overview bookmark")
     # Row semantics/approval invariants are validated by the review model.
     return state
 
@@ -422,7 +524,8 @@ def save_state(inputs, work, state, expected_revision, *, expected_fingerprint=N
                              "review state modified during save")
             proposal.require(_file_identity(proposal.safe_path(temp).lstat()) == file_id,
                              "staged state changed")
-            os.replace(temp, dest)
+            with atomic():
+                os.replace(temp, dest)
             _sync_dir(work)
         finally:
             if temp is not None and _same_dir(work, original):

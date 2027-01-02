@@ -14,6 +14,7 @@ import re
 
 from src.select_addon import exception_errors, parse, require, validate, valid_hash
 from tools.select_propose import MAX_JSON_BYTES, REPO, overlap, read_bytes, safe_path
+from tools.select_levels import compatible
 from tools.select_register import add_group, scan_capture, manual_conflicts
 from tools.select_review_inputs import _registration_safe_root
 from tools.select_portal_text import master_artist, portal_search_text
@@ -47,7 +48,7 @@ def _manual_link_valid(inputs, row, key):
     levels = inputs.master["titles"][chart["song"]][3:7]
     right = row.get("right_check") or {}
     return (row.get("slot") == chart["slot"]
-            and tuple(row.get("levels") or ()) == tuple(v or None for v in levels)
+            and compatible(row, levels)
             and right.get("matched_slot") in (None, chart["slot"])
             and right.get("matched_level") in (None, chart["level"])
             and right.get("status") != "conflict"
@@ -62,6 +63,10 @@ def _decision_files(inputs, exported):
         require(source in rows and isinstance(d, dict), "unknown export source")
         r = rows[source]
         allowed = {"digest", "key", "status", "stable_normal"}
+        if d.get("status") == "example" and ("reason" in d or "alias" in d):
+            allowed |= {"reason", "alias"}
+            require(isinstance(d.get("reason"), str) and d["reason"].strip() and "alias" in d
+                    and (d["alias"] is None or isinstance(d["alias"], str)), "invalid sample evidence")
         if r.get("capture_only"):
             allowed |= {"capture_only", "manual", "reason"}
             require(d.get("status") == "approved" and d.get("capture_only") is True
@@ -324,6 +329,8 @@ def build_ledger(inputs, decisions, *, exported=None, registration=None):
         for source, d in exported.items():
             current = decisions.get(source, {})
             require(current.get("key") == d["key"] and current.get("status") == d["status"]
+                    and (d["status"] != "example" or "reason" not in d or (
+                        current.get("manual") is True and current.get("reason") == d["reason"]))
                     and (d["status"] != "approved" or (current.get("stable_normal") is True
                          and not current.get("recheck")))
                     and (not source_rows[source].get("capture_only") or (

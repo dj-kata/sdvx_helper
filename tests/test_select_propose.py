@@ -250,6 +250,7 @@ class ProposalCLITests(unittest.TestCase):
         levels = (6, 8, 14, 17)
         master = json.loads(self.master.read_text(encoding="utf-8"))
         master["titles"]["A"][3:7] = levels
+        master["titles"]["D"][3:7] = levels  # compatible runner-up
         demo.write_json(self.master, master)
         for slot in demo.SLOTS:
             folder = self.root / f"chart_A_{slot}"

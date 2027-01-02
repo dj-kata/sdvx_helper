@@ -16,17 +16,17 @@ import stat
 import struct
 
 from PIL import Image
+from tools.select_progress import progress, cli_progress, atomic
 
 from src.select_addon import catalog, exception_errors, parse, validate
 from src.select_ahash16 import ALGORITHM
-from tools.select_capture import capture_digest
+from tools.select_capture import MASTER, capture_digest
 from tools.select_propose_image import LEGACY_BOX, analyze_images, load_calibration
 from tools.select_propose_match import (
     MAX_OLD_DISTANCE, MIN_OLD_GAP, MIN_TITLE_SIMILARITY, NEAR_NEW_DISTANCE, propose,
 )
 
 REPO = Path(__file__).resolve().parents[1]
-MASTER = REPO / "resources/musiclistv3.sdvxh"
 SCHEMA = "select-jacket-proposals-v1"
 SIZES = {
     "jacket.png": (384, 384),
@@ -35,7 +35,7 @@ SIZES = {
     "title.png": (384, 68),
     "title_right.png": (408, 42),
 }
-SETTINGS = {"old_roi": list(LEGACY_BOX), "old_distance_max": MAX_OLD_DISTANCE,
+SETTINGS = {"matching": "physical-levels-v2", "old_roi": list(LEGACY_BOX), "old_distance_max": MAX_OLD_DISTANCE,
             "old_gap_min": MIN_OLD_GAP, "title_cosine_min": MIN_TITLE_SIMILARITY,
             "near16_max": NEAR_NEW_DISTANCE}
 MAX_PNG_BYTES = 16 * 1024 * 1024
@@ -80,6 +80,8 @@ def read_bytes(path, limit):
                 "input changed while opening")
         payload = stream.read(limit + 1)
     require(len(payload) <= limit, "input too large")
+    from tools.select_snapshot import observe
+    observe(path, payload)
     return payload
 
 
@@ -380,7 +382,8 @@ def page(root, rows, counts):
                               f'<figcaption>{escape(name)}</figcaption></figure>')
             fields = ("digest", "slot", "levels", "right_check", "hash8", "hash16",
                       "proposal_key", "proposal_song", "proposal_title", "candidates",
-                      "candidate_gap", "candidate_tie", "reasons", "evidence",
+                      "candidate_gap", "candidate_tie", "global_candidates", "global_gap",
+                      "single_candidate_check", "reasons", "evidence",
                       "evidence_count", "exception_matches", "conflict_sources", "duplicate_of")
             visible = {k: row.get(k) for k in fields}
             if row.get("capture_only"):
@@ -400,7 +403,11 @@ def calculate(root, calibration_path, *, synthetic_master=None, addon_path=None,
     calibration = load_calibration(calibration_path, read_png, read_bytes=read_bytes, decode_png=decode_png)
     folders = discover(root)
     require(bool(folders), "no chart_* capture directories")
-    rows = [read_capture(folder, root, calibration) for folder in folders]
+    rows = []
+    for index, folder in enumerate(folders):
+        progress("撮影解析", index, len(folders))
+        rows.append(read_capture(folder, root, calibration))
+    progress("撮影解析", len(rows), len(rows))
     manual_records = [(root / row["source"], row["capture_provenance"])
                       for row in rows if row.get("capture_only") and "capture_provenance" in row]
     if manual_records:
@@ -413,6 +420,7 @@ def calculate(root, calibration_path, *, synthetic_master=None, addon_path=None,
             if warning:
                 row["manual_order_issue"] = warning
                 row["reasons"].append("manual_order_unverified")
+    progress("候補照合")
     rows = propose(rows, master, charts, addon=addon, condition=condition, exclude_songs=exclude_songs)
     for row in rows:
         row.pop("features", None)
@@ -447,6 +455,7 @@ def run(root, out, calibration, *, synthetic_master=None, addon=None, condition=
     # Serialize before touching the requested output directory. Reserve it
     # exclusively; do not replace a concurrently created directory, even if
     # empty. Create JSON last (the machine-readable success record).
+    progress("提案レポート作成")
     html = page(root, result["rows"], result["counts"])
     encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     check_output(root, out, [p for p in (calibration, synthetic_master, addon, MASTER) if p is not None])
@@ -466,7 +475,7 @@ def run(root, out, calibration, *, synthetic_master=None, addon=None, condition=
         for name, content in (("proposals.html", html), ("proposals.json", encoded)):
             require(same_directory(), "output directory changed during write")
             dest = out / name
-            with dest.open("x", encoding="utf-8", newline="\n") as stream:
+            with atomic(), dest.open("x", encoding="utf-8", newline="\n") as stream:
                 info = os.fstat(stream.fileno())
                 written[dest] = (info.st_dev, info.st_ino)
                 stream.write(content)
@@ -497,9 +506,17 @@ def main():
     parser.add_argument("--addon", type=Path)
     parser.add_argument("--condition")
     parser.add_argument("--synthetic-master", type=Path, help="JSON only; for synthetic evaluation/demo")
-    args = parser.parse_args()
+    parser.add_argument("--review-work", type=Path, help="同一プロセスで確認画面を開く新規作業先")
+    args = vars(parser.parse_args())
+    work = args.pop("review_work")
     try:
-        result = run(**vars(args))
+        if work is not None:
+            from tools.select_review import ReviewSession
+            from tools.select_review_inputs import generate_inputs
+            from tools.select_review_ui import run_ui
+            return run_ui(loader=lambda: ReviewSession(generate_inputs(**args), work))
+        with cli_progress():
+            result = run(**args)
     except (OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
         parser.exit(1, f"Proposal generation failed; no new successful result: {exc}\n")
     print(json.dumps(result["counts"], ensure_ascii=False, sort_keys=True))
