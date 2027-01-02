@@ -10,18 +10,17 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path
 from statistics import median
-from time import perf_counter_ns
+from time import perf_counter_ns, perf_counter
 
-import numpy as np
+from tools import select_truth as labels
 
 from src.select_addon import SLOTS, parse, require, valid_hash
 from src.select_ahash16 import select_hash
-from src.select_hybrid import DEFAULT, RADIUS
+from src.select_hybrid import DEFAULT, RADIUS, exception_applies
 from tools import select_propose as io
 from tools.select_capture import capture_digest
 from tools.select_collection_capture import BOXES, Catalog, load_calibration
-from tools.select_propose_image import (LEGACY_BOX, levels_measure, right_measure,
-                                        tab_measure, title_features)
+from tools.select_propose_image import (LEGACY_BOX, tab_measure)
 
 FOCUS = ("With It This Heaven?", "Spirit of the Beast", "Help me, ERINNNNNN!! - SH Style -",
          "ごりらがいるんだ", "Enchant&#233;", "Erlung", "Trill auf G", "Runway Drive",
@@ -58,7 +57,7 @@ def load(path):
 
 
 def code_id():
-    paths = [Path(__file__), *sorted((io.REPO / "src").glob("select_*.py")),
+    paths = [Path(__file__), Path(labels.__file__), io.REPO / "tools/select_truth_ui.py", *sorted((io.REPO / "src").glob("select_*.py")),
              io.REPO / "src/songinfo.py", io.REPO / "src/screen_reader.py",
              io.REPO / "tools/select_propose_image.py"]
     return digest(packed({p.name: digest(p.read_bytes()) for p in paths}))
@@ -83,15 +82,41 @@ def model(addon):
 
 
 def targets(index):
-    groups = {song: name for name, group, _ in index.groups for song in group["songs"]}
+    groups = defaultdict(list)
+    for name, group, _ in index.groups:
+        if exception_applies(group, index.condition):
+            for song in group["songs"]:
+                groups[song].append(name)
     targets = {}
     for key, chart in index.charts.items():
         song = chart["song"]
-        targets[key] = dict(chart, group=groups.get(song),
-                            test="T3" if song in groups else "T2" if song in FOCUS else "",
-                            registered=key in index.slots[chart["slot"]])
+        registered = key in index.slots[chart["slot"]]
+        candidates = sorted(groups[song]) if not registered else []
+        targets[key] = dict(chart, group=candidates[0] if candidates else None,
+                            groups=candidates,
+                            exception_scope="candidate" if candidates else None,
+                            test="T3" if candidates else "T2" if song in FOCUS else "",
+                            registered=registered)
     require(set(FOCUS) <= {x["song"] for x in targets.values()}, "Recheck focus titles")
     return targets
+
+
+def validate_exception_scope(charts, scope):
+    """Keys are independently confirmed by owner, not inferred from recognition."""
+    require(isinstance(scope, dict) and all(
+        k in charts and not charts[k]["registered"] and charts[k]["test"] == "T3"
+        and v in ("exception", "unregistered", "not_physical") for k, v in scope.items()),
+        "Invalid exception scope")
+    return scope
+
+
+def valid_truth_category(test, key, charts, scope):
+    chart = charts[key]
+    if scope.get(key) == "not_physical":
+        return False
+    return (test == "T1"
+            or test in ("T2", "T3") and chart["test"] == test
+            or test == "T4" and not chart["registered"] and not chart["group"])
 
 
 def capture_rows(root):
@@ -118,91 +143,135 @@ def capture_rows(root):
         yield source, test, stamp, seal, parts
 
 
-def title_id(parts):
-    vectors = title_features({k+".png": v for k, v in parts.items()})
-    return digest(b"".join(v.tobytes() for v in vectors)) if vectors else None
-
-
-def text_vector(parts):
-    # Three independent thumbnails; suggestions below NEVER become labels.
-    vectors = title_features({k+".png": v for k, v in parts.items()})
-    if not vectors:
-        return None
-    small = []
-    for v in vectors:
-        pooled = v[:(v.size//128)*128].reshape(128, -1).mean(axis=1, dtype=np.float32)
-        small.append(pooled / max(np.linalg.norm(pooled), 1e-6))
-    return np.concatenate(small)
-
-
-def reference(history, decisions, charts):
-    hints = {}
-    labels = defaultdict(set)
-    stamps, names = set(), set()
+def reference(history, decisions, master, charts):
+    refs = labels.References(master, charts)
     approved = load(decisions)
+    manifest = decisions.with_name("export.json")
+    observations = {}
+    if manifest.exists():
+        export = load(manifest)
+        require(export["decisions"] == approved, "Mismatched decision export")
+        observations = export["observations"]
     folders = sorted(io.discover(history))
     for i, folder in enumerate(folders, 1):
         progress("history", i, len(folders))
-        names.add(folder.name)
+        refs.ids.add(folder.name)
+        source = folder.relative_to(history).as_posix()
         if (folder/"meta.json").is_file():
-            stamps.add(load(folder/"meta.json").get("captured_at"))
-        row = approved.get(folder.relative_to(history).as_posix(), {})
-        if row.get("status") != "approved":
+            refs.stamps.add(load(folder/"meta.json").get("captured_at"))
+        row = approved.get(source, {})
+        if row.get("status") not in {"approved", "example"}:
             continue
-        key = row["key"]
-        require(key in charts, "Unknown approved key")
+        require(row["key"] in charts, "Unknown reference key")
+        if row["status"] == "approved":
+            require(row.get("stable_normal") is True, "Unconfirmed normal reference")
         raw = {p.name: io.read_bytes(p, io.MAX_PNG_BYTES) for p in sorted(folder.glob("*.png"))}
         require(capture_digest(raw.items()) == row["digest"], "Prior approval source mismatch")
-        titles = {k: io.decode_png(raw[k+".png"], io.SIZES[k+".png"])
-                  for k in ("title", "title_right")}
-        ident = title_id(titles)
-        if ident:
-            song = charts[key]["song"]
-            labels[ident].add(song)
-            if song not in hints:
-                hints[song] = text_vector(titles)
-    require(labels, "No verified title references")
-    return labels, stamps, names, (list(hints), np.stack(list(hints.values())))
-
-
-def independent_label(parts, labels, lookup, master, cal):
-    # No jacket pixels, observed slot or tab maximum here. Only the right
-    # badge, level digits, left title/artist and right title can supply a key.
-    badge = right_measure(parts["difficulty"], cal["right"], None, None)
-    slot, level = badge["matched_slot"], badge["matched_level"]
-    levels, _, errors = levels_measure(parts["levels"], cal["digits"])
-    names = labels.get(title_id(parts), set())
-    key = None
-    if len(names) == 1 and slot in SLOTS and level and not errors:
-        song = next(iter(names))
-        if levels == list(master["titles"][song][3:7]) and levels[list(SLOTS).index(slot)] == level:
-            key = lookup.get((song, slot))
-    return key, dict(titles=sorted(names), right_slot=slot, right_level=level, levels=levels)
+        parts = {k: io.decode_png(raw[k+".png"], io.SIZES[k+".png"]) for k in ("title", "title_right")}
+        if observations:
+            require(observations[source]["digest"] == row["digest"], "Alias source mismatch")
+            row = dict(row, alias=observations[source].get("alias"))
+        refs.add(source, row, parts)
+    require({s for s,d in approved.items() if d["status"]=="approved"} <= refs.files.keys(),
+            "Approved capture missing")
+    refs.freeze()
+    refs.decision_id = labels.fingerprint(approved)
+    return refs
 
 
 def prepare(args, master, index):
-    lookup = {(x["song"], x["slot"]): k for k, x in index.charts.items()}
-    labels, stamps, names, hints = reference(args.history, args.decisions, index.charts)
+    start = perf_counter()
+    charts = targets(index)
+    refs = reference(args.history, args.decisions, master, charts)
     cal = load_calibration(args.calibration)
+    order = load(args.all_order) if args.all_order else None
+    if order is not None:
+        require(isinstance(order,list) and order and all(s in master["titles"] for s in order),
+                "Unknown ALL order")
+    basis = labels.fingerprint([refs.files, refs.decision_id, sorted(refs.aliases), cal["identity"], order, index.header, code_id()])
+    limits = None
+    if args.rules:
+        require(not args.practice, "Do not train and evaluate together")
+        rules = load(args.rules)
+        limits = labels.calibrate(rules["rows"], rules["answers"], charts)
+        require(rules["basis"] == basis and limits and list(limits) == rules["limits"],
+                "Stale or unqualified calibration")
+        for source, old in rules["rows"].items():
+            refs.ids.add(Path(source).name)
+            refs.stamps.add(old["stamp"])
     rows = {}
+    reference_seconds = perf_counter()-start
     for source, test, stamp, seal, parts in capture_rows(args.root):
-        require(stamp not in stamps and Path(source).name not in names, "Registration capture reused")
-        key, evidence = independent_label(parts, labels, lookup, master, cal)
-        vector = text_vector(parts)
-        if vector is not None and not key:
-            scores = np.einsum("ij,j->i", hints[1], vector) / 3
-            evidence["suggestions_only"] = [
-                dict(song=hints[0][i], cosine=float(scores[i]),
-                     possible_key=lookup.get((hints[0][i], evidence["right_slot"])))
-                for i in np.argsort(-scores)[:3]]
-        rows[source] = dict(seal=seal, test=test, auto=key, evidence=evidence)
-    require({"T1", "T2", "T3"} <= {r["test"] for r in rows.values()}, "Missing T1/T2/T3")
-    plan = dict(header=index.header, code=code_id(), conditions=CONDITIONS, rows=rows)
+        require(stamp not in refs.stamps and Path(source).name not in refs.ids, "Previous capture reused")
+        require(not args.practice or test == "T1", "Practice uses T1 only")
+        evidence = refs.measure(parts, cal)
+        auto, hold = labels.decide(evidence, limits)
+        if test != "T1" or args.practice:
+            auto, hold = None, ["manual_required", *hold]
+        rows[source] = dict(seal=seal, stamp=stamp, test=test, auto=auto, evidence=evidence, hold=hold)
+    labels.check_order(rows, order)
+    plan = dict(header=index.header, code=code_id(), conditions=CONDITIONS, basis=basis,
+                practice=args.practice, limits=limits, references=refs.files, rows=rows)
+    sha = digest(packed(plan))
+    summary = labels.summary(rows)
+    summary.update(common_badge_levels_exact_ms=refs.common_ns/1e6,
+                   additional_text_rank_checks_ms=refs.rank_ns/1e6,
+                   reference_seconds=reference_seconds, seconds=perf_counter()-start, reference_charts=len(refs.verified),
+                   reference_songs=len({s[0] for s in refs.samples}), complete=refs.complete)
     write(args.out/"plan.json", plan)
-    write(args.out/"truth.json", {s: r["auto"] if r["test"] == "T1" else None
-                                  for s, r in rows.items()})
-    write(args.out/"charts.json", targets(index))
-    print("plan SHA-256", digest(packed(plan)))
+    write(args.out/"truth.json", labels.initial(plan, sha))
+    write(args.out/"charts.json", charts)
+    write(args.out/"coverage.json", summary)
+    comparison(args.out, rows)
+    print(summary)
+    print("plan SHA-256", sha)
+
+
+def comparison(out, rows, answers=None, limits=None):
+    records = []
+    for source, r in rows.items():
+        e = r["evidence"]
+        top = e["top"]
+        proposed, why = labels.decide(e, limits) if limits else (r["auto"],r["hold"])
+        actual = answers[source]["key"] if answers else None
+        records.append(dict(source=source, test=r["test"], old=e["old"], proposed=proposed,
+                            first=e["candidate"], score=top[0]["cosine"] if top else None,
+                            runner=top[1]["song"] if len(top)>1 else None, gap=e["gap"],
+                            hold=" / ".join(why), order=e["order"],
+                            old_wrong=bool(e["old"] and actual != e["old"]) if actual else None,
+                            proposed_wrong=bool(proposed and actual != proposed) if actual else None))
+    write_csv(out/"comparison.csv",list(records[0]),records)
+
+
+def checked(args, index, charts):
+    plan, answer = load(args.plan), load(args.truth)
+    require(plan["header"] == index.header and plan["code"] == code_id()
+            and plan["conditions"] == CONDITIONS and digest(packed(plan)) == args.plan_sha,
+            "Wrong plan or truth set")
+    truth = labels.validate(plan, args.plan_sha, answer, charts)
+    validate_exception_scope(charts, answer["scope"])
+    return plan, answer, truth
+
+
+def review_or_calibrate(args, master, index):
+    charts = targets(index)
+    plan, answer, truth = checked(args, index, charts)
+    if args.operation == "review":
+        from tools.select_truth_ui import review
+        return review(args, plan, answer, charts, master)
+    require(plan["practice"], "Never calibrate on final data")
+    rows = plan["rows"]
+    limits = labels.calibrate(rows, answer["rows"], charts)
+    stats = labels.summary(rows, answer["rows"], limits, charts)
+    stats.update(limits=limits, calibration_only=True)
+    write(args.out/"comparison.json", stats)
+    comparison(args.out, rows, answer["rows"], limits)
+    print(stats)
+    if not limits:
+        print("No qualified text rule; suggestions only")
+        return 1
+    write(args.out/"rules.json", dict(basis=plan["basis"], limits=limits, rows=rows, answers=answer["rows"]))
+    return 0
 
 
 def recognize(index, songs, parts):
@@ -240,7 +309,7 @@ def classify(test, truth, row, charts):
     key = row["selected_key"]
     if not truth:
         return "unconfirmed"
-    if test in ("T3", "T4") or not charts[truth]["registered"]:
+    if not charts[truth]["registered"] or test == "T4":
         return "wrong" if key else "expected_hold"
     return "correct" if key == truth else "wrong" if key else "held"
 
@@ -253,11 +322,13 @@ def compare(row):
     return before + "->" + row["outcome"]
 
 
-def summarize(rows, charts, excluded):
+def summarize(rows, charts, excluded, *, exception_scope=None):
+    exception_scope = validate_exception_scope(charts, exception_scope or {})
     counts = {slot: dict(tested=0, distinct=0, correct=0, held=0, wrong=0,
                          exception_wrong=0, unknown_wrong=0) for slot in SLOTS}
     covered = defaultdict(set)
     reasons = []
+    detected = Counter()
     for row in rows:
         test, truth = row["test"], row["truth"]
         if not truth:
@@ -267,6 +338,19 @@ def summarize(rows, charts, excluded):
         slot = chart["slot"]
         current = counts[slot]
         outcome = row["outcome"]
+        if test == "T3":
+            scope = exception_scope.get(truth)
+            if scope not in ("exception", "unregistered"):
+                reasons.append("unconfirmed_exception_scope")
+            elif scope == "exception":
+                # Distance-only or uncertain-slot hold is not a sample detection.
+                # A different group's sample is not the expected group either.
+                match = row["reason"] == "title_required" and row.get("exception") in chart["groups"]
+                detected["sample_detected" if match else "other"] += 1
+                if not match:
+                    reasons.append("exception_sample_not_detected")
+            elif scope == "unregistered":
+                detected["unregistered"] += 1
         if outcome == "wrong":
             reasons.append("wrong")
         if test == "T1" and chart["registered"]:
@@ -276,12 +360,16 @@ def summarize(rows, charts, excluded):
         elif test == "T2" and outcome not in ("correct", "expected_hold"):
             reasons.append("focus_not_correct")
         elif test in ("T3", "T4") or not chart["registered"]:
-            current["exception_wrong" if chart["group"] else "unknown_wrong"] += int(outcome == "wrong")
+            current["exception_wrong" if exception_scope.get(truth) == "exception" else "unknown_wrong"] += int(outcome == "wrong")
         if test != "T1" or chart["registered"]:
             covered[test].add(truth)
     for test in ("T2", "T3"):
-        if not {k for k, v in charts.items() if v["test"] == test and (test != "T2" or v["registered"])} <= covered[test]:
+        if not {k for k, v in charts.items() if v["test"] == test and
+                (v["registered"] if test == "T2" else exception_scope.get(k) != "not_physical")
+                } <= covered[test]:
             reasons.append("incomplete_"+test)
+    if {k for k, v in charts.items() if v["test"] == "T3"} != set(exception_scope):
+        reasons.append("unconfirmed_exception_scope")
     for slot, c in counts.items():
         c["distinct"] = sum(charts[k]["slot"] == slot for k in covered["T1"])
         c["unknown_wrong"] += excluded[slot]
@@ -293,6 +381,7 @@ def summarize(rows, charts, excluded):
     if timing["p95_ms"] > 5:
         reasons.append("investigate_p95")
     return dict(counts=counts, timing=timing, blockers=sorted(set(reasons)),
+                exception_detections=dict(detected),
                 outcomes={test:dict(Counter(r["outcome"] for r in rows if r["test"]==test))
                           for test in ("T1", "T2", "T3", "T4")},
                 changes=dict(Counter(r["change"] for r in rows if r["change"])),
@@ -323,10 +412,11 @@ def run(args, master, index):
     from src.select_hybrid import evaluate
     from src.songinfo import SongDatabase
     charts = targets(index)
-    plan, truth = load(args.plan), load(args.truth)
-    require(plan["header"] == index.header and plan["code"] == code_id()
-            and plan["conditions"] == CONDITIONS and truth.keys() == plan["rows"].keys()
-            and digest(packed(plan)) == args.plan_sha, "Wrong plan or truth set")
+    plan, answer, truth = checked(args, index, charts)
+    require(not plan["practice"], "Practice is not an evaluation")
+    exception_scope = answer["scope"]
+    if args.exception_scope:
+        require(load(args.exception_scope) == exception_scope, "Unbound exception scope")
     songs, _ = SongDatabase.__new__(SongDatabase)._build_song_cache(master)
     rows = []
     for source, test, stamp, seal, parts in capture_rows(args.root):
@@ -338,9 +428,7 @@ def run(args, master, index):
         if key is not None:
             require(key in charts, "Invalid ground truth key")
             chart = charts[key]
-            require(test == "T1"
-                    or (test in ("T2", "T3") and chart["test"] == test)
-                    or (test == "T4" and not chart["registered"] and not chart["group"]),
+            require(valid_truth_category(test, key, charts, exception_scope),
                     f"Wrong truth category: {source}")
             if test == "T1" and chart["registered"]:
                 excluded = evaluate(index, value, row["slot"], row["margin"],
@@ -348,7 +436,9 @@ def run(args, master, index):
         row.update(source=source, captured_at=stamp, seal=seal, test=test, truth=key,
                    truth_slot=charts[key]["slot"] if key else None,
                    expected_group=charts[key]["group"] if key else None,
-                   manual=key != r["auto"] or test != "T1",
+                   manual=answer["rows"][source]["method"]=="manual",
+                   truth_method=answer["rows"][source]["method"],
+                   truth_reason=answer["rows"][source]["reason"],
                    outcome=classify(test, key, row, charts),
                    excluded_key=excluded.get("selected_key"), excluded_reason=excluded.get("reason"))
         row["change"] = compare(row)
@@ -357,9 +447,10 @@ def run(args, master, index):
     require(len(rows) == len(truth), "Captures missing since plan")
     leave_out = list(exclusion(index))
     wrong = Counter(r["slot"] for r in leave_out if r["selected_key"])
-    report = summarize(rows, charts, wrong)
-    report.update(header=index.header, code=code_id(), commit=head(), conditions=CONDITIONS,
-                  plan_sha256=args.plan_sha, truth_sha256=digest(packed(truth)),
+    report = summarize(rows, charts, wrong, exception_scope=exception_scope)
+    report.update(exception_scope=exception_scope, header=index.header, code=code_id(), commit=head(), conditions=CONDITIONS,
+                  plan_sha256=args.plan_sha, truth_sha256=digest(packed(answer)),
+                  label_summary=labels.summary(plan["rows"], answer["rows"], charts=charts),
                   manual=sum(r["manual"] for r in rows),
                   missing_physical=[c for c in charts.values() if c["test"] == "T2" and not c["registered"]],
                   t4_registered=dict(tested=len(leave_out), wrong=sum(wrong.values())),
@@ -383,6 +474,7 @@ def recount(report, files, index):
     """Re-score all decisions, not just the displayed totals or the CSV labels."""
     from src.select_hybrid import evaluate
     charts = targets(index)
+    exception_scope = validate_exception_scope(charts, report["exception_scope"])
     rows = list(csv.DictReader(StringIO(files["evaluation.csv"].decode("utf-8-sig"))))
     actual = list(csv.DictReader(StringIO(files["leave_out.csv"].decode("utf-8-sig"))))
     require(rows and len(actual) == sum(map(len, index.slots.values())), "Incomplete data")
@@ -398,7 +490,10 @@ def recount(report, files, index):
         for token in (Path(source).name, row["captured_at"], row["seal"]):
             require(token and token not in seen, "Duplicate evidence")
             seen.add(token)
-        truth[source] = key
+        require(valid_truth_category(test, key, charts, exception_scope), "Wrong truth category")
+        require(row["truth_method"]=="manual" or (test=="T1" and row["truth_method"]=="auto"),
+                "Unconfirmed manual row")
+        truth[source] = dict(key=key, method=row["truth_method"], reason=row["truth_reason"], seal=row["seal"])
         chart = charts[key]
         require(chart["slot"] == row["truth_slot"] and row["slot"] in SLOTS, "Wrong slot")
         value = int(row["hash16"], 16)
@@ -407,6 +502,7 @@ def recount(report, files, index):
         decision = evaluate(index, value, row["slot"], margin)
         require((decision["selected_key"] or "") == row["selected_key"]
                 and decision["reason"] == row["reason"]
+                and (decision["exception"] or "") == row["exception"]
                 and classify(test, key, row, charts) == row["outcome"]
                 and compare(row) == row["change"], "Decision mismatch")
         if test == "T1" and chart["registered"]:
@@ -415,8 +511,8 @@ def recount(report, files, index):
                     and row["excluded_reason"] == excluded["reason"], "T4 capture mismatch")
         row["ms"] = float(row["ms"])
         require(math.isfinite(row["ms"]) and row["ms"] >= 0, "Invalid timing")
-    require(report["truth_sha256"] == digest(packed(truth)), "Truth list changed")
-    for field, actual_value in summarize(rows, charts, Counter()).items():
+    require(report["truth_sha256"] == digest(packed(dict(plan=report["plan_sha256"], scope=exception_scope, rows=truth))), "Truth list changed")
+    for field, actual_value in summarize(rows, charts, Counter(), exception_scope=exception_scope).items():
         require(packed(report[field]) == packed(actual_value), "Report mismatch: "+field)
 
 
@@ -468,10 +564,18 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="operation", required=True)
     for op, fields in {"targets": [], "leave-out": [],
                        "prepare": ["root", "history", "decisions", "calibration"],
+                       "review": ["root", "history", "plan", "truth", "plan-sha"],
+                       "calibrate": ["plan", "truth", "plan-sha"],
                        "run": ["root", "plan", "truth", "plan-sha"],
                        "candidate": ["report", "checks"],
                        "approve": ["report", "checks", "review", "reviewed-sha"]}.items():
         p = sub.add_parser(op)
+        if op == "prepare":
+            p.add_argument("--rules", type=Path)
+            p.add_argument("--practice", action="store_true")
+            p.add_argument("--all-order", type=Path)
+        if op == "run":
+            p.add_argument("--exception-scope", type=Path)
         for field in [*fields, "addon", "out"]:
             p.add_argument("--"+field, type=str if field.endswith("-sha") else Path, required=True)
     args = parser.parse_args(argv)
@@ -481,7 +585,7 @@ def main(argv=None):
     inputs = [io.safe_path(v) for k,v in vars(args).items() if k!="out" and isinstance(v, Path)]
     args.out = io.safe_path(args.out, missing=True)
     io.check_output(io.safe_path(root), args.out, inputs)
-    if args.operation == "prepare":
+    if args.operation in ("prepare", "review"):
         require(not io.overlap(io.safe_path(root), io.safe_path(args.history)), "Overlapping history")
     args.out.mkdir()
     master, index = model(args.addon)
@@ -495,6 +599,8 @@ def main(argv=None):
         return int(bool(errors))
     elif args.operation == "prepare":
         prepare(args, master, index)
+    elif args.operation in ("review","calibrate"):
+        return review_or_calibrate(args, master, index)
     elif args.operation == "run":
         return run(args, master, index)
     else:

@@ -44,7 +44,7 @@ class Independent(unittest.TestCase):
 
     def prepare(self):
         data = self.make(self.base/"history", 0)
-        ev.write(self.base/"decisions", {"chart_0":dict(status="approved", key=self.normal, digest=data)})
+        ev.write(self.base/"decisions", {"chart_0":dict(status="approved", stable_normal=True, key=self.normal, digest=data)})
         ev.write(self.base/"cal", dict(digits={}))
         for i in range(1,4):
             self.make(self.base/"new"/("T"+str(i)), i)
@@ -56,8 +56,12 @@ class Independent(unittest.TestCase):
         self.prepare()
         plan = self.base/"plan/plan.json"
         truth = self.base/"plan/truth.json"
-        self.assertEqual(list(ev.load(truth).values()), [None]*3)
-        truth.write_bytes(ev.packed({"T1/chart_1":None, "T2/chart_2":self.normal, "T3/chart_3":self.exception}))
+        answer = ev.load(truth)
+        self.assertEqual([r["key"] for r in answer["rows"].values()], [None]*3)
+        for source, key in (("T2/chart_2", self.normal), ("T3/chart_3", self.exception)):
+            answer["rows"][source].update(method="manual", reason="visual", key=key)
+        answer["scope"][self.exception] = "exception"
+        truth.write_bytes(ev.packed(answer))
         opts = dict(root=self.base/"new", plan=plan, truth=truth, plan_sha=ev.digest(plan.read_bytes()))
         self.assertEqual(self.call("run", "result", **opts), 1)
         report = self.base/"result"

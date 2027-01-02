@@ -455,6 +455,7 @@ def run(root, work, inputs=(), assign=None):
         for name, group in data["exceptions"].items():
             add_group(groups, name, group)
     local = work / "exceptions.json"
+    exception_keys = set()
     if local.exists():
         for name, definition in read(local).items():
             group = definition.copy()
@@ -474,6 +475,13 @@ def run(root, work, inputs=(), assign=None):
                     and not capture.get("capture_only"),
                     "invalid exception capture",
                 )
+                # Only an individually reviewed example gives exact chart scope.
+                # Imported distribution groups carry samples/song membership,
+                # not chart keys. Never expand them to every slot of the song.
+                decision = decisions.get(source, {})
+                if decision.get("status") == "example":
+                    require(decision["key"] in charts, "invalid exception chart key")
+                    exception_keys.add(decision["key"])
                 capture.setdefault("exceptions", []).append(name)
                 capture["status"] = "exception"
                 samples.add(capture["hash"])
@@ -499,6 +507,7 @@ def run(root, work, inputs=(), assign=None):
             "以前の承認元が不明です。旧作業先を保存し、新規作業先で再構築してください"
         )
     candidates, conflicts, near = merge(values, groups, charts)
+    conflicts.update(exception_keys.intersection(candidates))
     conflicts.update(manual_conflicts(rows, values, groups, charts))
     for row in rows:
         if "previous_keys" in row:

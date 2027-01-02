@@ -296,7 +296,7 @@ class HybridTests(unittest.TestCase):
             self.check(None if n<=16 else "A", "title_required" if n<=16 else "adopt", n<=16)
         self.group(songs=["A","B"],distance=17)
         self.reload()
-        self.check(None,"title_required",True)
+        self.check("A","adopt")
 
     def test_three_mode_outcomes(self):
         """Truth A, except the unknown input. Never supply a level to the reader."""

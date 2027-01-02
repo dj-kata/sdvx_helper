@@ -33,7 +33,7 @@ exception_applies = getattr(
     select_addon, "exception_applies",
     lambda group, condition: not condition or condition == "all" or group["condition"] in ("all", condition),
 )
-VERSION = "select-priority-v1"
+VERSION = "select-priority-v2"
 
 
 def candidate(index, report_sha, counts):
@@ -96,8 +96,6 @@ def arbitrate(index, slot, margin, result, exceptions):
     chart = index.charts.get(key)
     if not chart or chart["slot"] != slot or key not in index.slots.get(slot, {}):
         return hold("no_candidate")
-    if any(chart["song"] in group["songs"] for _, group, _ in index.groups):
-        return hold("title_required")
     if result["distance"] is None or result["distance"] > DEFAULT.max_distance:
         return hold("no_close_match")
     if result["gap"] is None or result["gap"] < DEFAULT.min_gap:
@@ -127,6 +125,8 @@ def evaluate(index, value, slot, margin, *, exclude_song=None):
     exceptions = []
     if valid:
         for name, group, samples in index.groups:
+            if not exception_applies(group, index.condition):
+                continue
             distance = min((value ^ ref).bit_count() for ref in samples)
             if within_exception(distance):
                 exceptions.append(dict(group=name, distance=distance,
