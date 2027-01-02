@@ -12,7 +12,7 @@ import numpy as np
 from tools.select_progress import progress
 from tools.select_portal_text import portal_display
 from tools.select_levels import compatible, observed_levels
-from src.select_addon import SLOTS
+from src.select_addon import SLOTS, exception_applies
 
 MAX_OLD_DISTANCE = 9
 MIN_OLD_GAP = 4
@@ -340,7 +340,7 @@ def _check_exceptions(rows, addon, condition):
         return
     samples = defaultdict(list)
     for name, group in sorted(addon["exceptions"].items()):
-        if condition not in (None, "all") and group["condition"] not in ("all", condition):
+        if not exception_applies(group, condition):
             continue
         for value in group["samples"]:
             samples[int(value, 16)].append((name, group))

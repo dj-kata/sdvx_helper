@@ -67,11 +67,16 @@ class SelectComparison(unittest.TestCase):
         self.reader._img = self.frame
 
     def write_master(self):
-        self.master.write_bytes(bz2.compress(pickle.dumps(self.db)))
+        # An intentionally distant entry simulates a legacy miss without
+        # distributing an unusable empty slot. Keep the unit inputs intact.
+        far = f"{int(str(imagehash.average_hash(self.jacket)), 16) ^ (2**64 - 1):016x}"
+        jackets = {slot: self.db["jacket"].get(slot) or {"A": far}
+                   for slot in ("nov", "adv", "exh", "APPEND")}
+        self.master.write_bytes(bz2.compress(pickle.dumps(self.db | {"jacket": jackets})))
         v3 = self.master.read_bytes()
-        empty = dict(master=sha256(v3).hexdigest(), algorithm=ALGORITHM, version="1",
-                     screen="select", exceptions={}, normal={})
-        self.package.write_bytes(songinfo.v4.encode(v3, json.dumps(empty).encode()))
+        embedded = dict(master=sha256(v3).hexdigest(), algorithm=ALGORITHM, version="1",
+                     screen="select", exceptions={}, normal={self.keys[0]: "f"*64})
+        self.package.write_bytes(songinfo.v4.encode(v3, json.dumps(embedded).encode()))
 
     def enable(self):
         self.addon.write_text(json.dumps(self.data))

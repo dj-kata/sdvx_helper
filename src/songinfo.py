@@ -192,7 +192,7 @@ class SongDatabase:
         previous = self._snapshot
         shadow = load_shadow(bundle.v3, master["titles"],
                              previous.shadow if previous and previous.sha == bundle.sha else None,
-                             embedded=bundle.addon)
+                             embedded=bundle.addon, approval=bundle.approval)
         return _Snapshot(master, songs, aliases, shadow, bundle.sha, bundle.counts, bundle.exceptions)
 
     def publish(self, candidate, source):

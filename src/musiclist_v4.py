@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
 import pickle
@@ -14,7 +15,7 @@ import struct
 from tempfile import NamedTemporaryFile
 from zipfile import ZipFile, ZipInfo, ZIP_STORED
 
-from src.select_addon import SLOTS, catalog, exception_errors, parse, require, validate
+from src.select_addon import SLOTS, catalog, exception_conflicts, exception_errors, parse, require, unique, validate
 
 # Publish-time inspection uses only the standard library. Freeze the wire identifier.
 ALGORITHM = "select_ahash16_v1"
@@ -22,7 +23,7 @@ ALGORITHM = "select_ahash16_v1"
 V3, ADDON, APPROVAL, MANIFEST = "musiclistv3.sdvxh", "addon.json", "approval.json", "manifest.json"
 MIB = 1024 * 1024
 MAX_BYTES = 8 * MIB
-LIMITS = {V3: 2 * MIB, ADDON: 5 * MIB, APPROVAL: 1024, MANIFEST: 8192}
+LIMITS = {V3: 2 * MIB, ADDON: 5 * MIB, APPROVAL: 65536, MANIFEST: 8192}
 MAX_RAW = 8 * MIB
 
 
@@ -91,6 +92,9 @@ def decode_master(payload):
         require(isinstance(song, str) and song and isinstance(row, list) and len(row) in (7, 8)
                 and all(isinstance(x, str) for x in row[:3] + row[7:])
                 and all(x is None or (type(x) is int and 0 <= x <= 20) for x in row[3:7]), "song fields")
+    jackets = db["jacket"]
+    require(isinstance(jackets, dict) and jackets.keys() == SLOTS.keys()
+            and all(isinstance(slot, dict) and slot for slot in jackets.values()), "missing 8x8 slot")
     for name, section in db.items():
         if name == "titles":
             continue
@@ -113,8 +117,8 @@ def _manifest(parts):
                       sort_keys=True, separators=(",", ":")).encode()
 
 
-def encode(v3, addon):
-    parts = {V3: v3, ADDON: addon, APPROVAL: b"null"}
+def encode(v3, addon, approval=b"null"):
+    parts = {V3: v3, ADDON: addon, APPROVAL: approval}
     parts[MANIFEST] = _manifest(parts)
     stream = BytesIO()
     with ZipFile(stream, "w", allowZip64=False) as archive:
@@ -135,7 +139,14 @@ class Bundle:
     master: dict
     counts: dict
     exceptions: int
-    approval: None = None
+    approval_raw: bytes
+    approval: dict | None
+
+
+def _finite(token):
+    number = float(token)
+    require(math.isfinite(number), "nonfinite approval value")
+    return number
 
 
 def verify(payload):
@@ -150,15 +161,20 @@ def verify(payload):
                     entry.compress_size == entry.file_size <= LIMITS[entry.filename], "ZIP bounds")
             parts[entry.filename] = archive.read(entry)
     require(parts.pop(MANIFEST) == _manifest(parts), "manifest / digest mismatch")
-    require(parts[APPROVAL] == b"null", "embedded approval not supported")
+    # Transport only: preserve source bytes; never infer authorisation here.
+    approval_raw = parts[APPROVAL]
+    approval = json.loads(approval_raw.decode("utf-8"), object_pairs_hook=unique,
+                          parse_constant=_finite, parse_float=_finite)
+    require(approval is None or isinstance(approval, dict), "approval type")
     v3, addon = parts[V3], parts[ADDON]
-    require(encode(v3, addon) == payload, "noncanonical ZIP")
+    require(encode(v3, addon, approval_raw) == payload, "noncanonical ZIP")
     db = decode_master(v3)
     charts = catalog(db["titles"])
     data = parse(addon)
     require(isinstance(data, dict) and isinstance(data.get("normal"), dict)
             and isinstance(data.get("exceptions"), dict), "addon structure")
     validate(data, dict(master=digest(v3), version="1", algorithm=ALGORITHM, screen="select"), charts)
+    require(data["normal"], "empty distribution index")
     groups = data["exceptions"]
     require(not exception_errors("select", groups), "conflicting exceptions")
     owners = {}
@@ -167,6 +183,6 @@ def verify(payload):
         chart = charts[key]
         require(owners.setdefault(value, chart["song"]) == chart["song"], "ambiguous normal")
         counts[chart["slot"]] += 1
-    for group in groups.values():
-        require(owners.keys().isdisjoint(group["samples"]), "normal overlaps exception")
-    return Bundle(digest(payload), v3, addon, db, dict(counts), len(groups))
+    collision = next(exception_conflicts(data["normal"].items(), groups), None)
+    require(not collision, f"normal overlaps exception: {collision}")
+    return Bundle(digest(payload), v3, addon, db, dict(counts), len(groups), approval_raw, approval)

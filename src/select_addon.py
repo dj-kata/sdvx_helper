@@ -8,6 +8,32 @@ from itertools import combinations
 SLOTS = {"nov": "novice", "adv": "advanced", "exh": "exhaust", "APPEND": "maximum"}
 
 
+EXCEPTION_RADIUS = 16
+
+
+def within_exception(distance):
+    return 0 <= distance <= EXCEPTION_RADIUS
+
+
+def exception_applies(group, condition):
+    # Missing condition means the union, never a reason to discard a sample.
+    return condition in (None, "", "all") or group["condition"] in ("all", condition)
+
+
+def exception_conflicts(values, groups, confirmed=None):
+    """Normal registrations are global. Only local evidence can bind slots."""
+    samples = [(name, int(h, 16)) for name, g in groups.items()
+               if exception_applies(g, None) for h in g["samples"]]
+    for key, value in values:
+        if confirmed and key in confirmed:
+            yield key, confirmed[key], "same chart"
+        number = int(value, 16)
+        for name, sample in samples:
+            distance = (number ^ sample).bit_count()
+            if within_exception(distance):
+                yield key, name, f"distance={distance}"
+
+
 def catalog(titles):
     charts = {}
     for song, row in titles.items():

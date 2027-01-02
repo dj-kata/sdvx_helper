@@ -33,7 +33,7 @@ v3変更時は登録・履歴の整合を確認し、新しいv3に対し正式�
 
 ## 形式・PR Dへの引継ぎ
 
-標準ライブラリだけで検査可能。ZIP_STORED、直下に musiclistv3.sdvxh / addon.json / approval.json / manifest.json の順。ZIP属性とJSONは生成CLIの正規形限定。外側8 MiB、v3 2 MiB、addon 5 MiB、承認1 KiB、manifest 8 KiB、bz2展開後8 MiB。v3は現行のプリミティブ型・命令のみ許可。形式拡張は別レビュー。manifestは自身以外のサイズとSHAを保持。SHAは署名ではなく整合性のみ。配布元は公式mainのHTTPSとローカル保存先の信頼を前提とする。
+標準ライブラリだけで検査可能。ZIP_STORED、直下に musiclistv3.sdvxh / addon.json / approval.json / manifest.json の順。ZIP属性とJSONは生成CLIの正規形限定。外側8 MiB、v3 2 MiB、addon 5 MiB、承認65,536 bytes、manifest 8 KiB、bz2展開後8 MiB。v3は現行のプリミティブ型・命令のみ許可。形式拡張は別レビュー。manifestは自身以外のサイズとSHAを保持。SHAは署名ではなく整合性のみ。配布元は公式mainのHTTPSとローカル保存先の信頼を前提とする。
 
 ```python
 from src.musiclist_v4 import bounded, verify, digest
@@ -41,7 +41,22 @@ b = verify(bounded("resources/musiclistv4.sdvxh"))
 print(b.sha, digest(b.v3), digest(b.addon), b.approval is None)
 ```
 
-addon.masterは内側v3のSHA。外側SHAは版比較専用。承認は明示null限定で内蔵本判定なし。開発時は SDVXH_SELECT_MODE=shadow で内蔵値を比較、SDVXH_SELECT_LOG=1 でローカル記録。外部試験は SDVXH_SELECT_ADDON を指定し、従来通り条件・承認を別途指定。外部不正時は内蔵に切り替えない。同一版・同一条件・同一外部パスの既検証索引のみ再読込失敗時に保持可能。PR Dで承認を拡張する場合も内側両SHA、方式、条件、版、各枠評価を照合する。
+addon.masterは内側v3のSHA。外側SHAは版比較専用。承認はUTF-8 JSONのnullまたはオブジェクト。重複キー・非有限数・欠落・サイズ超過・manifest不一致は全体を拒否。承認バイト列は再整形しない。未知版・候補を含めオブジェクトの意味はCでは解釈せず、内蔵本判定なし。開発時は SDVXH_SELECT_MODE=shadow で内蔵値を比較、SDVXH_SELECT_LOG=1 でローカル記録。外部試験は SDVXH_SELECT_ADDON を指定し、従来通り条件・承認を別途指定。外部不正時は内蔵に切り替えない。同一版・同一条件・同一外部パスの既検証索引のみ再読込失敗時に保持可能。PR Dは同じURLのまま、内側両SHA、方式、条件、版、各枠評価を独立照合する。意味不一致なら承認だけ無効にし、新版に旧判定を持ち越さない。
+
+### R1 受け渡し
+
+`encode(v3, addon, approval=b"null")` → `verify(raw)` → `Bundle.approval_raw`（原本bytes）と `Bundle.approval`（dictまたはNone）。承認だけの差も外側SHAで拾う。CLIの新規生成は既定null、--from-v4 では内側2入力が同じなら承認を保持、変更時は明示指定がなければ通知してnullに戻す。取消しはUTF-8のnullを --approval で明示する。下記は合成専用。候補・未承認素材の配信は禁止。
+
+```powershell
+$fixture = Join-Path $tmp 'synthetic.json'
+[IO.File]::WriteAllText($fixture, '{"test_only":true}', (New-Object System.Text.UTF8Encoding($false)))
+Master4 --from-v4 resources/musiclistv4.sdvxh --approval $fixture --out "$tmp/test-only"
+Master4 --verify "$tmp/test-only"
+```
+
+### R2・R3 配布前
+
+jacketは4枠それぞれ既存曲の8×8値が必須。addonは通常1件以上（部分登録可）。通常は全条件共通のため全例外見本から距離17以上が必要。対象枠の重複は登録時の approved_sources と確定キーで検査する。配布用songsやconditionだけから例外の枠は復元できない。前回の例外撮影を省いて外部addonだけを統合する場合も、対応する私用の証跡と照合してから配布する。
 
 ## キャッシュ・復旧
 
