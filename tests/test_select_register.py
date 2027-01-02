@@ -175,6 +175,32 @@ class RegisterTests(unittest.TestCase):
         self.assertEqual(data["exceptions"]["alt"]["samples"], [row["hash"]])
         self.assertNotIn("chart_1", str(data))
 
+    def test_confirmed_exception_key_blocks_other_value_not_other_slot(self):
+        work = self.base / "fresh"
+        work.mkdir()
+        (work / "DEMO").touch()
+        data = reg.read(self.output)
+        key = next(iter(data["normal"]))
+        charts = reg.read(self.work / "charts.json")
+        song = charts[key]["song"]
+        sibling = next(k for k,c in charts.items() if c["song"] == song and k != key)
+        row = reg.read(self.base / "b_work" / "review.json")["captures"][0]
+        source = self.base / "b"
+        reg.write(work / "exceptions.json", {"fixture": dict(
+            kind="no_image", songs=[song], condition="all", incomplete=True,
+            approved_sources={"chart_1": row["digest"]})})
+        for k in (sibling, key):
+            reg.write(work / "decisions.json", {"chart_1": dict(
+                key=k, digest=row["digest"], status="example")})
+            if k == sibling:
+                reg.run(source, work, [self.output])
+                before = (work / "addon.json").read_bytes()
+            else:
+                with self.assertRaisesRegex(ValueError, "same chart"):
+                    reg.run(source, work, [self.output])
+                self.assertEqual(before, (work / "addon.json").read_bytes())
+                self.assertIn(key, reg.read(work / "review.json")["conflicts"])
+
     def test_no_image_and_variants(self):
         groups = {}
         group = {

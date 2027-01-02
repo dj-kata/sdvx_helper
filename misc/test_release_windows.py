@@ -300,8 +300,8 @@ class PublicationTests(unittest.TestCase):
         with ZipFile(library, "w") as z:
             z.writestr("module.py", "pass")
         entries = {"sdvx_helper/sdvx_helper.exe": header,
-                   "sdvx_helper/resources/musiclistv3.sdvxh":
-                       (Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh").read_bytes(),
+                   "sdvx_helper/resources/musiclistv4.sdvxh":
+                       (Path(__file__).resolve().parents[1] / "resources/musiclistv4.sdvxh").read_bytes(),
                    "sdvx_helper/version.txt": version.encode(),
                    f"sdvx_helper/{CLIENT_FILE}": encode_client("release-test-client-value"),
                    "sdvx_helper/lib/library.zip": library.getvalue(),
@@ -772,6 +772,7 @@ class NotesPublicationTests(unittest.TestCase):
         from misc import release_windows as release
         work = Path(self.tmp.name) / "git"
         work.mkdir()
+        (work / "log").mkdir()  # logger may already be imported before chdir
         (work / "version.txt").write_bytes(VERSION.encode() + b"\n")
         write_notes(work)
         commit = commit_git(init_git(work))

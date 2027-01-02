@@ -17,6 +17,7 @@ from PIL import Image
 from src.select_addon import (
     catalog,
     different_fields,
+    exception_conflicts,
     exception_errors,
     read,
     require,
@@ -262,7 +263,7 @@ def check_history(history, rows, decisions, previous):
     return errors
 
 
-def merge(values, groups, charts):
+def merge(values, groups, charts, *, confirmed=None, diagnostics=None):
     candidates = defaultdict(set)
     reverse = defaultdict(set)
     for key, value in values:
@@ -272,9 +273,11 @@ def merge(values, groups, charts):
     for keys in reverse.values():
         if len({charts[k]["song"] for k in keys}) > 1:
             conflicts.update(keys)
-    for group in groups.values():
-        for sample in group["samples"]:
-            conflicts.update(reverse.get(sample, ()))
+    pairs = ((key, value) for value, keys in reverse.items() for key in keys)
+    for key, name, reason in exception_conflicts(pairs, groups, confirmed):
+        conflicts.add(key)
+        if diagnostics is not None:
+            diagnostics.append(f"exception conflict {key} / {name}: {reason}")
     near = []
     numbers = {h: int(h, 16) for h in reverse}
     for a, b in combinations(numbers, 2):
@@ -348,7 +351,7 @@ def reports(
                     "reason",
                     "同じ譜面に異なる値"
                     if len(candidates.get(row["key"], [])) > 1
-                    else "異曲または例外と同一値",
+                    else "異曲同一値または例外競合（詳細は errors）",
                 )
         elif row["status"] == "pending":
             row["reason"] = row.get("error", "未割当")
@@ -454,6 +457,7 @@ def run(root, work, inputs=(), assign=None):
         values.extend(data["normal"].items())
         for name, group in data["exceptions"].items():
             add_group(groups, name, group)
+    confirmed = {}
     local = work / "exceptions.json"
     if local.exists():
         for name, definition in read(local).items():
@@ -474,6 +478,10 @@ def run(root, work, inputs=(), assign=None):
                     and not capture.get("capture_only"),
                     "invalid exception capture",
                 )
+                # Only an actual bound capture identifies a chart, not a
+                # group's song labels (which may cover only some slots).
+                if capture.get("key") and capture["status"] in {"example", "approved"}:
+                    confirmed[capture["key"]] = name
                 capture.setdefault("exceptions", []).append(name)
                 capture["status"] = "exception"
                 samples.add(capture["hash"])
@@ -498,7 +506,7 @@ def run(root, work, inputs=(), assign=None):
         errors.append(
             "以前の承認元が不明です。旧作業先を保存し、新規作業先で再構築してください"
         )
-    candidates, conflicts, near = merge(values, groups, charts)
+    candidates, conflicts, near = merge(values, groups, charts, confirmed=confirmed, diagnostics=errors)
     conflicts.update(manual_conflicts(rows, values, groups, charts))
     for row in rows:
         if "previous_keys" in row:

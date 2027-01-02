@@ -31,14 +31,15 @@ class FakeFreezeCommand:
         (stage / "public-file.txt").write_text("built", encoding="utf-8")
         shutil.copyfile(SOURCE_PROFILE_PATH, stage / BUNDLED_PROFILE_NAME)
         (stage / "resources").mkdir()
-        shutil.copyfile("resources/musiclistv3.sdvxh", stage / "resources/musiclistv3.sdvxh")
+        shutil.copyfile("resources/musiclistv4.sdvxh", stage / "resources/musiclistv4.sdvxh")
 
 
 class BuildWithoutCredentialsTest(unittest.TestCase):
     def setup_module(self, root):
         (root / "resources").mkdir()
         (root / "resources/musiclistv2.sdvxh").write_bytes(b"old")
-        (root / "resources/musiclistv3.sdvxh").write_bytes(b"current")
+        (root / "resources/musiclistv3.sdvxh").write_bytes(b"previous")
+        shutil.copyfile(SETUP.parent / "resources/musiclistv4.sdvxh", root / "resources/musiclistv4.sdvxh")
         package = ModuleType("cx_Freeze")
         package.setup = Mock()
         package.Executable = Mock()
@@ -65,7 +66,7 @@ class BuildWithoutCredentialsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module, options = self.setup_module(root)
-            master = Path("resources/musiclistv3.sdvxh")
+            master = Path("resources/musiclistv4.sdvxh")
             self.assertEqual(options["include_files"], [(str(SOURCE_PROFILE_PATH), BUNDLED_PROFILE_NAME),
                                                         (str(master), master.as_posix())])
             self.assertTrue({"src.portal_secret", "src.credentials", "src.credentials_encrypted"}

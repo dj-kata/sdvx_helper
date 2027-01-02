@@ -18,6 +18,9 @@ OLD = ROOT / "resources/musiclistv2.sdvxh"
 NEW = ROOT / "resources/musiclistv3.sdvxh"
 
 
+V4 = ROOT / "resources/musiclistv4.sdvxh"
+
+
 class MasterDistribution(unittest.TestCase):
     def test_split_and_unchanged_non_targets(self):
         from misc import database_editor
@@ -37,12 +40,13 @@ class MasterDistribution(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), NEW.read_bytes())
 
     def test_package_excludes_legacy_and_requires_current_bytes(self):
-        for new, old, valid in ((NEW, None, True), (None, OLD, False), (OLD, None, False), (NEW, OLD, False)):
+        for new, old, valid in ((V4, None, True), (None, OLD, False), (OLD, None, False), (V4, OLD, False),
+                                (NEW, None, False), (V4, NEW, False)):
             with self.subTest(new=new, old=old), ZipFile(BytesIO(), "w") as z:
                 if new:
                     z.writestr(bundle.MASTER_MEMBER, new.read_bytes())
                 if old:
-                    z.writestr("sdvx_helper/resources/musiclistv2.sdvxh", old.read_bytes())
+                    z.writestr("sdvx_helper/resources/" + old.name, old.read_bytes())
                 if valid:
                     bundle.verify_music_master(z)
                 else:
@@ -54,21 +58,25 @@ class MasterDistribution(unittest.TestCase):
             old = Path(tmp) / OLD.name
             old.write_bytes(OLD.read_bytes())
             new = Path(tmp) / NEW.name
-            with patch.object(songinfo, "_MUSICLIST_V3_PATH", new):
-                self.assertEqual(songinfo.SongDatabase().revision, 0)  # no silent fallback
-                new.write_bytes(NEW.read_bytes())
+            new.write_bytes(NEW.read_bytes())
+            current = Path(tmp) / V4.name
+            with patch.object(songinfo, "_MUSICLIST_V4_PATH", current), patch.dict(
+                    "os.environ", LOCALAPPDATA=tmp):
+                with self.assertRaises(RuntimeError):
+                    songinfo.SongDatabase()  # no silent v2/v3 fallback
+                current.write_bytes(V4.read_bytes())
+                db = songinfo.SongDatabase()
                 get.side_effect = OSError("mock offline")
-                self.assertFalse(songinfo.update_musiclist_from_remote())
-                self.assertEqual(songinfo.SongDatabase().revision, 1)
-                self.assertEqual(new.read_bytes(), NEW.read_bytes())
-                self.assertTrue(get.call_args.args[0].endswith("/main/resources/musiclistv3.sdvxh"))
+                self.assertFalse(songinfo.update_musiclist_from_remote(db))
+                self.assertEqual(db.revision, 1)
+                self.assertTrue(get.call_args.args[0].endswith("/main/resources/musiclistv4.sdvxh"))
                 get.side_effect = None
-                get.return_value.content = b"bad"
-                self.assertFalse(songinfo.update_musiclist_from_remote())
-                self.assertEqual(new.read_bytes(), NEW.read_bytes())
-                new.unlink()
-                get.return_value.content = NEW.read_bytes()
-                self.assertTrue(songinfo.update_musiclist_from_remote())
-                self.assertFalse(songinfo.update_musiclist_from_remote())
+                response = get.return_value.__enter__.return_value
+                response.status_code = 200
+                response.headers = {}
+                for value in (b"bad", NEW.read_bytes(), V4.read_bytes()):
+                    response.iter_content.return_value = [value]
+                    self.assertFalse(songinfo.update_musiclist_from_remote(db))
+                self.assertEqual(current.read_bytes(), V4.read_bytes())
                 self.assertEqual(new.read_bytes(), NEW.read_bytes())
                 self.assertEqual(old.read_bytes(), OLD.read_bytes())

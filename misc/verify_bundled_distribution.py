@@ -74,16 +74,21 @@ def inspect_members(z, depth=0, patterns=()):
     return members
 
 
-MASTER_MEMBER = "sdvx_helper/resources/musiclistv3.sdvxh"
+MASTER_MEMBER = "sdvx_helper/resources/musiclistv4.sdvxh"
 
 
 def verify_music_master(z):
     # Never let a new install replace the compatibility file used by old clients.
-    if any(Path(n).name.casefold() == "musiclistv2.sdvxh" for n in z.namelist()):
+    from src.musiclist_v4 import bounded, verify
+    names = [Path(n.replace(chr(92), "/")).name.casefold() for n in z.namelist()]
+    if {"musiclistv2.sdvxh", "musiclistv3.sdvxh"}.intersection(names):
         raise ValueError("Legacy master in new ZIP")
-    expected = Path(__file__).resolve().parents[1] / "resources/musiclistv3.sdvxh"
-    if MASTER_MEMBER not in z.namelist() or z.read(MASTER_MEMBER) != expected.read_bytes():
+    expected = Path(__file__).resolve().parents[1] / "resources/musiclistv4.sdvxh"
+    data = bounded(expected)
+    if (names.count("musiclistv4.sdvxh") != 1 or MASTER_MEMBER not in z.namelist()
+            or z.getinfo(MASTER_MEMBER).file_size != len(data) or z.read(MASTER_MEMBER) != data):
         raise ValueError("Missing or stale music master")
+    verify(data)
 
 
 def inspect(path, *, portal_required=False):
@@ -306,8 +311,10 @@ def check_update_copy(zip_path):
             dest.mkdir()
             (source / "resources").mkdir()
             (dest / "resources").mkdir()
-            (source / "resources/musiclistv3.sdvxh").write_bytes(master)
+            (source / "resources/musiclistv4.sdvxh").write_bytes(master)
             old_master = dest / "resources/musiclistv2.sdvxh"
+            old_v3 = dest / "resources/musiclistv3.sdvxh"
+            old_v3.write_bytes(b"old v3")
             old_master.write_bytes(b"legacy music data")
             (source / BUNDLED_PROFILE_NAME).write_bytes(profile)
             (source / "version.txt").write_text("v.2.1.0")
@@ -330,7 +337,8 @@ def check_update_copy(zip_path):
             copied = subprocess.run(["robocopy", str(source), str(dest), "/E",
                                      "/COPY:DAT", "/IS", "/IT", "/R:5", "/W:2",
                                      "/XF", "version.txt"], capture_output=True, timeout=30)
-            assert (dest / "resources/musiclistv3.sdvxh").read_bytes() == master
+            assert (dest / "resources/musiclistv4.sdvxh").read_bytes() == master
+            assert old_v3.read_bytes() == b"old v3"
             assert old_master.read_bytes() == b"legacy music data"
             assert copied.returncode < 8, f"robocopy failure: {copied.returncode}"
             assert (dest / BUNDLED_PROFILE_NAME).read_bytes() == profile
