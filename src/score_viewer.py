@@ -356,7 +356,10 @@ class ScoreViewer(QMainWindow):
         self._auto_register_min_interval_sec = 1.0
         self._auto_register_retry_timer = QTimer(self)
         self._auto_register_retry_timer.setSingleShot(True)
-        self._auto_register_retry_timer.timeout.connect(self._try_auto_register)
+        self._auto_register_retry_timer.timeout.connect(
+            lambda: self._try_auto_register() if self.isVisible() and
+            self._edit_mode_cb.isChecked() and self._edit_autoregister_cb.isChecked() else None
+        )
         self._all_titles: list[str] = []
         self._refreshing = False
         self._refresh_signature: tuple | None = None

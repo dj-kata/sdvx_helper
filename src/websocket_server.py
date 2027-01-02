@@ -67,6 +67,18 @@ class DataWebSocketServer:
         elif not self.loop.is_closed():
             asyncio.run_coroutine_threadsafe(clear(), self.loop)
 
+    def clear_selection(self):
+        """Keep history, daily results and VF, but forget the previous chart."""
+        async def clear():
+            # Update both fields before yielding; queued refreshes follow us.
+            self.cursong_data, self.nowplaying_data = {}, {}
+            await self._broadcast("cursong", {})
+            await self._broadcast("nowplaying", {})
+
+        self.cursong_data, self.nowplaying_data = {}, {}
+        if self.loop is not None and not self.loop.is_closed():
+            asyncio.run_coroutine_threadsafe(clear(), self.loop)
+
     def clear_account(self):
         """Clear existing overlay clients before closing the old session."""
         if self.loop is None:

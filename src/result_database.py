@@ -265,6 +265,8 @@ class ResultDatabase:
 
     @_ws_broadcast("update_cursong_data")
     def broadcast_cursong_data(self, title: str, diff: difficulty):
+        if getattr(self, "selection_blocked", False) is True:
+            return None
         return self.get_cursong_data(title, diff)
 
     @_ws_broadcast("update_today_results_data")

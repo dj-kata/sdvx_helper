@@ -202,6 +202,16 @@ class MainWindowUI(QMainWindow):
         language_group.addAction(action_en)
         language_menu.addAction(action_en)
 
+        # This is the game's locale, not the application's UI language.
+        # Session only: do not inherit confirmation from an old installation.
+        language_menu.addSeparator()
+        self.select_japanese = QAction(
+            "ゲーム画面は日本語（Spout・今回のみ）" if self.config.language == "ja"
+            else "Game is in Japanese (Spout, this session)", self)
+        self.select_japanese.setCheckable(True)
+        self.select_japanese.setEnabled(self.config.capture_method == "spout")
+        language_menu.addAction(self.select_japanese)
+
         # ヘルプメニュー
         help_menu = menubar.addMenu(self.ui.menu.help)
 
