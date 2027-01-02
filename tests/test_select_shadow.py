@@ -27,7 +27,9 @@ class SelectComparison(unittest.TestCase):
         self.master = base / "master"
         self.addon = base / "addon.json"
         self.log = base / "log"
-        self.enterContext(patch.object(songinfo, "_MUSICLIST_V3_PATH", self.master))
+        self.package = base / "v4"
+        self.enterContext(patch.object(songinfo, "_MUSICLIST_V4_PATH", self.package))
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=str(base)))
         self.enterContext(
             patch.dict(
                 os.environ,
@@ -66,6 +68,10 @@ class SelectComparison(unittest.TestCase):
 
     def write_master(self):
         self.master.write_bytes(bz2.compress(pickle.dumps(self.db)))
+        v3 = self.master.read_bytes()
+        empty = dict(master=sha256(v3).hexdigest(), algorithm=ALGORITHM, version="1",
+                     screen="select", exceptions={}, normal={})
+        self.package.write_bytes(songinfo.v4.encode(v3, json.dumps(empty).encode()))
 
     def enable(self):
         self.addon.write_text(json.dumps(self.data))

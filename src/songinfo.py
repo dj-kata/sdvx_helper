@@ -1,4 +1,4 @@
-"""SDVX楽曲データベース。resources/musiclistv3.sdvxh をラップする。
+"""SDVX楽曲データベース。resources/musiclistv4.sdvxh をラップする。
 
 musiclistv3.sdvxhの構造:
   jacket[diff][title]  = hash_hex  # ジャケット画像のaverage_hashヘックス文字列
@@ -10,12 +10,11 @@ diffキー: 'nov' / 'adv' / 'exh' / 'APPEND'  (MXM/INF両方ともAPPEND)
 """
 from __future__ import annotations
 
-import bz2
-import io
 import os
 import sys
-import pickle
-import traceback
+from urllib.parse import urlsplit
+from time import monotonic
+from src import musiclist_v4 as v4
 from pathlib import Path
 from time import perf_counter_ns
 from typing import Dict, NamedTuple, Optional
@@ -40,70 +39,74 @@ logger = get_logger(__name__)
 # Source and frozen packages must never select a master from an unrelated cwd.
 _APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 _MUSICLIST_V3_PATH = _APP_ROOT / 'resources' / 'musiclistv3.sdvxh'
-_MUSICLIST_V3_URL = os.environ.get(
-    'SDVXH_MUSICLIST_V3_URL',
-    'https://raw.githubusercontent.com/dj-kata/sdvx_helper/main/resources/musiclistv3.sdvxh',
-)
-_MUSICLIST_V3_TIMEOUT = (3.05, 10)
-
-# ジャケット照合でこの距離以上なら「未登録曲」とみなす
+_MUSICLIST_V4_PATH = _APP_ROOT / "resources" / "musiclistv4.sdvxh"
+DEFAULT_URL = "https://raw.githubusercontent.com/dj-kata/sdvx_helper/main/resources/musiclistv4.sdvxh"
 JACKET_MATCH_THRESHOLD = 10
 
 
-def _load_musiclist_payload(payload: bytes) -> dict:
-    """bz2圧縮pickleの楽曲DBを読み込み、最低限の構造を検証する。"""
-    with bz2.BZ2File(io.BytesIO(payload), 'rb') as f:
-        data = pickle.load(f)
-
-    if not isinstance(data, dict):
-        raise ValueError('musiclistv3.sdvxh のルートが dict ではありません')
-    titles = data.get('titles')
-    if not isinstance(titles, dict) or not titles:
-        raise ValueError('musiclistv3.sdvxh に titles がありません')
-    if not isinstance(data.get('jacket'), dict):
-        raise ValueError('musiclistv3.sdvxh に jacket がありません')
-
-    for title, row in titles.items():
-        if not isinstance(title, str) or not isinstance(row, (list, tuple)) or len(row) < 7:
-            raise ValueError(f'musiclistv3.sdvxh の titles 形式が不正です: {title!r}')
-    return data
+def cache_path(url):
+    # One namespace per installation, not per score store. Never log a URL.
+    base = Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".cache"))
+    if not base.is_absolute():
+        base = Path.home() / ".cache"
+    namespace = v4.digest(str(_MUSICLIST_V4_PATH).encode())
+    channel = "main" if url == DEFAULT_URL else "test-" + v4.digest(url.encode())
+    return base / "sdvx_helper" / "musiclist" / namespace / (channel + ".cache")
 
 
-def update_musiclist_from_remote() -> bool:
-    """GitHub 上の resources/musiclistv3.sdvxh を取得し、更新があれば置き換える。
+def _download(url):
+    parts = urlsplit(url)
+    if not (parts.scheme == "https" or (parts.scheme == "http" and
+            parts.hostname in {"localhost", "127.0.0.1", "::1"})):
+        raise ValueError("HTTPS or loopback required")
+    start = monotonic()
+    with requests.get(url, timeout=(3.05, 10), stream=True, allow_redirects=False,
+                      headers={"Accept-Encoding": "identity"}) as response:
+        if response.status_code != 200:
+            raise ValueError(f"HTTP {response.status_code}")
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise ValueError("unexpected transport encoding")
+        buf = bytearray()
+        for chunk in response.iter_content(65536):
+            if len(buf) + len(chunk) > v4.MAX_BYTES:
+                raise ValueError("download limit")
+            if monotonic() - start > 30:
+                raise TimeoutError
+            buf.extend(chunk)
+        return bytes(buf)
 
-    壊れたDBで既存ファイルを上書きしないよう、ダウンロード内容は展開と構造確認を
-    通過した場合だけ原子的に置き換える。
-    """
+
+def update_musiclist_from_remote(database):
+    """Worker thread: return a complete snapshot only after durable staging."""
     if not _REQUESTS_AVAILABLE:
-        logger.warning('requests ライブラリが未インストールのため musiclistv3.sdvxh 更新をスキップします')
-        return False
-
+        logger.warning("v4 requests unavailable")
+        return None
+    logger.info("v4 checking %s", "main" if database.url == DEFAULT_URL else "test")
+    stage = "download"
     try:
-        logger.info(f'musiclistv3.sdvxh 更新確認: {_MUSICLIST_V3_URL}')
-        response = requests.get(_MUSICLIST_V3_URL, timeout=_MUSICLIST_V3_TIMEOUT)
-        response.raise_for_status()
-        payload = response.content
-        _load_musiclist_payload(payload)
+        raw = _download(database.url)
+        if v4.digest(raw) == database._snapshot.sha:
+            logger.info("v4 unchanged sha=%s", database._snapshot.sha)
+            return None
+        stage = "verify"
+        candidate = database._prepare(raw)
+        stage = "cache"
+        # Keep anchor and body in one atomic file. A changed bundled master
+        # invalidates the previous installation's cached update.
+        v4.atomic_write(cache_path(database.url), database.anchor.encode() + b"\n" + raw)
+        logger.info("v4 cached sha=%s", candidate.sha)
+        return candidate
+    except Exception as exc:
+        # Request exceptions may contain signed URLs, and JSON errors contain input.
+        reason = type(exc).__name__
+        if stage == "download" and type(exc) is ValueError and str(exc).startswith("HTTP "):
+            reason = str(exc)
+        logger.warning("v4 %s failed (%s); retaining current master", stage, reason)
+        return None
 
-        try:
-            current_payload = _MUSICLIST_V3_PATH.read_bytes()
-        except FileNotFoundError:
-            current_payload = b''
 
-        if payload == current_payload:
-            logger.info('musiclistv3.sdvxh は最新です')
-            return False
-
-        _MUSICLIST_V3_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = _MUSICLIST_V3_PATH.with_suffix(_MUSICLIST_V3_PATH.suffix + '.tmp')
-        tmp_path.write_bytes(payload)
-        tmp_path.replace(_MUSICLIST_V3_PATH)
-        logger.info(f'musiclistv3.sdvxh 更新完了: {len(payload)} bytes')
-        return True
-    except Exception:
-        logger.warning(f'musiclistv3.sdvxh 更新失敗:\n{traceback.format_exc()}')
-        return False
+class MasterUnavailable(RuntimeError):
+    """No coherent local master was available at startup."""
 
 
 class OneSongInfo:
@@ -163,6 +166,9 @@ class _Snapshot(NamedTuple):
     songs: dict[str, OneSongInfo]
     aliases: dict[str, str]
     shadow: Shadow | None
+    sha: str
+    counts: dict
+    exceptions: int
 
 
 class SongDatabase:
@@ -170,26 +176,70 @@ class SongDatabase:
 
     def __init__(self):
         self.revision = 0
-        self._snapshot = _Snapshot({}, {}, {}, None)
+        self._snapshot = None
+        self.url = os.environ.get("SDVXH_MUSICLIST_V4_URL", DEFAULT_URL)
         self.load()
 
     @property
     def _songs(self):
         return self._snapshot.songs
 
+    def _prepare(self, raw):
+        bundle = v4.verify(raw)
+        master = bundle.master
+        correct_titles(master["titles"])
+        songs, aliases = self._build_song_cache(master)
+        previous = self._snapshot
+        shadow = load_shadow(bundle.v3, master["titles"],
+                             previous.shadow if previous and previous.sha == bundle.sha else None,
+                             embedded=bundle.addon)
+        return _Snapshot(master, songs, aliases, shadow, bundle.sha, bundle.counts, bundle.exceptions)
+
+    def publish(self, candidate, source):
+        self._snapshot = candidate
+        self.revision += 1
+        mode = "legacy"
+        if candidate.shadow:
+            mode = "hybrid" if candidate.shadow.hybrid and candidate.shadow.hybrid.limits else "shadow"
+        logger.info("v4 %s sha=%s songs=%d normal=%s exceptions=%d mode=%s addon=%s",
+                    source, candidate.sha, len(candidate.songs), candidate.counts, candidate.exceptions,
+                    mode,
+                    getattr(candidate.shadow, "origin", "embedded (validation only)"))
+
     def load(self):
-        """Build the master and optional select index from the same bytes."""
+        raw = None
         try:
-            payload = _MUSICLIST_V3_PATH.read_bytes()
-            master = pickle.loads(bz2.decompress(payload))
-            correct_titles(master["titles"])
-            songs, aliases = self._build_song_cache(master)
-            shadow = load_shadow(payload, master.get('titles', {}), self._snapshot.shadow)
-            self._snapshot = _Snapshot(master, songs, aliases, shadow)
-            self.revision += 1
-            logger.info(f"{_MUSICLIST_V3_PATH} 読み込み完了: {len(songs)} 曲")
-        except Exception:
-            logger.error(f"楽曲DBの読み込みに失敗しました:\n{traceback.format_exc()}")
+            raw = v4.bounded(_MUSICLIST_V4_PATH)
+        except Exception as exc:
+            logger.warning("v4 bundle read failed (%s)", type(exc).__name__)
+        self.anchor = v4.digest(raw) if raw is not None else "0" * 64
+        fallback = None
+        try:
+            cached = v4.bounded(cache_path(self.url), v4.MAX_BYTES + 65)
+            anchor, sep, body = cached.partition(b"\n")
+            if not sep or len(anchor) != 64:
+                raise ValueError("cache header")
+            if anchor == self.anchor.encode():
+                self.publish(self._prepare(body), "cache")
+                return
+            fallback = body
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning("v4 cache rejected (%s)", type(exc).__name__)
+        try:
+            if raw is None:
+                raise ValueError("missing bundle")
+            self.publish(self._prepare(raw), "bundle")
+        except Exception as exc:
+            logger.error("v4 bundle invalid (%s)", type(exc).__name__)
+            if fallback is not None:
+                try:
+                    self.publish(self._prepare(fallback), "cache recovery")
+                    return
+                except Exception as error:
+                    logger.error("v4 recovery failed (%s)", type(error).__name__)
+            raise MasterUnavailable("楽曲マスタv4の同梱版・キャッシュを利用できません。配布版を再確認してください。") from None
 
     def _build_song_cache(self, master):
         songs = {}

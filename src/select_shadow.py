@@ -37,7 +37,9 @@ def rank(scores):
 
 class Shadow:
     def __init__(self, master, titles, path, condition):
-        payload = path.read_bytes()
+        payload = path if isinstance(path, bytes) else path.read_bytes()
+        self.origin = "embedded" if isinstance(path, bytes) else "external"
+        self.source_path = None if isinstance(path, bytes) else path
         data = parse(payload)
         self.header = {
             "master": master,
@@ -177,23 +179,22 @@ class Shadow:
         return decision
 
 
-def load_shadow(payload, titles, previous):
+def load_shadow(payload, titles, previous, *, embedded=None):
     mode = os.getenv("SDVXH_SELECT_MODE", "legacy")
     if mode not in ("shadow", "hybrid"):
         return None
     master = sha256(payload).hexdigest()
     condition = os.getenv("SDVXH_SELECT_CONDITION", "")
+    external = "SDVXH_SELECT_ADDON" in os.environ
+    path = Path(os.environ["SDVXH_SELECT_ADDON"]) if external else embedded
+    log = logging.getLogger("src.songinfo")
     try:
-        index = Shadow(
-            master, titles, Path(os.environ["SDVXH_SELECT_ADDON"]), condition
-        )
+        index = Shadow(master, titles, path, condition)
     except Exception as exc:  # noqa: BLE001 - isolate optional data from master reload
-        if os.getenv("SDVXH_SELECT_LOG") == "1":
-            logging.getLogger("src.songinfo").warning(
-                "select shadow: addon unavailable (%s)", type(exc).__name__
-            )
+        log.warning("select shadow: addon unavailable (%s, %s)",
+                    "external" if external else "embedded", type(exc).__name__)
         if (
-            previous
+            previous and external and previous.source_path == path
             and previous.header["master"] == master
             and previous.condition == condition
         ):
@@ -205,6 +206,8 @@ def load_shadow(payload, titles, previous):
         else:
             return None
     index.hybrid = (
-        Hybrid(index, os.getenv("SDVXH_SELECT_APPROVAL")) if mode == "hybrid" else None
+        Hybrid(index, os.getenv("SDVXH_SELECT_APPROVAL")) if mode == "hybrid" and external else None
     )
+    if mode == "hybrid" and (index.hybrid is None or not index.hybrid.limits):
+        log.warning("hybrid disabled: %s", "external approval missing/invalid" if external else "embedded approval=null")
     return index
